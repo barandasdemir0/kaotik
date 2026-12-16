@@ -99,6 +99,8 @@ async function runAction() {
     }
   } catch (error) {
     setStatus(String(error), true);
+  } finally {
+    passwordEl.value = "";
   }
 }
 
@@ -118,7 +120,9 @@ async function validatePassword() {
 
 document.querySelector("#pickInput").addEventListener("click", () => pickOpenPath(inputPathEl));
 document.querySelector("#pickOutput").addEventListener("click", () => pickSavePath(outputPathEl));
-document.querySelector("#pickKey").addEventListener("click", () => pickSavePath(keyPathEl));
+document.querySelector("#pickKey").addEventListener("click", () =>
+  operationEl.value === "decrypt" ? pickOpenPath(keyPathEl) : pickSavePath(keyPathEl),
+);
 document.querySelector("#runAction").addEventListener("click", runAction);
 document.querySelector("#validatePassword").addEventListener("click", validatePassword);
 operationEl.addEventListener("change", syncUiState);

@@ -13,6 +13,24 @@ mod cli_ext;
 
 const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
 
+/// Gizli içerik (anahtar dosyası, çözülmüş düz metin) için dosya oluşturur:
+/// unix'te yeni dosya yalnızca sahibine açık (0600) olur; mevcut dosyanın
+/// izinleri de 0600'e çekilir.
+fn create_private(path: &str) -> io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let f = opts.open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return Ok(f);
+    }
+    #[allow(unreachable_code)]
+    opts.open(path)
+}
+
 #[derive(Parser)]
 #[command(name = "kaotik")]
 #[command(version)]
@@ -234,7 +252,7 @@ fn run() -> kaotik::Result<()> {
                     "aes" => encrypt_aes(&mut input_reader, &mut tmp_out, &ctx_pwd)?,
                     "kyber" => {
                         let path = key_out.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-out".into()))?;
-                        let mut key_file = File::create(&path)?;
+                        let mut key_file = create_private(&path)?;
                         encrypt_kyber(&mut input_reader, &mut tmp_out, &ctx_pwd, &mut key_file)?;
                     }
                     _ => {
@@ -366,7 +384,7 @@ fn run() -> kaotik::Result<()> {
             if output == "-" {
                 io::stdout().write_all(&final_output)?;
             } else {
-                let mut out = File::create(&output)?;
+                let mut out = create_private(&output)?;
                 out.write_all(&final_output)?;
             }
 
