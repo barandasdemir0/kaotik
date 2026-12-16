@@ -114,6 +114,10 @@ Varsayım: saldırganın elinde güçlü, siber güvenliğe özelleşmiş yapay 
 | Güç/zaman izlerinden derin öğrenmeyle anahtar sızdırmak (yan kanal) | Sabit zamanlı karşılaştırmalar, `ct_check`, standart sabit zamanlı kütüphaneler. Fiziksel erişimli saldırılar (güç ölçümü) kapsam dışıdır. |
 | Kriptanalizde yeni fikir üretmek | Matematik ilkellerinde (AES-256, XChaCha20, ML-KEM-1024, ML-DSA-87, SHA-2) bilinen güvenlik payı çok büyüktür; yine de **hibrit** tasarım tek bir problemin çözülmesine karşı sigortadır. Eski formatlar için `kaotik migrate` vardır. |
 
+**En güçlü seçenek parolayı tamamen kaldırmaktır:** `kaotik keygen / seal / open` rastgele hibrit
+anahtar kullanır; tahmin edilecek bir parola olmadığı için yapay zekâ destekli tahmin işe yaramaz.
+Risk, gizli anahtar dosyasının korunmasına (yedek, disk şifreleme, OS anahtar zinciri) taşınır.
+
 Yapay zekâ, 2^128 / 2^256 boyutundaki anahtar uzayını aramayı hızlandıramaz; tehlike neredeyse
 her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
 

@@ -16,6 +16,18 @@ const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
 /// Gizli içerik (anahtar dosyası, çözülmüş düz metin) için dosya oluşturur:
 /// unix'te yeni dosya yalnızca sahibine açık (0600) olur; mevcut dosyanın
 /// izinleri de 0600'e çekilir.
+/// Gizli anahtar için: yalnızca yeni dosya (mevcut anahtarın üzerine yazılmaz), 0600.
+fn create_new_private(path: &str) -> io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn create_private(path: &str) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -215,12 +227,111 @@ enum Commands {
         #[arg(long, default_value = "aes")]
         to: String,
     },
+    /// Parolasız şifreleme için anahtar çifti üretir (X25519 + ML-KEM-1024, kuantum sonrası hibrit).
+    /// `<ad>.pub` paylaşılır; `<ad>.key` gizli tutulur (0600 izinle yazılır).
+    Keygen {
+        /// Dosya adı öneki: <ad>.key ve <ad>.pub yazılır.
+        #[arg(short, long)]
+        output: String,
+        /// Gizli anahtarı ayrıca parolayla kilitle (KAOTIK_PASSWORD). Varsayılan: parolasız.
+        #[arg(long)]
+        protect: bool,
+        /// Gizli anahtarı dosya yerine işletim sisteminin anahtar zincirine koy
+        /// (macOS Keychain / Windows Credential Manager / Linux keyutils). `--features keyring` gerekir.
+        #[arg(long)]
+        keyring: Option<String>,
+    },
+    /// Dosyayı alıcının açık anahtarına şifreler. Parola yok, boyut sınırı yok.
+    Seal {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// Alıcının açık anahtar dosyası (<ad>.pub). Kendinize şifrelemek için kendi .pub dosyanız.
+        #[arg(long)]
+        to: String,
+    },
+    /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer.
+    Open {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// Gizli anahtar dosyası (<ad>.key). Parolayla kilitliyse KAOTIK_PASSWORD.
+        #[arg(long)]
+        key: Option<String>,
+        /// Gizli anahtarı işletim sistemi anahtar zincirinden al (keygen --keyring ile verilen ad).
+        #[arg(long)]
+        keyring: Option<String>,
+    },
     /// Parolanın tahmini gücünü gösterir (yapay zekâ destekli tahmine karşı kalıp analizi).
     CheckPassword {
         /// Yoksa KAOTIK_PASSWORD.
         #[arg(short, long)]
         password: Option<String>,
     },
+}
+
+/// Hedefle aynı dizinde 0600 geçici dosya; `commit` ile atomik olarak hedefe taşınır,
+/// aksi halde silinir. Akışlı çözmede doğrulanmamış/yarım düz metin diskte kalmaz.
+struct AtomicOutput {
+    tmp: PathBuf,
+    target: PathBuf,
+    done: bool,
+}
+
+impl AtomicOutput {
+    fn create(target: &str) -> io::Result<(Self, File)> {
+        let target = PathBuf::from(target);
+        let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut rnd = [0u8; 8];
+        kaotik::crypto::random_bytes(&mut rnd).map_err(|e| io::Error::other(e.to_string()))?;
+        let tmp = dir.join(format!(".{}.{}.kaotik-tmp", name, u64::from_le_bytes(rnd)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&tmp)?;
+        Ok((Self { tmp, target, done: false }, f))
+    }
+
+    fn commit(mut self, f: io::BufWriter<File>) -> io::Result<()> {
+        let f = f.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&self.tmp, &self.target)?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicOutput {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+#[cfg(feature = "keyring")]
+fn keyring_store(name: &str, secret: &[u8]) -> kaotik::Result<()> {
+    kaotik::keystore::os::store("kaotik", name, secret)
+}
+#[cfg(not(feature = "keyring"))]
+fn keyring_store(_: &str, _: &[u8]) -> kaotik::Result<()> {
+    Err(kaotik::Error::Format("Built without keyring support: cargo build --features keyring".into()))
+}
+#[cfg(feature = "keyring")]
+fn keyring_load(name: &str) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+    kaotik::keystore::os::load("kaotik", name)
+}
+#[cfg(not(feature = "keyring"))]
+fn keyring_load(_: &str) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+    Err(kaotik::Error::Format("Built without keyring support: cargo build --features keyring".into()))
 }
 
 fn get_password(env_pass: Option<String>, arg_pass: Option<String>) -> kaotik::Result<String> {
@@ -598,6 +709,68 @@ fn run() -> kaotik::Result<()> {
             let (new_ver, _) = kaotik::read_header(&mut io::Cursor::new(&out))?;
             File::create(&output)?.write_all(&out)?;
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
+            Ok(())
+        }
+        Commands::Keygen { output, protect, keyring } => {
+            let sk = kaotik::keyfile::generate()?;
+            let pk = sk.public_key();
+            let secret = kaotik::keyfile::secret_to_bytes(&sk);
+            let secret_out: Zeroizing<Vec<u8>> = if protect {
+                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                kaotik::validate_password(&pw)?;
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+            } else {
+                secret
+            };
+            let pub_path = format!("{output}.pub");
+            for p in [format!("{output}.key"), pub_path.clone()] {
+                if std::path::Path::new(&p).exists() {
+                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
+                }
+            }
+            if let Some(name) = &keyring {
+                keyring_store(name, &kaotik::keyfile::secret_to_bytes(&sk))?;
+                eprintln!("Secret key stored in OS keyring as \"{name}\".");
+                if protect {
+                    let key_path = format!("{output}.key");
+                    create_new_private(&key_path)?.write_all(&secret_out)?;
+                    eprintln!("Password-protected backup: {key_path}");
+                } else {
+                    eprintln!("Tip: keep a backup with `keygen --protect` (Linux keyutils may not survive reboot).");
+                }
+            } else {
+                let key_path = format!("{output}.key");
+                create_new_private(&key_path)?.write_all(&secret_out)?;
+                eprintln!("Secret key: {key_path} (keep it private{})", if protect { ", password-protected" } else { "" });
+            }
+            let mut pf = std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_path)?;
+            pf.write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
+            eprintln!("Public key: {pub_path} (share this)");
+            println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
+            Ok(())
+        }
+        Commands::Seal { input, output, to } => {
+            let pk = kaotik::keyfile::public_from_bytes(&std::fs::read(&to)?)?;
+            let reader = io::BufReader::new(File::open(&input)?);
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            kaotik::keyfile::seal(&pk, reader, &mut w)?;
+            guard.commit(w)?;
+            Ok(())
+        }
+        Commands::Open { input, output, key, keyring } => {
+            let raw = match (key, keyring) {
+                (Some(path), None) => Zeroizing::new(std::fs::read(&path)?),
+                (None, Some(name)) => keyring_load(&name)?,
+                _ => return Err(kaotik::Error::Format("Give exactly one of --key or --keyring".into())),
+            };
+            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+            let sk = kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
+            let reader = io::BufReader::new(File::open(&input)?);
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            kaotik::keyfile::open(&sk, reader, &mut w)?;
+            guard.commit(w)?;
             Ok(())
         }
         Commands::CheckPassword { password } => {

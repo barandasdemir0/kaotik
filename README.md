@@ -57,6 +57,10 @@ Bu dosyayı PATH’e ekleyebilir veya tam yolu ile çağırabilirsin.
 
 ### 2. Şifreleme
 
+**Önerilen — parolasız, anahtarla:** `kaotik keygen -o ben`, `kaotik seal -i dosya -o dosya.kpq --to ben.pub`, `kaotik open -i dosya.kpq -o dosya --key ben.key` (hibrit X25519 + ML-KEM-1024, boyut sınırı yok). Ayrıntı: KULLANIM_KILAVUZU.md §2.0.
+
+Parolalı modlar:
+
 ```bash
 # Kaotik mod (varsayılan)
 kaotik encrypt --input belge.txt --output belge.kaos --password "GüçlüParola16!"

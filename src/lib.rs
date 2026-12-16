@@ -10,6 +10,7 @@ pub mod format;
 pub mod group;
 pub mod hashsig;
 pub mod hybrid;
+pub mod keyfile;
 pub mod keystore;
 pub mod passhash;
 pub mod ratchet;

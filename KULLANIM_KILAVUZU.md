@@ -23,6 +23,25 @@ cargo build --release
 
 ## 2. Temel Komutlar
 
+### 2.0 Parolasız (anahtarla) şifreleme — önerilen
+
+Parola gerekmez. Rastgele 256-bit hibrit kuantum sonrası anahtar (X25519 + ML-KEM-1024) kullanılır;
+parola tahmini (yapay zekâ destekli olsa bile) diye bir saldırı yoktur. Boyut sınırı yoktur.
+
+```bash
+kaotik keygen -o ben                          # ben.key (gizli, 0600) + ben.pub (paylaşılır)
+kaotik seal  -i belge.pdf -o belge.kpq --to ben.pub      # kendine veya başkasının .pub dosyasına
+kaotik open  -i belge.kpq -o belge.pdf --key ben.key
+```
+
+- `ben.key` dosyasını koruyun (yedekleyin, paylaşmayın); ele geçiren dosyaları açabilir.
+- Başkasına göndermek için onun `.pub` dosyasıyla `seal` edin; `keygen`'in yazdığı parmak izini
+  telefonda/yüz yüze karşılaştırarak açık anahtarın gerçekten ona ait olduğunu doğrulayın.
+- İsteğe bağlı: `keygen --protect` gizli anahtarı ayrıca parolayla kilitler (`KAOTIK_PASSWORD`);
+  `--features keyring` ile derlenmişse `keygen --keyring ad` / `open --keyring ad` gizli anahtarı
+  işletim sisteminin anahtar zincirinde tutar (Linux keyutils yeniden başlatmada silinebilir: yedek alın).
+- Şifreli dosya kime ait olduğunu (alıcı kimliğini) sızdırmaz.
+
 ### 2.1 Şifreleme
 
 Kaotik mod (varsayılan):
