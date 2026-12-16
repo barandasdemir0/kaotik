@@ -2,7 +2,7 @@
 
 > **Yeni (uygulamalara gömmek için):** `kaotik::hybrid` (X25519+ML-KEM-1024, Ed25519+ML-DSA-87, XChaCha20-Poly1305), `kaotik::ratchet` (kuantum sonrası, başlığı şifreli Double Ratchet), `kaotik::group` (grup sohbeti), `kaotik::hashsig` (SLH-DSA), `kaotik::stream` (büyük dosyalar), `kaotik::keystore` (anahtar saklama, OS anahtar zinciri), `kaotik::passhash` (Argon2id). Bağlamalar: C (`include/kaotik.h`), Python (`bindings/python`), WebAssembly (`bindings/js`). Ayrıntılar: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
 
-Platform-independent encryption. **Kyber:** NIST FIPS 203 ML-KEM (Kyber-768), kuantum direnci. **Kaotik modu:** 8 katman hibrit kaotik + permütasyon + S-box + AES-256-GCM. **AES modu:** yalnizca AES-256-GCM (NIST standart), yani kaotik katman bu modda bilincli olarak kapali. Paroladan anahtar: **Argon2id** (yeni dosyalar) veya PBKDF2 (eski dosyalar, geri uyumlu). Windows, Linux, macOS.
+Platform-independent encryption. **Kyber:** NIST FIPS 203 ML-KEM (Kyber-768), kuantum direnci. **Kaotik modu (v9):** bağımsız anahtarlı kaskad — 8 katman hibrit kaotik (permütasyon + S-box) + XChaCha20-Poly1305 + AES-256-GCM. **AES modu:** yalnizca AES-256-GCM (NIST standart), yani kaotik katman bu modda bilincli olarak kapali. Paroladan anahtar: **Argon2id** (yeni dosyalar) veya PBKDF2 (eski dosyalar, geri uyumlu). Windows, Linux, macOS.
 
 Kisa ozet: Kaotiklik bu projede vardir ve ana moddur; sadece `--mode aes` secilirse kaotik katman kullanilmaz.
 
@@ -31,7 +31,7 @@ Program **komut satırı (CLI)** çalışır: `kaotik <komut> <seçenekler>`.
 
 **Üç mod:**
 
-1. **kaotik** — Parola + 8 katman kaotik (XOR, permütasyon, S-box) + AES-256-GCM. Tek parola yeter; büyük dosyalar için bellekte tutulur (max 256 MiB).
+1. **kaotik** — Parola → Argon2id → HKDF ile üç **bağımsız** anahtar: 8 katman kaotik (XOR, permütasyon, S-box) + XChaCha20-Poly1305 + AES-256-GCM. Gizliliği bozmak için üç katmanın üçü de kırılmalı. Bellekte işlenir (max 256 MiB). Eski (v2–v5) kaotik dosyalar açılır; `kaotik migrate --to kaotik` ile v9'a taşınır.
 2. **aes** — Sadece parola + AES-256-GCM, 64 KiB bloklarla (streaming). Büyük dosyalar için uygun.
 3. **kyber** — NIST Kyber-768 (kuantum direnci). Şifrelerken bir **anahtar dosyası** (örn. `secret.key`) oluşturulur; bu dosya parola ile korunur. Çözerken hem parola hem bu anahtar dosyası gerekir.
 

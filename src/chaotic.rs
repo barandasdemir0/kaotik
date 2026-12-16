@@ -70,14 +70,14 @@ fn cubic_step(x: u64, r: u64) -> u64 {
 
 /// Önceki katman çıktısının hash'i (None = ilk katman). Avalanche etkisini artırır.
 fn derive_extended_params(
-    password: &str,
+    secret: &[u8],
     salt: &[u8],
     layer: u32,
     prev_layer_hash: Option<&[u8; 32]>,
 ) -> [u64; 12] {
     use sha2::{Digest, Sha256};
     let mut seed = Sha256::new();
-    seed.update(password.as_bytes());
+    seed.update(secret);
     seed.update(layer.to_le_bytes());
     seed.update(salt);
     if let Some(prev) = prev_layer_hash {
@@ -137,10 +137,10 @@ impl SeqDigest {
         }
     }
 
-    fn finish(mut self, password: &str, salt: &[u8]) -> ([u8; 32], Zeroizing<[u8; 32]>) {
+    fn finish(mut self, secret: &[u8], salt: &[u8]) -> ([u8; 32], Zeroizing<[u8; 32]>) {
         use sha2::Digest;
         self.prk.update(salt);
-        self.prk.update(password.as_bytes());
+        self.prk.update(secret);
         (self.layer.finalize().into(), Zeroizing::new(self.prk.finalize().into()))
     }
 }
@@ -335,8 +335,8 @@ struct Layer {
 
 /// Katman dizisini üretir. Çok çekirdekte üreteç ayrı iş parçacığında koşar; özetleme ve
 /// Fisher–Yates seçimleri eşzamanlı yapılır (kritik yol yalnızca seri üreteçtir).
-fn produce_layer(password: &str, salt: &[u8], layer: u32, n: usize, prev: Option<&[u8; 32]>, keep_fy: bool) -> Result<Layer> {
-    let p = Zeroizing::new(derive_extended_params(password, salt, layer, prev));
+fn produce_layer(secret: &[u8], salt: &[u8], layer: u32, n: usize, prev: Option<&[u8; 32]>, keep_fy: bool) -> Result<Layer> {
+    let p = Zeroizing::new(derive_extended_params(secret, salt, layer, prev));
     let mut gen = ChaosGen::new(&p);
     let mut fy = Zeroizing::new(if keep_fy { vec![0u32; n] } else { Vec::new() });
     let mut checkpoints = (!keep_fy).then(|| Vec::with_capacity(n.div_ceil(CHUNK)));
@@ -367,7 +367,7 @@ fn produce_layer(password: &str, salt: &[u8], layer: u32, n: usize, prev: Option
         }
     }
 
-    let (hash, prk) = digest.finish(password, salt);
+    let (hash, prk) = digest.finish(secret, salt);
     let sbox = chaos_sbox(&head[..head_len], &p, layer);
     Ok(Layer { hash, prk, sbox, fy, checkpoints })
 }
@@ -440,13 +440,13 @@ fn forward_layer(data: &mut [u8], l: &Layer, salt: &[u8]) -> Result<()> {
 
 /// 8 kaotik katmanı uygular; çıktı eski sürümle bayt bayt aynıdır. Katman k+1'in dizisi yalnızca
 /// katman k'nin dizi özetine bağlıdır (veriye değil): k uygulanırken k+1 paralel üretilir.
-pub fn apply_chaotic_xor_layers(data: &mut [u8], password: &str, salt: &[u8]) -> Result<()> {
+pub fn apply_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
-    let mut cur = produce_layer(password, salt, 1, n, None, true)?;
+    let mut cur = produce_layer(secret, salt, 1, n, None, true)?;
     for layer in 1..=LAYERS {
         let prev = cur.hash;
-        let next = || (layer < LAYERS).then(|| produce_layer(password, salt, layer + 1, n, Some(&prev), true)).transpose();
+        let next = || (layer < LAYERS).then(|| produce_layer(secret, salt, layer + 1, n, Some(&prev), true)).transpose();
         let mut apply = || forward_layer(data, &cur, salt);
         let (next, applied) = if n >= PIPELINE_MIN { crate::par::join(next, apply) } else { (next(), apply()) };
         applied?;
@@ -462,11 +462,11 @@ pub fn apply_chaotic_xor_layers(data: &mut [u8], password: &str, salt: &[u8]) ->
 /// katmanlar kontrol noktalarından paralel yeniden üretilir.
 const REVERSE_FY_BUDGET: usize = 512 * 1024 * 1024;
 
-pub fn reverse_chaotic_xor_layers(data: &mut [u8], password: &str, salt: &[u8]) -> Result<()> {
-    reverse_with_budget(data, password, salt, REVERSE_FY_BUDGET)
+pub fn reverse_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
+    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET)
 }
 
-fn reverse_with_budget(data: &mut [u8], password: &str, salt: &[u8], budget: usize) -> Result<()> {
+fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usize) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
     // Önce son katmanlar geri alınır: bütçeye sığan en üst katmanların seçimleri saklanır.
@@ -475,7 +475,7 @@ fn reverse_with_budget(data: &mut [u8], password: &str, salt: &[u8], budget: usi
     let mut prev: Option<[u8; 32]> = None;
     for layer in 1..=LAYERS {
         let keep_fy = layer as usize > LAYERS as usize - keep;
-        let l = produce_layer(password, salt, layer, n, prev.as_ref(), keep_fy)?;
+        let l = produce_layer(secret, salt, layer, n, prev.as_ref(), keep_fy)?;
         prev = Some(l.hash);
         layers.push(l);
     }
@@ -522,10 +522,10 @@ mod tests {
     fn layers_match_golden_vectors_and_invert() {
         for &(n, want) in GOLDEN {
             let mut d = input(n);
-            apply_chaotic_xor_layers(&mut d, "kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
+            apply_chaotic_xor_layers(&mut d, b"kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
             let got: String = Sha256::digest(&d).iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(got, want, "n = {n}");
-            reverse_chaotic_xor_layers(&mut d, "kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
+            reverse_chaotic_xor_layers(&mut d, b"kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
             assert_eq!(d, input(n), "n = {n}");
         }
     }
@@ -535,8 +535,8 @@ mod tests {
         let n = 3 * CHUNK + 5; // birden çok kontrol noktası
         for budget in [0, 4 * n * 3, usize::MAX] {
             let mut d = input(n);
-            apply_chaotic_xor_layers(&mut d, "pw", &[1u8; 32]).unwrap();
-            reverse_with_budget(&mut d, "pw", &[1u8; 32], budget).unwrap();
+            apply_chaotic_xor_layers(&mut d, b"pw", &[1u8; 32]).unwrap();
+            reverse_with_budget(&mut d, b"pw", &[1u8; 32], budget).unwrap();
             assert_eq!(d, input(n), "budget {budget}");
         }
     }
