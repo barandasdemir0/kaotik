@@ -1,0 +1,59 @@
+name: Release
+
+# `v*` etiketi itildiğinde: tekrarlanabilir derleme → SHA256SUMS → Kaotik'in kendi üçlü imzası
+# (Ed25519 + ML-DSA-87 + SLH-DSA) → GitHub sürümü. İmzasız sürüm yayımlanmaz.
+#
+# Bir kez kurulum (bkz. KULLANIM_KILAVUZU.md "Sürüm imzalama"):
+#   kaotik sign-keygen -o release --protect
+#   keys/release.sigpub dosyasını depoya ekleyin;
+#   gizli anahtarı base64 olarak KAOTIK_RELEASE_SIGNING_KEY, parolasını KAOTIK_RELEASE_KEY_PASSWORD
+#   adıyla depo "Secrets"ına ekleyin.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Reproducible build (two paths, identical hashes)
+        run: scripts/reproducible_build.sh dist
+      - name: Checksums
+        run: |
+          cd dist
+          mv kaotik kaotik-${GITHUB_REF_NAME}-x86_64-linux
+          sha256sum kaotik-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Sign with Kaotik (triple signature)
+        env:
+          KAOTIK_RELEASE_SIGNING_KEY: ${{ secrets.KAOTIK_RELEASE_SIGNING_KEY }}
+          KAOTIK_PASSWORD: ${{ secrets.KAOTIK_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KAOTIK_RELEASE_SIGNING_KEY" ] || [ ! -f keys/release.sigpub ]; then
+            echo "::error::Signing key secret or keys/release.sigpub missing; refusing to publish an unsigned release."
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release.sigkey"
+          printf '%s' "$KAOTIK_RELEASE_SIGNING_KEY" | base64 -d > "$key"
+          bin="dist/kaotik-${GITHUB_REF_NAME}-x86_64-linux"
+          "$bin" sign -i dist/SHA256SUMS --key "$key" -o dist/SHA256SUMS.sig
+          shred -u "$key" 2>/dev/null || rm -f "$key"
+          # Yayımlamadan önce depodaki açık anahtarla doğrula.
+          "$bin" verify-sig -i dist/SHA256SUMS --sig dist/SHA256SUMS.sig --pub keys/release.sigpub
+          cp keys/release.sigpub dist/
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Doğrulama:
+          sha256sum -c SHA256SUMS
+          kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub
+          Tekrarlanabilir: scripts/reproducible_build.sh aynı SHA-256'yı üretir."

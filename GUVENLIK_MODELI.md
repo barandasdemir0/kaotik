@@ -95,6 +95,10 @@ Ulaşılabilecek en iyi hedef şudur:
 | Yüksek | Kaotik modu ~8 KiB'den büyük her dosyada "HKDF expand failed" ile başarısız oluyordu (belgelenen sınır 256 MiB). | Bloklu türetme; küçük dosyalarda çıktı birebir aynı (geri uyumlu). |
 | Orta | Parola kuralı yalnızca bileşime bakıyordu; `TestPassword123!@#` gibi yapay zekâ tahmincilerinin ilk denediği parolalar kabul ediliyordu. | Kalıp farkındalıklı güç ölçümü (sözlük, leetspeak, yıl, klavye dizisi, tekrar); yeni şifrelemede ≥64 bit. Çözmede uygulanmaz (eski dosyalar açılır). |
 | Yüksek | Kaotik mod (v5): kaotik katmanlar parolayla doğrudan (tuzlu ama **hızlı SHA-256**) anahtarlanıyordu; AES ve kaotik katmanın anahtarları aynı paroladan, bağımsız değil. AES kırılsaydı parola Argon2id atlanarak kaotik katman üzerinden denenebilirdi. | Kaotik v9: tek Argon2id + HKDF-SHA512 ile üç bağımsız anahtar; kaotik + XChaCha20-Poly1305 + AES-256-GCM kaskadı, başlık AAD. Gizlilik için üç katmanın üçü de kırılmalı. v2–v5 okunur, `migrate --to kaotik` ile taşınır. |
+| Orta | Kaotik S-box `sbox[gizli_bayt]` tablo okuması: aynı makinedeki süreç/VM önbellek zamanlamasıyla ara değerleri izleyebilirdi. | Sabit zamanlı S-box: her baytta tablonun tamamı taranır, seçim `subtle` maskesiyle. Çıktı birebir aynı. |
+| Orta | Argon2id çalışma belleği (64–256 MiB, paroladan türetilmiş ara bloklar) crate tarafından **sıfırlanmadan** serbest bırakılıyordu (`crypto`, `keystore`, `passhash`). | Bellek bizim tarafımızdan ayrılıp kullanım sonrası sıfırlanıyor (`argon2` `zeroize` özelliği). |
+| Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
+| Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
 | Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
@@ -103,6 +107,17 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 - **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
 - **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
 - Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
+
+### Katmanlı savunma (bir şey kırılsa bile)
+
+| Katman | Ne kırılırsa kırılsın ayakta kalan |
+|---|---|
+| Kaotik v10 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. |
+| `seal` | X25519 + ML-KEM-1024: kuantum bilgisayar X25519'u kırsa ML-KEM, ML-KEM'de hata çıksa X25519 korur. |
+| İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
+| Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
+| Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
+| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da. |
 
 ### İleri düzey yapay zekâ saldırılarına karşı duruş
 

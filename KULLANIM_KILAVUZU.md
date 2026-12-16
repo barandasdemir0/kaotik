@@ -42,6 +42,38 @@ kaotik open  -i belge.kpq -o belge.pdf --key ben.key
   işletim sisteminin anahtar zincirinde tutar (Linux keyutils yeniden başlatmada silinebilir: yedek alın).
 - Şifreli dosya kime ait olduğunu (alıcı kimliğini) sızdırmaz.
 
+#### Birden çok alıcı
+
+```bash
+kaotik seal -i rapor.pdf -o rapor.kpq --to ali.pub --to ayse.pub --to ben.pub
+```
+Her alıcı kendi `.key` dosyasıyla açar; dosya kimin açabildiğini sızdırmaz, alıcı listesi değiştirilemez.
+
+#### Anahtarı paylara bölmek (Shamir, k-of-n)
+
+Gizli anahtarı tek bir yerde tutmak yerine N parçaya bölün; herhangi K parça yeter, K−1 parça
+anahtar hakkında **matematiksel olarak hiçbir şey** söylemez (işlem gücü ne olursa olsun).
+
+```bash
+kaotik keygen -o sirket --split 3/5            # sirket.pub + sirket.share1..5 (.key yazılmaz)
+kaotik open -i dosya.kpq -o dosya --share sirket.share1 --share sirket.share4 --share sirket.share5
+kaotik split --key ben.key --split 2/3 -o ben   # mevcut anahtarı böl
+kaotik combine --share ben.share1 --share ben.share3 -o ben.key   # tek dosyaya geri kur
+```
+Payları farklı kişilere/yerlere koyun (kasa, ikinci bilgisayar, güvenilen kişi). Bozuk ya da başka
+anahtara ait pay reddedilir. `open --share` anahtarı diske yazmaz.
+
+#### YubiKey'e bağlamak
+
+```bash
+ykman otp chalresp --generate 2                 # YubiKey'de bir kez: yuva 2'ye HMAC-SHA1 anahtarı
+kaotik keygen -o ben --yubikey 2                # ben.key yalnızca bu YubiKey takılıyken açılır
+KAOTIK_PASSWORD='...' kaotik keygen -o ben2 --yubikey 2   # YubiKey + parola (iki faktör)
+kaotik open -i dosya.kpq -o dosya --key ben.key # YubiKey'e dokunmanız istenebilir
+```
+YubiKey'in içindeki anahtar dışarı hiç çıkmaz; `ben.key` çalınsa bile cihaz olmadan açılamaz.
+YubiKey kaybolursa açılamaz: önce `kaotik split` ile paylar halinde yedek alın.
+
 ### 2.1 Şifreleme
 
 Kaotik mod (varsayılan):
@@ -251,3 +283,40 @@ Not:
 2. `--entropy-poison` runtime kosullariyla ek maskeleme katmani uygular.
 3. `--quantum-canary` tasima/bozma durumlarina karsi canary dogrulamasi yapar (v2: Argon2id + HMAC).
 4. Dead-man switch ve `--mutating` kriptografik koruma saglamaz; bkz. GUVENLIK_MODELI.md.
+
+## 9. İmzalama ve sürüm yayınlama
+
+İmza üç matematik ailesini birlikte kullanır: Ed25519 (eliptik eğri) + ML-DSA-87 (kafes) +
+SLH-DSA (yalnızca hash). Doğrulama üçünün de geçmesini ister; sahte imza için üçü birden kırılmalıdır.
+
+```bash
+kaotik sign-keygen -o yayin --protect          # yayin.sigkey (gizli) + yayin.sigpub (yayımlanır)
+kaotik sign -i program.zip --key yayin.sigkey   # program.zip.sig
+kaotik verify-sig -i program.zip --pub yayin.sigpub
+```
+
+### GitHub sürümleri (otomatik, imzalı, tekrarlanabilir)
+
+1. Kendi bilgisayarınızda: `kaotik sign-keygen -o release --protect`
+2. `release.sigpub` dosyasını depoda `keys/release.sigpub` olarak commit'leyin.
+3. GitHub → Settings → Secrets and variables → Actions:
+   - `KAOTIK_RELEASE_SIGNING_KEY` = `base64 -w0 release.sigkey` çıktısı
+   - `KAOTIK_RELEASE_KEY_PASSWORD` = `--protect` parolası
+4. `git tag v1.0.0 && git push origin v1.0.0` → iş akışı iki ayrı dizinde derleyip ikililerin
+   bayt bayt aynı olduğunu doğrular, `SHA256SUMS`'u imzalar, imzayı depodaki açık anahtarla doğrular
+   ve sürümü yayımlar. İmza anahtarı yoksa yayımlamaz.
+
+Kullanıcı tarafında: `sha256sum -c SHA256SUMS` ve
+`kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub`. Herkes
+`scripts/reproducible_build.sh` ile aynı SHA-256'yı kendisi üretebilir.
+
+## 10. Test altyapısı
+
+| Ne | Nasıl |
+|---|---|
+| Birim + entegrasyon testleri | `cargo test --release` |
+| Eski/yeni biçim uyumluluğu (sabit dosyalar) | `scripts/compat_check.sh target/release/kaotik` |
+| Mutasyon testi (bozuk dosya asla farklı içerikle açılmaz) | `KAOTIK_MUTATIONS=1000 cargo test --release --test mutation` |
+| Fuzzing (libFuzzer) | `cd fuzz && cargo +nightly fuzz run keyfiles` (hedefler: `cargo fuzz list`) |
+| Kaotik üreteç istatistiği | `cargo test --release chaotic::tests::stat`, `cargo run --release --example chaos_stream \| dieharder -a -g 200` |
+| Tekrarlanabilir derleme | `scripts/reproducible_build.sh` |

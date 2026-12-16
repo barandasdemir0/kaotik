@@ -26,12 +26,17 @@ pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
         .t_cost(3)
         .build()
         .map_err(|e| Error::Crypto(e.to_string()))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = [0u8; KEY_LEN];
-    argon2
-        .hash_password_into(password.as_bytes(), salt, &mut key)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
     Ok(key)
+}
+
+/// Argon2id; çalışma belleği (m_cost KiB, paroladan türetilmiş ara bloklar) bizim tarafımızdan
+/// ayrılır ve iş bitince **sıfırlanır** (crate'in kendi `hash_password_into`'su sıfırlamadan bırakır).
+pub(crate) fn argon2id_into(a: &argon2::Argon2<'_>, password: &[u8], salt: &[u8], out: &mut [u8]) -> Result<()> {
+    let mut blocks = zeroize::Zeroizing::new(vec![argon2::Block::default(); a.params().block_count()]);
+    a.hash_password_into_with_memory(password, salt, out, &mut blocks[..])
+        .map_err(|e| Error::Crypto(e.to_string()))
 }
 
 /// kdf: 0 = PBKDF2, 1 = Argon2id. Eski dosyalar için geri uyumlu.

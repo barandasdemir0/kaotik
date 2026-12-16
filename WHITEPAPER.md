@@ -28,7 +28,7 @@ Sistem aşağıdaki konuda mutlak iddia yapmaz:
 
 ## 3. Kriptografik Mimarinin Özeti
 
-### 3.1 Kaotik Mod (v9: bağımsız anahtarlı kaskad)
+### 3.1 Kaotik Mod (v10: parçalı, bağımsız anahtarlı kaskad)
 
 ```text
 parola ──Argon2id(salt)──► ana anahtar ──HKDF-SHA512──┬─► k_kaos    ─► 8 kaotik katman
@@ -44,6 +44,11 @@ düz metin ─► rastgele dolgu ─► kaotik ─► XChaCha20-Poly1305 ─► 
   anahtarlanıyordu: AES kırılsaydı parola kaotik katman üzerinden Argon2id atlanarak denenebilirdi. v9 bunu kapatır.)
 * Başlığın tamamı (sürüm, salt, KDF, iki nonce) iki AEAD'de de AAD'dir; iki bağımsız etiket (Poly1305, GHASH).
 * v9 yalnızca Argon2id kabul eder (başlıkla zayıf KDF'ye düşürme yok). v2–v5 dosyaları okunur.
+* **v10**: aynı kaskad 1 MiB'lık parçalara uygulanır. Her parçanın kaotik tuzu ve iki AEAD'nin AAD'si
+  parça numarasını ve son-parça bayrağını içerir (kesme/ekleme/sıra değişikliği reddedilir). Parçalar
+  bağımsız olduğundan tüm çekirdeklerde işlenir; boyut sınırı yoktur, bellek sabittir. Dolgu son parçanın
+  içindedir. Nonce'lar parça numarasından türetilir: anahtarlar dosya başına yeni olduğundan tekrar imkânsızdır.
+* S-box sabit zamanlıdır (tablo gizli dizinle okunmaz).
 
 8 kaotik katmanın her biri: HKDF-SHA256 anahtar akışı XOR → anahtara bağlı Fisher–Yates permütasyonu
 (n! olasılık) → anahtara bağlı S-box (256! ≈ 2^1684 olasılık). Bu sayılar etkileyicidir ama **güvenlik sınırı

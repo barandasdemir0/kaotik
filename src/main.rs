@@ -244,6 +244,11 @@ enum Commands {
         /// yeter, 2 pay hiçbir şey söylemez). <ad>.share1..N yazılır, <ad>.key yazılmaz.
         #[arg(long)]
         split: Option<String>,
+        /// Gizli anahtarı YubiKey'e bağla (HMAC-SHA1 challenge-response yuvası: 1 veya 2).
+        /// Anahtar dosyası YubiKey takılı değilken açılamaz; KAOTIK_PASSWORD da verilirse ikisi birden gerekir.
+        /// `ykman` gerekir (KAOTIK_YKMAN ile başka yol verilebilir).
+        #[arg(long)]
+        yubikey: Option<u8>,
     },
     /// Mevcut gizli anahtarı Shamir paylarına böler (K/N). Anahtar parolalıysa KAOTIK_PASSWORD.
     Split {
@@ -292,12 +297,143 @@ enum Commands {
         #[arg(long = "share")]
         shares: Vec<String>,
     },
+    /// İmza anahtar çifti üretir: Ed25519 + ML-DSA-87 + SLH-DSA (üç matematik ailesi).
+    /// <ad>.sigkey gizli (0600), <ad>.sigpub paylaşılır.
+    SignKeygen {
+        #[arg(short, long)]
+        output: String,
+        /// Gizli anahtarı parolayla kilitle (KAOTIK_PASSWORD).
+        #[arg(long)]
+        protect: bool,
+    },
+    /// Dosyayı imzalar (varsayılan çıktı: <dosya>.sig).
+    Sign {
+        #[arg(short, long)]
+        input: String,
+        /// İmza gizli anahtarı (<ad>.sigkey). Kilitliyse KAOTIK_PASSWORD.
+        #[arg(long)]
+        key: String,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// İmzayı doğrular: üç imzanın üçü de geçerli olmalı. Başarısızlıkta çıkış kodu 1.
+    VerifySig {
+        #[arg(short, long)]
+        input: String,
+        /// İmza dosyası (varsayılan: <dosya>.sig)
+        #[arg(long)]
+        sig: Option<String>,
+        /// İmzalayanın açık anahtarı (<ad>.sigpub)
+        #[arg(long = "pub")]
+        public: String,
+    },
     /// Parolanın tahmini gücünü gösterir (yapay zekâ destekli tahmine karşı kalıp analizi).
     CheckPassword {
         /// Yoksa KAOTIK_PASSWORD.
         #[arg(short, long)]
         password: Option<String>,
     },
+}
+
+/// Gizli anahtar dosyası: düz (KPQS), parolalı (KKEY) ya da YubiKey'e bağlı (KYBK).
+fn load_secret_key(raw: &[u8]) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+    if yubikey::is_locked(raw) {
+        return kaotik::keyfile::secret_from_bytes(&yubikey::unlock(raw)?, None);
+    }
+    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+    kaotik::keyfile::secret_from_bytes(raw, pw.as_deref().map(|s| s.as_str()))
+}
+
+/// YubiKey HMAC-SHA1 challenge-response ile anahtar kilidi (KeePassXC'deki yöntem).
+///
+/// Dosya: `"KYBK" || 1 || yuva || parola_da_gerekli(1) || challenge(32) || KKEY`. Yanıt
+/// (160 bit) YubiKey içindeki ve **dışarı hiç çıkmayan** HMAC anahtarıyla hesaplanır; KKEY kilidinin
+/// parolası bu yanıttan (ve istenirse ayrıca kullanıcı parolasından) oluşur. Fiziksel anahtar
+/// olmadan dosya açılamaz; çalınan dosya 2^160 yanıt uzayında kaba kuvvete açık değildir.
+mod yubikey {
+    use super::PASSWORD_ENV;
+    use zeroize::Zeroizing;
+
+    const MAGIC: &[u8; 4] = b"KYBK";
+    const HDR: usize = 4 + 1 + 1 + 1 + 32;
+
+    pub fn is_locked(b: &[u8]) -> bool {
+        b.len() > HDR && &b[..4] == MAGIC
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// `ykman otp calculate <yuva> <challenge>` → 20 baytlık yanıt. Kabuk kullanılmaz.
+    fn respond(slot: u8, challenge: &[u8; 32]) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+        let err = |m: String| kaotik::Error::Format(format!("YubiKey: {m}"));
+        if slot != 1 && slot != 2 {
+            return Err(err("slot must be 1 or 2".into()));
+        }
+        let prog = std::env::var("KAOTIK_YKMAN").unwrap_or_else(|_| "ykman".into());
+        eprintln!("YubiKey: touch the key if it blinks...");
+        let out = std::process::Command::new(&prog)
+            .args(["otp", "calculate", &slot.to_string(), &hex(challenge)])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| err(format!("cannot run {prog}: {e} (install YubiKey Manager)")))?;
+        if !out.status.success() {
+            return Err(err(format!("{prog} failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase());
+        if text.len() != 40 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(err("unexpected response (is the slot configured for HMAC-SHA1 challenge-response?)".into()));
+        }
+        let v = (0..20).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16)).collect::<Result<Vec<_>, _>>();
+        Ok(Zeroizing::new(v.map_err(|_| err("bad response".into()))?))
+    }
+
+    fn key_password(resp: &[u8], user: Option<&str>) -> Zeroizing<String> {
+        let mut s = Zeroizing::new(format!("kaotik-yubikey-v1:{}", hex(resp)));
+        if let Some(u) = user {
+            s.push(':');
+            s.push_str(u);
+        }
+        s
+    }
+
+    fn user_password() -> Option<Zeroizing<String>> {
+        std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new)
+    }
+
+    pub fn lock(slot: u8, secret: &[u8]) -> kaotik::Result<Vec<u8>> {
+        let mut challenge = [0u8; 32];
+        kaotik::crypto::random_bytes(&mut challenge)?;
+        let resp = respond(slot, &challenge)?;
+        let user = user_password();
+        if let Some(u) = &user {
+            kaotik::validate_password(u)?;
+        }
+        let pw = key_password(&resp, user.as_deref().map(|s| s.as_str()));
+        let mut out = Vec::with_capacity(HDR + secret.len() + 128);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[1, slot, user.is_some() as u8]);
+        out.extend_from_slice(&challenge);
+        out.extend_from_slice(&kaotik::keystore::lock(&pw, secret, kaotik::keystore::KdfParams::default())?);
+        Ok(out)
+    }
+
+    pub fn unlock(b: &[u8]) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+        if !is_locked(b) || b[4] != 1 || b[6] > 1 {
+            return Err(kaotik::Error::Format("Not a YubiKey-bound key file".into()));
+        }
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&b[7..HDR]);
+        let resp = respond(b[5], &challenge)?;
+        let user = if b[6] == 1 {
+            Some(user_password().ok_or_else(|| kaotik::Error::Password("This key also needs KAOTIK_PASSWORD".into()))?)
+        } else {
+            None
+        };
+        let pw = key_password(&resp, user.as_deref().map(|s| s.as_str()));
+        kaotik::keystore::unlock(&pw, &b[HDR..])
+    }
 }
 
 /// "K/N" → (k, n)
@@ -403,7 +539,31 @@ fn get_password(env_pass: Option<String>, arg_pass: Option<String>) -> kaotik::R
     Ok(pwd)
 }
 
+/// Süreç sertleştirme (anahtarlar ve düz metin bellekteyken):
+/// - Çekirdek dökümü (core dump) kapalı: çöken süreçte bellek diske yazılmaz.
+/// - Linux: "dumpable" bayrağı kapalı → aynı kullanıcının diğer süreçleri `ptrace` ya da
+///   `/proc/<pid>/mem` ile belleği okuyamaz (root hariç).
+///
+/// Bellek kilitleme (`mlockall`) bilerek yok: büyük dosyalarda `RLIMIT_MEMLOCK` aşılınca
+/// ayırmalar başarısız olur. Takas alanı (swap) için işletim sisteminde şifreli swap önerilir.
+fn harden_process() {
+    #[cfg(unix)]
+    {
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: yalnızca bu sürecin kendi limitini düşürür; `none` geçerli bir yerel yapıdır.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: argümanları tam sayı olan, yalnızca bu sürecin bir bayrağını değiştiren çağrı.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
 fn main() {
+    harden_process();
     if let Err(e) = run() {
         eprintln!("Error: {}", e);
         std::process::exit(1);
@@ -829,9 +989,30 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }
-        Commands::Keygen { output, protect, keyring, split } => {
+        Commands::Keygen { output, protect, keyring, split, yubikey } => {
             let sk = kaotik::keyfile::generate()?;
             let pk = sk.public_key();
+            if let Some(slot) = yubikey {
+                if protect || keyring.is_some() || split.is_some() {
+                    return Err(kaotik::Error::Format("--yubikey cannot be combined with --protect, --keyring or --split".into()));
+                }
+                let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
+                for p in [&key_path, &pub_path] {
+                    if std::path::Path::new(p).exists() {
+                        return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
+                    }
+                }
+                let blob = yubikey::lock(slot, &kaotik::keyfile::secret_to_bytes(&sk))?;
+                create_new_private(&key_path)?.write_all(&blob)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&pub_path)?
+                    .write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
+                eprintln!("Secret key: {key_path} (bound to YubiKey slot {slot})\nPublic key: {pub_path} (share this)");
+                println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
+                return Ok(());
+            }
             if let Some(spec) = split {
                 if protect || keyring.is_some() {
                     return Err(kaotik::Error::Format("--split cannot be combined with --protect or --keyring".into()));
@@ -887,8 +1068,7 @@ fn run() -> kaotik::Result<()> {
         }
         Commands::Split { key, split, output } => {
             let raw = Zeroizing::new(std::fs::read(&key)?);
-            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
-            let sk = kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
+            let sk = load_secret_key(&raw)?;
             write_shares(&sk, &split, &output)?;
             eprintln!("Now store the shares in different places and delete {key} if you no longer want a single copy.");
             Ok(())
@@ -920,10 +1100,7 @@ fn run() -> kaotik::Result<()> {
                 _ => return Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
             };
             let sk = match raw {
-                Some(raw) => {
-                    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
-                    kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?
-                }
+                Some(raw) => load_secret_key(&raw)?,
                 None => load_shares(&shares)?,
             };
             let reader = io::BufReader::new(File::open(&input)?);
@@ -931,6 +1108,49 @@ fn run() -> kaotik::Result<()> {
             let mut w = io::BufWriter::new(f);
             kaotik::keyfile::open(&sk, reader, &mut w)?;
             guard.commit(w)?;
+            Ok(())
+        }
+        Commands::SignKeygen { output, protect } => {
+            let (key_path, pub_path) = (format!("{output}.sigkey"), format!("{output}.sigpub"));
+            for p in [&key_path, &pub_path] {
+                if std::path::Path::new(p).exists() {
+                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
+                }
+            }
+            let sk = kaotik::signfile::SigningKey::generate()?;
+            let secret = sk.to_bytes();
+            let secret_out = if protect {
+                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                kaotik::validate_password(&pw)?;
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+            } else {
+                secret
+            };
+            create_new_private(&key_path)?.write_all(&secret_out)?;
+            let vk = sk.verifying_key();
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_path)?.write_all(&vk.to_bytes())?;
+            eprintln!("Signing key: {key_path} (keep it private)\nPublic key: {pub_path} (publish this)");
+            println!("Fingerprint: {}", vk.fingerprint());
+            Ok(())
+        }
+        Commands::Sign { input, key, output } => {
+            let raw = Zeroizing::new(std::fs::read(&key)?);
+            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+            let sk = kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
+            let sig = sk.sign(io::BufReader::new(File::open(&input)?))?;
+            let out = output.unwrap_or_else(|| format!("{input}.sig"));
+            let (guard, f) = AtomicOutput::create(&out)?;
+            let mut w = io::BufWriter::new(f);
+            w.write_all(&sig)?;
+            guard.commit(w)?;
+            eprintln!("Signature: {out}");
+            Ok(())
+        }
+        Commands::VerifySig { input, sig, public } => {
+            let vk = kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(&public)?)?;
+            let sig = std::fs::read(sig.unwrap_or_else(|| format!("{input}.sig")))?;
+            vk.verify(io::BufReader::new(File::open(&input)?), &sig)?;
+            println!("OK: valid signature (Ed25519 + ML-DSA-87 + SLH-DSA), signer {}", vk.fingerprint());
             Ok(())
         }
         Commands::CheckPassword { password } => {

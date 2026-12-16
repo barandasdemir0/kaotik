@@ -26,6 +26,29 @@ jobs:
       - name: Python binding smoke test
         if: runner.os == 'Linux'
         run: cd bindings/python && python3 test_kaotik.py
+      - name: Old and new file formats still open (fixtures)
+        if: runner.os != 'Windows'
+        run: |
+          cargo build --release --offline --bin kaotik
+          scripts/compat_check.sh target/release/kaotik
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --offline --features ffi --all-targets -- -D warnings
+
+  reproducible:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Two builds in different paths must be byte-identical
+        run: scripts/reproducible_build.sh
 
   vendor-integrity:
     runs-on: ubuntu-latest

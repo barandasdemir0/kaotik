@@ -31,7 +31,7 @@ Program **komut satırı (CLI)** çalışır: `kaotik <komut> <seçenekler>`.
 
 **Üç mod:**
 
-1. **kaotik** — Parola → Argon2id → HKDF ile üç **bağımsız** anahtar: 8 katman kaotik (XOR, permütasyon, S-box) + XChaCha20-Poly1305 + AES-256-GCM. Gizliliği bozmak için üç katmanın üçü de kırılmalı. Bellekte işlenir (max 256 MiB). Eski (v2–v5) kaotik dosyalar açılır; `kaotik migrate --to kaotik` ile v9'a taşınır.
+1. **kaotik** — Parola → Argon2id → HKDF ile üç **bağımsız** anahtar: 8 katman kaotik (XOR, permütasyon, sabit zamanlı S-box) + XChaCha20-Poly1305 + AES-256-GCM. Gizliliği bozmak için üç katmanın üçü de kırılmalı. v10: 1 MiB'lık parçalar tüm çekirdeklerde, akışlı, boyut sınırı yok. Eski (v2–v9) kaotik dosyalar açılır; `kaotik migrate --to kaotik` ile taşınır.
 2. **aes** — Sadece parola + AES-256-GCM, 64 KiB bloklarla (streaming). Büyük dosyalar için uygun.
 3. **kyber** — NIST Kyber-768 (kuantum direnci). Şifrelerken bir **anahtar dosyası** (örn. `secret.key`) oluşturulur; bu dosya parola ile korunur. Çözerken hem parola hem bu anahtar dosyası gerekir.
 
@@ -163,6 +163,15 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 3. Her yeni şifrelemede rastgele `salt` ve `nonce` üretilir; aynı parola/girdi ile bile metadata tekrar etmez.
 4. AES streaming modunda (format v8) her blok için `nonce_for_chunk` ile benzersiz nonce türetilir; başlık, blok sırası ve son-blok bayrağı AAD ile doğrulanır (dosya sonunun kesilmesi tespit edilir).
 
+## Öne çıkanlar
+
+* **Parolasız şifreleme** (`keygen` / `seal` / `open`), birden çok alıcı (`--to` tekrarlanır).
+* **Shamir anahtar payları** (`keygen --split 3/5`, `open --share`): k−1 pay matematiksel olarak hiçbir şey söylemez.
+* **YubiKey** (`keygen --yubikey 2`): anahtar fiziksel cihaz olmadan açılmaz.
+* **Üçlü imza** (`sign-keygen` / `sign` / `verify-sig`): Ed25519 + ML-DSA-87 + SLH-DSA.
+* **İmzalı, tekrarlanabilir sürümler** (`.github/workflows/release.yml`, `scripts/reproducible_build.sh`).
+* Ayrıntılar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md), güvenlik: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
+
 ## Performans
 
 Rust'ta çöp toplayıcı (GC) yoktur: bellek sahiplik kurallarıyla derleme anında yönetilir, duraklama olmaz.
@@ -186,8 +195,8 @@ eski dosyalar açılır, yeni dosyalar eski sürümle açılır (altın vektör 
 |------|------|-------|
 | `seal` / `open` (parolasız, ML-KEM-1024 + X25519) | 602 / 483 MB/s | ~750–845 / ~690–820 MB/s |
 | AES v8 şifrele / çöz (+Argon2id) | 614 / 494 MB/s | ~720–755 / ~755 MB/s |
-| Kaotik şifrele 64 MiB | 182 s | 71 s |
-| Kaotik çöz 64 MiB | ölçülemedi (>3 dk) | 95 s |
+| Kaotik şifrele 64 MiB | 182 s | 31 s (v10, sabit zamanlı S-box dahil) |
+| Kaotik çöz 64 MiB | ölçülemedi (>3 dk) | 29 s |
 
 Parola kilitli PQ akışı (~210–240 MB/s) ve küçük dosyalar Argon2id (64–256 MiB bellek) ile sınırlıdır: bu bilinçli
 olarak yavaştır (parola tahminini pahalı kılar). Kaotik modun kalan süresi tasarım gereği seri olan dizi üretecidir;
@@ -223,7 +232,7 @@ Oluşan kütüphanede `kaotik_encrypt_aes`, `kaotik_decrypt_aes`, `kaotik_verify
 | Konu | Açıklama |
 |------|----------|
 | **Integer kaotik çekirdek** | Kaotik modda f64 yerine tam sayı tabanlı durum geçişleri kullanılır. Bu, platformlar arası deterministik davranışı güçlendirir ve sayısal farklılık riskini düşürür. |
-| **Kaotik + büyük dosya** | Kaotik mod tüm plaintext’i belleğe alır (8 katman XOR + permütasyon + S-box). Çok büyük dosyalar için **AES modu** (streaming) kullanın. |
+| **Kaotik + büyük dosya** | v10 akışlıdır (sabit bellek, sınır yok) ama kaotik üreteç yavaştır (~2 MB/s, 4 çekirdek). Çok büyük dosyalar için `seal` veya `aes` daha hızlıdır. |
 | **S-box determinizm** | S-box sıralaması artık eşit `f64` değerlerde indeks ile kırılıyor; platformlar arası aynı girdi → aynı S-box. |
 | **Zayıf parola listesi** | Yalnızca sınırlı sayıda yaygın parola engelleniyor. Yüksek güvenlik ortamlarında harici liste (örn. rockyou) veya parola gücü (zxcvbn) entegrasyonu düşünülebilir. |
 | **cargo test (Windows)** | `pqcrypto-kyber` genelde ek C derleyici gerektirmez. Testler çalışmıyorsa MSVC toolchain ve güncel Rust sürümü kullanın. |

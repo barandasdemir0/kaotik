@@ -553,6 +553,22 @@ fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usiz
     Ok(())
 }
 
+/// Ham kaotik üreteç (1. katman dizisi), sonsuz akış. Yalnızca istatistiksel sınama araçları için
+/// (`examples/chaos_stream.rs` → PractRand / dieharder / TestU01); şifreleme API'si değildir.
+#[doc(hidden)]
+pub struct GeneratorStream(ChaosGen);
+
+impl GeneratorStream {
+    pub fn new(secret: &[u8], salt: &[u8]) -> Self {
+        let p = Zeroizing::new(derive_extended_params(secret, salt, 1, None));
+        Self(ChaosGen::new(&p))
+    }
+
+    pub fn fill(&mut self, out: &mut [u64]) {
+        self.0.fill(out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +602,90 @@ mod tests {
             reverse_chaotic_xor_layers(&mut d, b"kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
             assert_eq!(d, input(n), "n = {n}");
         }
+    }
+
+    // ── İstatistiksel testler: 2^20 × 64 bit = 64 Mbit üreteç çıktısı. Eşikler ±6σ: gerçekten
+    // rastgele bir kaynak bunları ~10⁻⁹ olasılıkla aşar; yapısal bir kusur ise kat kat aşar.
+
+    fn sample() -> Vec<u64> {
+        let mut v = vec![0u64; 1 << 20];
+        GeneratorStream::new(b"statistics", &[9u8; 32]).fill(&mut v);
+        v
+    }
+
+    fn z(observed: f64, expected: f64, sd: f64) -> f64 {
+        (observed - expected) / sd
+    }
+
+    #[test]
+    fn stat_monobit_and_bit_positions() {
+        let v = sample();
+        let n = v.len() as f64;
+        let ones: u64 = v.iter().map(|x| x.count_ones() as u64).sum();
+        let zt = z(ones as f64, n * 32.0, (n * 64.0).sqrt() / 2.0);
+        assert!(zt.abs() < 6.0, "monobit z = {zt}");
+        for bit in 0..64 {
+            let c = v.iter().filter(|x| (*x >> bit) & 1 == 1).count() as f64;
+            let zb = z(c, n / 2.0, n.sqrt() / 2.0);
+            assert!(zb.abs() < 6.0, "bit {bit} z = {zb}");
+        }
+    }
+
+    #[test]
+    fn stat_byte_chi_square() {
+        let v = sample();
+        let mut bins = [0u64; 256];
+        for x in &v {
+            for b in x.to_le_bytes() {
+                bins[b as usize] += 1;
+            }
+        }
+        let e = (v.len() * 8) as f64 / 256.0;
+        let chi: f64 = bins.iter().map(|&o| (o as f64 - e).powi(2) / e).sum();
+        // df = 255: ortalama 255, σ = √510 ≈ 22.6
+        let zc = z(chi, 255.0, 510f64.sqrt());
+        assert!(zc.abs() < 6.0, "chi² = {chi}");
+    }
+
+    #[test]
+    fn stat_runs_and_serial_correlation() {
+        let v = sample();
+        // Runs testi: akıştaki ardışık bit çiftlerinin farklı olma sayısı ≈ m/2 (m = bit sayısı − 1).
+        // Kelime içi: (x ^ x>>1) ilk 63 biti komşu çiftlerdir; kelimeler arası: önceki üst bit vs bu alt bit.
+        let within: u64 = v.iter().map(|x| ((x ^ (x >> 1)) & (u64::MAX >> 1)).count_ones() as u64).sum();
+        let across: u64 = v.windows(2).map(|w| (w[0] >> 63) ^ (w[1] & 1)).sum();
+        let m = (v.len() * 64 - 1) as f64;
+        let zr = z((within + across) as f64, m / 2.0, m.sqrt() / 2.0);
+        assert!(zr.abs() < 6.0, "runs z = {zr}");
+        // Ardışık çıktılar arası korelasyon (üst 53 bit, [0,1) aralığında).
+        let f: Vec<f64> = v.iter().map(|x| (x >> 11) as f64 / (1u64 << 53) as f64).collect();
+        let mean = f.iter().sum::<f64>() / f.len() as f64;
+        let var = f.iter().map(|a| (a - mean).powi(2)).sum::<f64>();
+        let cov: f64 = f.windows(2).map(|w| (w[0] - mean) * (w[1] - mean)).sum();
+        let r = cov / var;
+        assert!(r.abs() * (f.len() as f64).sqrt() < 6.0, "serial correlation r = {r}");
+    }
+
+    /// Kaosun tanımı: başlangıç koşuluna (anahtara) aşırı duyarlılık. Anahtarın **tek biti**
+    /// değişince çıktı bitlerinin ~yarısı değişmeli (çığ etkisi) — hem ham dizide hem katman çıktısında.
+    #[test]
+    fn avalanche_on_single_key_bit() {
+        let mut a = vec![0u64; 1 << 14];
+        let mut b = vec![0u64; 1 << 14];
+        GeneratorStream::new(b"avalanche-key-0", &[3u8; 32]).fill(&mut a);
+        GeneratorStream::new(b"avalanche-key-1", &[3u8; 32]).fill(&mut b); // '0'→'1': tek bit farkı
+        let diff: u32 = a.iter().zip(&b).map(|(x, y)| (x ^ y).count_ones()).sum();
+        let frac = diff as f64 / (a.len() * 64) as f64;
+        assert!((frac - 0.5).abs() < 0.01, "sequence avalanche {frac}");
+        assert_ne!(a[0], b[0], "ilk eleman bile farklı olmalı");
+
+        let mut x = vec![0u8; 1 << 16];
+        let mut y = vec![0u8; 1 << 16];
+        apply_chaotic_xor_layers(&mut x, b"avalanche-key-0", &[3u8; 32]).unwrap();
+        apply_chaotic_xor_layers(&mut y, b"avalanche-key-1", &[3u8; 32]).unwrap();
+        let diff: u32 = x.iter().zip(&y).map(|(p, q)| (p ^ q).count_ones()).sum();
+        let frac = diff as f64 / (x.len() * 8) as f64;
+        assert!((frac - 0.5).abs() < 0.01, "layer avalanche {frac}");
     }
 
     #[test]

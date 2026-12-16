@@ -107,6 +107,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -664,6 +665,7 @@ dependencies = [
  "hkdf",
  "hmac 0.12.1",
  "keyring",
+ "libc",
  "ml-dsa",
  "ml-kem",
  "pbkdf2",

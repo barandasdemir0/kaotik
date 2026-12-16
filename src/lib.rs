@@ -17,6 +17,7 @@ mod par;
 pub mod passhash;
 pub mod ratchet;
 pub mod shamir;
+pub mod signfile;
 pub mod stream;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nist_kyber;

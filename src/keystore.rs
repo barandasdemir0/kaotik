@@ -48,9 +48,7 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 3
     }
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password, salt, &mut key[..])
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    crate::crypto::argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password, salt, &mut key[..])?;
     Ok(key)
 }
 

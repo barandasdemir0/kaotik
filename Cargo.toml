@@ -27,7 +27,8 @@ sha2 = "0.10"
 pbkdf2 = "0.12"
 hkdf = "0.12"
 hmac = "0.12"
-argon2 = "0.5"
+# zeroize: Argon2id çalışma belleği (64+ MiB, paroladan türetilmiş ara değerler) kullanım sonrası sıfırlanır.
+argon2 = { version = "0.5", features = ["zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
 clap = { version = "4.4", features = ["derive"] }
 subtle = "2.6"
@@ -39,6 +40,10 @@ chacha20poly1305 = "0.11.0"
 slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"], optional = true }
 wasm-bindgen = { version = "0.2.100", optional = true }
+
+# CLI süreç sertleştirmesi (core dump kapatma, Linux'ta PR_SET_DUMPABLE). Zaten bağımlılık ağacında.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # En yüksek performans: tüm crate'ler arası satır içi açma (fat LTO) ve tek kod üretim birimi.
 # panic = "abort" BİLEREK yok: C FFI panikleri yakalayıp hata koduna çevirir (catch_unwind).
