@@ -132,7 +132,25 @@ pub fn generate_chaotic_key_hkdf(
     length: usize,
 ) -> Result<Vec<u8>> {
     let prk = chaotic_sequence_to_prk(chaotic_sequence, password, salt);
-    crypto::hkdf_expand(&prk, b"kaotik-key", length, Some(salt))
+    // HKDF-SHA256 tek seferde en fazla 255*32 bayt üretir. Kısa veride önceki çıktı birebir
+    // korunur (eski dosyalar açılır); daha uzun veride (eskiden hep hata veriyordu) blok
+    // numarası info'ya eklenerek ayrık bloklar türetilir.
+    const HKDF_MAX: usize = 255 * 32;
+    if length <= HKDF_MAX {
+        return crypto::hkdf_expand(&prk, b"kaotik-key", length, Some(salt));
+    }
+    let mut out = Vec::with_capacity(length);
+    let mut block: u64 = 0;
+    while out.len() < length {
+        let take = HKDF_MAX.min(length - out.len());
+        let mut info = b"kaotik-key-ext".to_vec();
+        info.extend_from_slice(&block.to_be_bytes());
+        let mut part = crypto::hkdf_expand(&prk, &info, take, Some(salt))?;
+        out.extend_from_slice(&part);
+        crypto::secure_zero(&mut part);
+        block += 1;
+    }
+    Ok(out)
 }
 
 /// Hibrit kaotik dizi: tam sayı tabanlı 6 farklı durum geçişinin çapraz bağlanmış birleşimi.

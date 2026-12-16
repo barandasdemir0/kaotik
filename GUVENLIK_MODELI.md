@@ -92,6 +92,8 @@ Ulaşılabilecek en iyi hedef şudur:
 | Düşük | Bilinmeyen KDF baytı sessizce PBKDF2'ye düşüyordu. | Reddedilir. |
 | Düşük | FFI `emit`: `into_boxed_slice` yeniden ayırınca düz metin heap'te sıfırlanmadan kalıyordu. | Kopyala + sıfırla. |
 | Düşük | CLI: Kyber gizli anahtar ve çözülmüş çıktılar herkesçe okunur izinle yazılıyordu; chaff/stego/plausible parolayı yalnızca komut satırından alıyordu. | 0600 izin; `KAOTIK_PASSWORD` / `KAOTIK_DECOY_PASSWORD` / `KAOTIK_HIDDEN_PASSWORD`. |
+| Yüksek | Kaotik modu ~8 KiB'den büyük her dosyada "HKDF expand failed" ile başarısız oluyordu (belgelenen sınır 256 MiB). | Bloklu türetme; küçük dosyalarda çıktı birebir aynı (geri uyumlu). |
+| Orta | Parola kuralı yalnızca bileşime bakıyordu; `TestPassword123!@#` gibi yapay zekâ tahmincilerinin ilk denediği parolalar kabul ediliyordu. | Kalıp farkındalıklı güç ölçümü (sözlük, leetspeak, yıl, klavye dizisi, tekrar); yeni şifrelemede ≥64 bit. Çözmede uygulanmaz (eski dosyalar açılır). |
 | Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
@@ -100,6 +102,20 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 - **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
 - **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
 - Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
+
+### İleri düzey yapay zekâ saldırılarına karşı duruş
+
+Varsayım: saldırganın elinde güçlü, siber güvenliğe özelleşmiş yapay zekâ modelleri var.
+
+| Yapay zekânın yapabildiği | Kaotik'teki karşılık |
+|---------------------------|----------------------|
+| Kodda açık bulmayı hızlandırmak (bu depodaki kritik parola atlatma açığı da böyle bulundu) | Aynı araçları **önce biz** kullanırız: düzenli yapay zekâ destekli denetim, fuzz (CI), haftalık `cargo audit`, Rust bellek güvenliği, özel/denetlenmemiş kodu azaltmak. |
+| İnsan alışkanlıklarını öğrenip parola tahmin etmek (PassGAN türü) | Kalıp farkındalıklı güç ölçümü (≥64 bit, `kaotik check-password`) + Argon2id (64–256 MiB): her tahmin fiziksel bellek ve zaman ister; yapay zekâ bunu ucuzlatamaz. |
+| Güç/zaman izlerinden derin öğrenmeyle anahtar sızdırmak (yan kanal) | Sabit zamanlı karşılaştırmalar, `ct_check`, standart sabit zamanlı kütüphaneler. Fiziksel erişimli saldırılar (güç ölçümü) kapsam dışıdır. |
+| Kriptanalizde yeni fikir üretmek | Matematik ilkellerinde (AES-256, XChaCha20, ML-KEM-1024, ML-DSA-87, SHA-2) bilinen güvenlik payı çok büyüktür; yine de **hibrit** tasarım tek bir problemin çözülmesine karşı sigortadır. Eski formatlar için `kaotik migrate` vardır. |
+
+Yapay zekâ, 2^128 / 2^256 boyutundaki anahtar uzayını aramayı hızlandıramaz; tehlike neredeyse
+her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
 
 ### Hâlâ bilinen sınırlar (dürüstçe)
 

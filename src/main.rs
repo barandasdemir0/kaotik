@@ -194,6 +194,33 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
+    /// Eski/zayıf biçimli bir dosyayı güncel biçime taşır (BIP-360'taki "savunmasız
+    /// çıktılardan zamanında göç" fikri): Kyber-768 (hibrit olmayan), PBKDF2'li kaotik,
+    /// kesmeye açık AES v4 → Argon2id + doğrulanmış akış (AES v8) veya güncel kaotik.
+    Migrate {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// Mevcut parola. Yoksa KAOTIK_PASSWORD.
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Yeni parola (zayıf parolayı yükseltmek için). Yoksa KAOTIK_NEW_PASSWORD; o da yoksa mevcut parola.
+        #[arg(long)]
+        new_password: Option<String>,
+        /// Eski Kyber dosyaları için gizli anahtar dosyası.
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Hedef: aes (önerilen, akışlı) veya kaotik.
+        #[arg(long, default_value = "aes")]
+        to: String,
+    },
+    /// Parolanın tahmini gücünü gösterir (yapay zekâ destekli tahmine karşı kalıp analizi).
+    CheckPassword {
+        /// Yoksa KAOTIK_PASSWORD.
+        #[arg(short, long)]
+        password: Option<String>,
+    },
 }
 
 fn get_password(env_pass: Option<String>, arg_pass: Option<String>) -> kaotik::Result<String> {
@@ -234,6 +261,11 @@ fn run() -> kaotik::Result<()> {
         } => {
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
+            // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
+            if let Err(e) = kaotik::validate_password(&pwd) {
+                pwd.zeroize();
+                return Err(e);
+            }
             let mutation_seed = if mutating {
                 cli_ext::read_mutation_seed(&state_dir)
             } else {
@@ -514,6 +546,70 @@ fn run() -> kaotik::Result<()> {
             let opened = Zeroizing::new(cli_ext::plausible_open(&blob, &password)
                 .map_err(kaotik::Error::Format)?);
             create_private(&output)?.write_all(&opened)?;
+            Ok(())
+        }
+        Commands::Migrate { input, output, password, new_password, key_file, to } => {
+            let old_pwd = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let new_pwd = Zeroizing::new(
+                new_password
+                    .or_else(|| std::env::var("KAOTIK_NEW_PASSWORD").ok().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| old_pwd.to_string()),
+            );
+            kaotik::validate_password(&new_pwd)?;
+            let blob = std::fs::read(&input)?;
+            let (version, fmt) = kaotik::read_header(&mut io::Cursor::new(&blob))?;
+            // CLI ile oluşturulan dosyalar bağlam türetilmiş parolayı, kütüphane/FFI ile
+            // oluşturulanlar ham parolayı kullanır: önce CLI biçimi, sonra ham parola denenir.
+            let old_ctx = Zeroizing::new(cli_ext::derive_context_password(&old_pwd, None, None, None));
+            let try_decrypt = |pw: &str| -> kaotik::Result<(Zeroizing<Vec<u8>>, String)> {
+                let mut plain = Zeroizing::new(Vec::new());
+                let from = match fmt {
+                    kaotik::FORMAT_KAOTIK => {
+                        decrypt_kaotik(io::Cursor::new(&blob), &mut *plain, pw)?;
+                        format!("kaotik v{version}")
+                    }
+                    kaotik::FORMAT_AES => {
+                        decrypt_aes(io::Cursor::new(&blob), &mut *plain, pw)?;
+                        format!("aes v{version}")
+                    }
+                    kaotik::FORMAT_KYBER => {
+                        let path = key_file
+                            .as_deref()
+                            .ok_or_else(|| kaotik::Error::Format("Kyber files need --key-file".into()))?;
+                        decrypt_kyber(io::Cursor::new(&blob), &mut *plain, pw, &mut File::open(path)?)?;
+                        format!("kyber-768 v{version}")
+                    }
+                    _ => return Err(kaotik::Error::Format("Unknown format".into())),
+                };
+                Ok((plain, from))
+            };
+            let (plain, from) = match try_decrypt(&old_ctx) {
+                Ok(r) => r,
+                Err(kaotik::Error::Crypto(_)) => try_decrypt(&old_pwd)?,
+                Err(e) => return Err(e),
+            };
+            let new_ctx = Zeroizing::new(cli_ext::derive_context_password(&new_pwd, None, None, None));
+            let mut out = Vec::new();
+            match to.to_lowercase().as_str() {
+                "aes" => encrypt_aes(io::Cursor::new(&plain[..]), &mut out, &new_ctx)?,
+                "kaotik" => encrypt_kaotik(io::Cursor::new(&plain[..]), &mut out, &new_ctx)?,
+                _ => return Err(kaotik::Error::Format("--to must be aes or kaotik".into())),
+            }
+            let (new_ver, _) = kaotik::read_header(&mut io::Cursor::new(&out))?;
+            File::create(&output)?.write_all(&out)?;
+            eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
+            Ok(())
+        }
+        Commands::CheckPassword { password } => {
+            let pwd = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let bits = kaotik::password_strength_bits(&pwd);
+            match kaotik::validate_password(&pwd) {
+                Ok(()) => println!("OK: ~{bits:.0} bits"),
+                Err(e) => {
+                    println!("WEAK: ~{bits:.0} bits");
+                    return Err(e);
+                }
+            }
             Ok(())
         }
     }

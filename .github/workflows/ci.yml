@@ -4,6 +4,10 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
+  # Yeni yayımlanan açıklar (RustSec) kod değişmese de her hafta yakalansın.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
 
 jobs:
   test:

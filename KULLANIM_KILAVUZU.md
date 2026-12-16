@@ -28,19 +28,19 @@ cargo build --release
 Kaotik mod (varsayılan):
 
 ```bash
-kaotik encrypt --input belge.txt --output belge.kaos --password "GucluParola16!"
+kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 AES modu:
 
 ```bash
-kaotik encrypt --input video.mp4 --output video.kaos --mode aes --password "GucluParola16!"
+kaotik encrypt --input video.mp4 --output video.kaos --mode aes --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 Kyber modu:
 
 ```bash
-kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "GucluParola16!" --key-out benim.key
+kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "mavi-kedi-yagmur-kalem-orman" --key-out benim.key
 ```
 
 ### 2.2 Çözme
@@ -48,13 +48,13 @@ kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "Gu
 Kaotik veya AES:
 
 ```bash
-kaotik decrypt --input belge.kaos --output belge_acik.txt --password "GucluParola16!" --mode kaotik
+kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-yagmur-kalem-orman" --mode kaotik
 ```
 
 Kyber:
 
 ```bash
-kaotik decrypt --input gizli.kaos --output gizli_acik.txt --mode kyber --password "GucluParola16!" --key-file benim.key
+kaotik decrypt --input gizli.kaos --output gizli_acik.txt --mode kyber --password "mavi-kedi-yagmur-kalem-orman" --key-file benim.key
 ```
 
 ### 2.3 Doğrulama
@@ -133,7 +133,7 @@ Bu üç kontrol yeşil ise temel kalite kapısı geçilmiş olur.
 Yanlis parola durumunda hata yerine sahte ama anlamli gorunen cikti uretilir:
 
 ```bash
-kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "GucluParola16!" --honey
+kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "mavi-kedi-yagmur-kalem-orman" --honey
 ```
 
 ### 8.2 Chaffing and Winnowing
@@ -141,13 +141,13 @@ kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "Gu
 Gercek payload etrafina sahte paketler ekleme:
 
 ```bash
-kaotik chaff-pack --input payload.bin --output payload.chaff --password "GucluParola16!" --fake-packets 128
+kaotik chaff-pack --input payload.bin --output payload.chaff --password "mavi-kedi-yagmur-kalem-orman" --fake-packets 128
 ```
 
 Gercek payload'u geri cikarma:
 
 ```bash
-kaotik chaff-unpack --input payload.chaff --output payload_real.bin --password "GucluParola16!"
+kaotik chaff-unpack --input payload.chaff --output payload_real.bin --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 ### 8.3 Dead Man's Switch
@@ -169,13 +169,13 @@ kaotik unseal-switch --input belge.switch --output belge.kaos --emergency-key "A
 Sifreli veriyi tasiyici dosya icine LSB tabanli gizleme:
 
 ```bash
-kaotik stego-embed --carrier video.bin --input belge.kaos --output video_stego.bin --password "GucluParola16!"
+kaotik stego-embed --carrier video.bin --input belge.kaos --output video_stego.bin --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 Gomulu veriyi cikarma:
 
 ```bash
-kaotik stego-extract --input video_stego.bin --output belge.kaos --password "GucluParola16!"
+kaotik stego-extract --input video_stego.bin --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 ### 8.5 Multi-Dimensional Key
@@ -183,7 +183,7 @@ kaotik stego-extract --input video_stego.bin --output belge.kaos --password "Guc
 Parolaya ek baglam katmanlari (GPS ve zaman slotu):
 
 ```bash
-kaotik encrypt --input belge.txt --output belge.kaos --password "GucluParola16!" --gps "41.0082,28.9784" --time-slot "night-03"
+kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --gps "41.0082,28.9784" --time-slot "night-03"
 ```
 
 Ayni baglam decrypt tarafinda da birebir verilmelidir.
@@ -193,7 +193,7 @@ Ayni baglam decrypt tarafinda da birebir verilmelidir.
 Her basarili sifrelemeden sonra lokal durum hash'i guncellenir; sonraki islemde anahtar baglami evrimlesir:
 
 ```bash
-kaotik encrypt --input belge.txt --output belge.kaos --password "GucluParola16!" --mutating
+kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
 Not: mutation state dosyasi calisma dizininde `.kaotik_mutation_state` olarak tutulur.
@@ -217,13 +217,13 @@ kaotik plausible-open --input vault.pdn --output cikti.txt --password "DecoyParo
 Bu uc katmani encrypt/decrypt akisina opsiyonel olarak ekleyebilirsin:
 
 ```bash
-kaotik encrypt --input belge.txt --output belge.kaos --password "GucluParola16!" --entropy-poison --polymorphic --quantum-canary
+kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --entropy-poison --polymorphic --quantum-canary
 ```
 
 Decrypt tarafinda ayni bayraklar verilmeli:
 
 ```bash
-kaotik decrypt --input belge.kaos --output belge_acik.txt --password "GucluParola16!" --entropy-poison --polymorphic --quantum-canary
+kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-yagmur-kalem-orman" --entropy-poison --polymorphic --quantum-canary
 ```
 
 Not:

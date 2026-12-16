@@ -24,7 +24,7 @@ pub mod ffi;
 pub mod wasm;
 
 pub use error::{Error, Result};
-pub use password::validate_password;
+pub use password::{estimate_bits as password_strength_bits, validate_password};
 pub use format::{
     read_header, read_encrypted_secret_key, read_aes_chunked_start, write_header,
     write_encrypted_secret_key, write_aes_chunked_start,
@@ -146,7 +146,7 @@ pub fn encrypt_kaotik<R: Read, W: Write>(mut reader: R, mut writer: W, password:
 pub fn decrypt_kaotik<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
     let start = Instant::now();
     let result = (|| {
-        validate_password(password)?;
+        password::check_decrypt_password(password)?;
         let (version, format_byte) = format::read_header(&mut reader)?;
         if format_byte != format::FORMAT_KAOTIK {
             return Err(Error::Format("Not a Kaotik format file".into()));
@@ -289,7 +289,7 @@ pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
 pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
     let start = Instant::now();
     let result = (|| {
-        validate_password(password)?;
+        password::check_decrypt_password(password)?;
         let (version, format_byte) = format::read_header(&mut reader)?;
         if format_byte != format::FORMAT_AES {
             return Err(Error::Format("Not an AES format file".into()));
@@ -389,7 +389,7 @@ pub fn decrypt_kyber<R: Read, W: Write>(
 ) -> Result<()> {
     let start = Instant::now();
     let result = (|| {
-        validate_password(password)?;
+        password::check_decrypt_password(password)?;
         // Anahtar dosyası birkaç KiB'tır; büyük/zararlı dosyada belleği şişirmemek için sınırla.
         let (_key_ver, key_salt, key_kdf, key_nonce, encrypted_sk) =
             format::read_encrypted_secret_key(&mut key_file_reader.take(64 * 1024))?;
@@ -476,13 +476,13 @@ mod tests {
     use crate::crypto::SALT_LEN;
     use std::io::Cursor;
 
-    const TEST_PASSWORD: &str = "TestPassword123!@#";
+    const TEST_PASSWORD: &str = "kX9#vL2qT!m8Rz4$wP7n";
 
     #[test]
     fn test_password_validation() {
         assert!(validate_password(TEST_PASSWORD).is_ok());
         assert!(validate_password("short").is_err());
-        assert!(validate_password("nouppercase123!@#").is_err());
+        assert!(validate_password("TestPassword123!@#").is_err());
     }
 
     #[test]
@@ -564,8 +564,19 @@ mod tests {
         let mut cipher = Vec::new();
         encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
         let mut dec = Vec::new();
-        let err = decrypt_kaotik(Cursor::new(&cipher), &mut dec, "WrongPassword123!@#").unwrap_err();
+        let err = decrypt_kaotik(Cursor::new(&cipher), &mut dec, "Zq8!mW3#rT6@yP1$kL4n").unwrap_err();
         assert!(matches!(err, Error::Crypto(_)));
+    }
+
+    #[test]
+    fn test_kaotik_large_roundtrip() {
+        // Eskiden ~8 KiB üstü "HKDF expand failed" veriyordu.
+        let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        let mut cipher = Vec::new();
+        encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+        let mut dec = Vec::new();
+        decrypt_kaotik(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
+        assert_eq!(dec, plain);
     }
 
     #[test]
