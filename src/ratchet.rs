@@ -28,6 +28,9 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
+/// (header key, message number, message key) of a skipped message.
+type SkippedKey = (Zeroizing<[u8; 32]>, u32, Zeroizing<[u8; 32]>);
+
 const VERSION: u8 = 2;
 /// Düz başlık: KEM açık anahtarı + KEM şifreli metni + pn + n.
 const HEADER_LEN: usize = KEM_PUBLIC_LEN + KEM_CIPHERTEXT_LEN + 4 + 4;
@@ -101,7 +104,7 @@ pub struct Session {
     hkr: Option<Zeroizing<[u8; 32]>>,
     nhkr: Zeroizing<[u8; 32]>,
     /// Atlanmış mesaj anahtarları: (başlık anahtarı, mesaj no, mesaj anahtarı).
-    skipped: Vec<(Zeroizing<[u8; 32]>, u32, Zeroizing<[u8; 32]>)>,
+    skipped: Vec<SkippedKey>,
 }
 
 fn ad_for(initiator: &HybridVerifyingKey, responder: &HybridVerifyingKey) -> [u8; 32] {

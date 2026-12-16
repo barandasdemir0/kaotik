@@ -1,7 +1,7 @@
 // Çok katmanlı kaotik sistem: tam sayı tabanlı lojistik/henon/lorenz/rossler/tent/cubic benzeri
 // durum geçişleri, çapraz bağlama, bayt permütasyonu ve S-box ile çalışır.
-use crate::crypto;
 use crate::error::Result;
+use zeroize::{Zeroize, Zeroizing};
 
 const LAYERS: u32 = 8;
 const WARMUP_ROUNDS: usize = 512;
@@ -53,12 +53,12 @@ fn rossler_mix(x: u64, y: u64, z: u64, a: u64, b: u64, c: u64) -> (u64, u64, u64
 
 #[inline(always)]
 fn tent_step(x: u64, mu: u64) -> u64 {
-    let threshold = mu | 1;
-    if x < threshold {
-        x.wrapping_shl(1) ^ mu.rotate_left(3)
-    } else {
-        (!x).wrapping_shl(1).wrapping_add(mu.rotate_right(5))
-    }
+    // Dalsız seçim: koşul kaotik (≈%50 rastgele) olduğundan dallanma tahmini sürekli şaşar;
+    // maske ile seçim hem daha hızlı hem de veri-bağımlı zamanlama sızdırmaz.
+    let lo = x.wrapping_shl(1) ^ mu.rotate_left(3);
+    let hi = (!x).wrapping_shl(1).wrapping_add(mu.rotate_right(5));
+    let m = ((x < (mu | 1)) as u64).wrapping_neg();
+    (lo & m) | (hi & !m)
 }
 
 #[inline(always)]
@@ -111,153 +111,168 @@ fn derive_extended_params(
     out
 }
 
-fn chaotic_sequence_to_prk(sequence: &[u64], password: &str, salt: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut chaotic_bytes = Vec::with_capacity(sequence.len() * 8);
-    for &v in sequence {
-        chaotic_bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let mut combined = chaotic_bytes;
-    combined.extend_from_slice(salt);
-    combined.extend_from_slice(password.as_bytes());
-    let mut hasher = Sha256::new();
-    hasher.update(&combined);
-    hasher.finalize().to_vec()
+/// Dizinin iki özeti, dizi akarken parça parça (dizi hiç saklanmaz):
+/// katman özeti = SHA256(dizi), PRK = SHA256(dizi || salt || parola). Eski kodla bayt bayt aynı.
+struct SeqDigest {
+    layer: sha2::Sha256,
+    prk: sha2::Sha256,
+    buf: Zeroizing<[u8; 8 * 512]>,
 }
 
-pub fn generate_chaotic_key_hkdf(
-    chaotic_sequence: &[u64],
-    password: &str,
-    salt: &[u8],
-    length: usize,
-) -> Result<Vec<u8>> {
-    let prk = chaotic_sequence_to_prk(chaotic_sequence, password, salt);
-    // HKDF-SHA256 tek seferde en fazla 255*32 bayt üretir. Kısa veride önceki çıktı birebir
-    // korunur (eski dosyalar açılır); daha uzun veride (eskiden hep hata veriyordu) blok
-    // numarası info'ya eklenerek ayrık bloklar türetilir.
-    const HKDF_MAX: usize = 255 * 32;
-    if length <= HKDF_MAX {
-        return crypto::hkdf_expand(&prk, b"kaotik-key", length, Some(salt));
+impl SeqDigest {
+    fn new() -> Self {
+        use sha2::Digest;
+        Self { layer: sha2::Sha256::new(), prk: sha2::Sha256::new(), buf: Zeroizing::new([0u8; 8 * 512]) }
     }
-    let mut out = Vec::with_capacity(length);
-    let mut block: u64 = 0;
-    while out.len() < length {
-        let take = HKDF_MAX.min(length - out.len());
-        let mut info = b"kaotik-key-ext".to_vec();
-        info.extend_from_slice(&block.to_be_bytes());
-        let mut part = crypto::hkdf_expand(&prk, &info, take, Some(salt))?;
-        out.extend_from_slice(&part);
-        crypto::secure_zero(&mut part);
-        block += 1;
+
+    fn update(&mut self, seq: &[u64]) {
+        use sha2::Digest;
+        for part in seq.chunks(512) {
+            let bytes = &mut self.buf[..part.len() * 8];
+            for (dst, v) in bytes.chunks_exact_mut(8).zip(part) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            self.layer.update(&*bytes);
+            self.prk.update(&*bytes);
+        }
     }
-    Ok(out)
+
+    fn finish(mut self, password: &str, salt: &[u8]) -> ([u8; 32], Zeroizing<[u8; 32]>) {
+        use sha2::Digest;
+        self.prk.update(salt);
+        self.prk.update(password.as_bytes());
+        (self.layer.finalize().into(), Zeroizing::new(self.prk.finalize().into()))
+    }
 }
 
-/// Hibrit kaotik dizi: tam sayı tabanlı 6 farklı durum geçişinin çapraz bağlanmış birleşimi.
-fn generate_hybrid_sequence(
-    password: &str,
-    salt: &[u8],
-    layer: u32,
-    length: usize,
-    prev_layer_hash: Option<&[u8; 32]>,
-) -> Vec<u64> {
-    let p = derive_extended_params(password, salt, layer, prev_layer_hash);
-    let mut out = Vec::with_capacity(length);
+/// HKDF-SHA256 tek seferde en fazla 255*32 bayt üretir.
+const HKDF_MAX: usize = 255 * 32;
 
-    let mut seed = p[0] ^ p[5].rotate_left(7) ^ p[11].rotate_right(9);
-    let mut x_log = splitmix64(&mut seed);
-    let mut hx = splitmix64(&mut seed);
-    let mut hy = splitmix64(&mut seed);
-    let mut lx = splitmix64(&mut seed);
-    let mut ly = splitmix64(&mut seed);
-    let mut lz = splitmix64(&mut seed);
-    let mut rx = splitmix64(&mut seed);
-    let mut ry = splitmix64(&mut seed);
-    let mut rz = splitmix64(&mut seed);
-    let mut x_tent = splitmix64(&mut seed);
-    let mut x_cubic = splitmix64(&mut seed);
-
-    for _ in 0..WARMUP_ROUNDS {
-        x_log = logistic_step(x_log, p[1]);
-        (hx, hy) = henon_step(hx, hy, p[2], p[3]);
-        (lx, ly, lz) = lorenz_mix(lx, ly, lz, p[4], p[5], p[6]);
-        (rx, ry, rz) = rossler_mix(rx, ry, rz, p[7], p[8], p[9]);
-        x_tent = tent_step(x_tent, p[10]);
-        x_cubic = cubic_step(x_cubic, p[11]);
-        seed ^= x_log ^ hx ^ hy ^ lx ^ ly ^ lz ^ rx ^ ry ^ rz ^ x_tent ^ x_cubic;
-        let _ = splitmix64(&mut seed);
+/// Kaotik anahtar akışını doğrudan verinin üzerine XOR'lar (ayrı n baytlık anahtar tamponu yok).
+/// ≤ 8160 bayt: tek HKDF çıktısı (eski dosyalarla aynı). Daha uzun: bloklar (info = "kaotik-key-ext"
+/// || blok no) birbirinden bağımsızdır → çekirdeklere dağıtılır.
+fn xor_keystream(data: &mut [u8], prk: &[u8; 32], salt: &[u8]) -> Result<()> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let hk = Hkdf::<Sha256>::new(Some(salt), prk);
+    let fail = || crate::error::Error::Crypto("HKDF expand failed".into());
+    if data.len() <= HKDF_MAX {
+        let mut ks = Zeroizing::new([0u8; HKDF_MAX]);
+        hk.expand(b"kaotik-key", &mut ks[..data.len()]).map_err(|_| fail())?;
+        data.iter_mut().zip(ks.iter()).for_each(|(d, k)| *d ^= k);
+        return Ok(());
     }
+    let mut blocks: Vec<(u64, &mut [u8])> = data.chunks_mut(HKDF_MAX).enumerate().map(|(i, c)| (i as u64, c)).collect();
+    crate::par::for_each_mut(&mut blocks, |(i, block)| {
+        let mut info = [0u8; 14 + 8];
+        info[..14].copy_from_slice(b"kaotik-key-ext");
+        info[14..].copy_from_slice(&i.to_be_bytes());
+        let mut ks = Zeroizing::new([0u8; HKDF_MAX]);
+        hk.expand(&info, &mut ks[..block.len()]).map_err(|_| fail())?;
+        block.iter_mut().zip(ks.iter()).for_each(|(d, k)| *d ^= k);
+        Ok(())
+    })
+}
 
-    for _ in 0..length {
-        for _ in 0..INNER_ROUNDS {
-            x_log = logistic_step(x_log ^ seed, p[1]);
-            (hx, hy) = henon_step(hx ^ x_log, hy ^ seed, p[2], p[3]);
-            (lx, ly, lz) = lorenz_mix(lx ^ hy, ly ^ hx, lz ^ x_log, p[4], p[5], p[6]);
-            (rx, ry, rz) = rossler_mix(rx ^ ly, ry ^ lz, rz ^ lx, p[7], p[8], p[9]);
-            x_tent = tent_step(x_tent ^ rz, p[10]);
-            x_cubic = cubic_step(x_cubic ^ rx, p[11]);
-            seed ^= x_log
-                .wrapping_add(hx)
-                .wrapping_add(hy)
-                .wrapping_add(lx)
-                .wrapping_add(ly)
-                .wrapping_add(lz)
-                .wrapping_add(rx)
-                .wrapping_add(ry)
-                .wrapping_add(rz)
-                .wrapping_add(x_tent)
-                .wrapping_add(x_cubic);
+/// Hibrit kaotik üreteç: tam sayı tabanlı 6 farklı durum geçişinin çapraz bağlanmış birleşimi.
+/// Tüm durum 24 kelimedir; kopyası bir "kontrol noktası"dır (dizi oradan aynen sürer).
+#[derive(Clone)]
+struct ChaosGen {
+    p: [u64; 12],
+    /// x_log, hx, hy, lx, ly, lz, rx, ry, rz, x_tent, x_cubic, seed
+    s: [u64; 12],
+}
+
+impl Drop for ChaosGen {
+    fn drop(&mut self) {
+        self.p.zeroize();
+        self.s.zeroize();
+    }
+}
+
+impl ChaosGen {
+    fn new(p: &[u64; 12]) -> Self {
+        let mut seed = p[0] ^ p[5].rotate_left(7) ^ p[11].rotate_right(9);
+        let mut s = [0u64; 12];
+        for v in &mut s[..11] {
+            *v = splitmix64(&mut seed);
+        }
+        let [mut x_log, mut hx, mut hy, mut lx, mut ly, mut lz, mut rx, mut ry, mut rz, mut x_tent, mut x_cubic, _] = s;
+        for _ in 0..WARMUP_ROUNDS {
+            x_log = logistic_step(x_log, p[1]);
+            (hx, hy) = henon_step(hx, hy, p[2], p[3]);
+            (lx, ly, lz) = lorenz_mix(lx, ly, lz, p[4], p[5], p[6]);
+            (rx, ry, rz) = rossler_mix(rx, ry, rz, p[7], p[8], p[9]);
+            x_tent = tent_step(x_tent, p[10]);
+            x_cubic = cubic_step(x_cubic, p[11]);
+            seed ^= x_log ^ hx ^ hy ^ lx ^ ly ^ lz ^ rx ^ ry ^ rz ^ x_tent ^ x_cubic;
             let _ = splitmix64(&mut seed);
         }
-        let mut mixed = x_log
-            ^ hx
-            ^ hy
-            ^ lx
-            ^ ly
-            ^ lz
-            ^ rx
-            ^ ry
-            ^ rz
-            ^ x_tent
-            ^ x_cubic
-            ^ seed;
-        mixed ^= mixed.rotate_left((p[0] as u32 & 31) + 1);
-        mixed = splitmix64(&mut mixed);
-        out.push(mixed);
-        seed ^= mixed;
+        s = [x_log, hx, hy, lx, ly, lz, rx, ry, rz, x_tent, x_cubic, seed];
+        Self { p: *p, s }
     }
 
-    out
+    /// Dizinin sonraki `out.len()` elemanı. Durum yerel değişkenlerde (yazmaçlarda) tutulur.
+    #[inline(never)]
+    fn fill(&mut self, out: &mut [u64]) {
+        let p = &self.p;
+        let [mut x_log, mut hx, mut hy, mut lx, mut ly, mut lz, mut rx, mut ry, mut rz, mut x_tent, mut x_cubic, mut seed] =
+            self.s;
+        let rot = (p[0] as u32 & 31) + 1;
+        for slot in out.iter_mut() {
+            for _ in 0..INNER_ROUNDS {
+                x_log = logistic_step(x_log ^ seed, p[1]);
+                (hx, hy) = henon_step(hx ^ x_log, hy ^ seed, p[2], p[3]);
+                (lx, ly, lz) = lorenz_mix(lx ^ hy, ly ^ hx, lz ^ x_log, p[4], p[5], p[6]);
+                (rx, ry, rz) = rossler_mix(rx ^ ly, ry ^ lz, rz ^ lx, p[7], p[8], p[9]);
+                x_tent = tent_step(x_tent ^ rz, p[10]);
+                x_cubic = cubic_step(x_cubic ^ rx, p[11]);
+                seed ^= x_log
+                    .wrapping_add(hx)
+                    .wrapping_add(hy)
+                    .wrapping_add(lx)
+                    .wrapping_add(ly)
+                    .wrapping_add(lz)
+                    .wrapping_add(rx)
+                    .wrapping_add(ry)
+                    .wrapping_add(rz)
+                    .wrapping_add(x_tent)
+                    .wrapping_add(x_cubic);
+                let _ = splitmix64(&mut seed);
+            }
+            let mut mixed = x_log ^ hx ^ hy ^ lx ^ ly ^ lz ^ rx ^ ry ^ rz ^ x_tent ^ x_cubic ^ seed;
+            mixed ^= mixed.rotate_left(rot);
+            mixed = splitmix64(&mut mixed);
+            *slot = mixed;
+            seed ^= mixed;
+        }
+        self.s = [x_log, hx, hy, lx, ly, lz, rx, ry, rz, x_tent, x_cubic, seed];
+    }
 }
 
-/// S-box (256 byte) kaotik orbit ile türetilir: sbox[i] = permütasyon(i)
-fn chaos_sbox(
-    sequence: &[u64],
-    password: &str,
-    salt: &[u8],
-    layer: u32,
-    prev_layer_hash: Option<&[u8; 32]>,
-) -> [u8; 256] {
-    let mut idx_val: Vec<(u64, u8)> = (0..256).map(|i| (0_u64, i as u8)).collect();
-    let p = derive_extended_params(password, salt, layer, prev_layer_hash);
-    let seq_seed = if sequence.is_empty() { 0 } else { sequence[0] };
+/// S-box (256 byte) kaotik orbit ile türetilir: sbox[i] = permütasyon(i).
+/// `head` = dizinin ilk min(n, 256) elemanı (yalnızca bunlar kullanılır).
+fn chaos_sbox(head: &[u64], p: &[u64; 12], layer: u32) -> [u8; 256] {
+    let mut idx_val = Zeroizing::new([(0_u64, 0_u8); 256]);
+    let seq_seed = head.first().copied().unwrap_or(0);
     let mut seed = p[0] ^ p[1] ^ seq_seed ^ ((layer as u64) << 48);
 
     for (i, entry) in idx_val.iter_mut().enumerate() {
-        let seq_mix = if sequence.is_empty() {
+        let seq_mix = if head.is_empty() {
             (i as u64).wrapping_mul(0x9e3779b97f4a7c15)
         } else {
-            sequence[i % sequence.len()]
+            head[i % head.len()]
         };
         seed ^= seq_mix.rotate_left((p[2] as u32 & 31) + 1);
-        let key = splitmix64(&mut seed) ^ p[i % p.len()];
-        entry.0 = key;
+        *entry = (splitmix64(&mut seed) ^ p[i % p.len()], i as u8);
     }
+    seed.zeroize();
 
-    idx_val.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Anahtarlar eşitse bayt değerine göre: eski `sort_by` ile aynı toplam sıra.
+    idx_val.sort_unstable();
     let mut sbox = [0u8; 256];
-    for (i, &(_, b)) in idx_val.iter().enumerate() {
-        sbox[i] = b;
+    for (dst, &(_, b)) in sbox.iter_mut().zip(idx_val.iter()) {
+        *dst = b;
     }
     sbox
 }
@@ -270,108 +285,259 @@ fn inv_sbox(sbox: &[u8; 256]) -> [u8; 256] {
     inv
 }
 
-/// Permütasyon indeksi: chaos dizisinden deterministik shuffle
-fn chaos_permutation(sequence: &[u64], length: usize) -> Vec<usize> {
-    let mut perm: Vec<usize> = (0..length).collect();
-    for i in (1..length).rev() {
-        let sample = if sequence.is_empty() {
-            (i as u64).wrapping_mul(0x9e3779b97f4a7c15)
-        } else {
-            sequence[i % sequence.len()]
-        };
-        let j = (sample as usize) % (i + 1);
-        perm.swap(i, j);
+/// Fisher–Yates seçimleri: `fy[i] = seq[i] mod (i+1)` (64-bit aritmetik, eski çıktıyla aynı).
+/// `i < n ≤ u32::MAX` olduğundan seçim `u32`'ye sığar: dizinin yarısı kadar bellek.
+#[inline]
+fn fill_fy(dst: &mut [u32], start: usize, seq: &[u64]) {
+    for (k, (d, &v)) in dst.iter_mut().zip(seq).enumerate() {
+        *d = (v % (start + k + 1) as u64) as u32;
     }
-    perm
 }
 
-fn apply_permutation(data: &mut [u8], perm: &[usize]) {
-    let n = data.len();
-    let mut out = vec![0u8; n];
-    for i in 0..n {
-        out[perm[i]] = data[i];
+/// Eski `out[perm[i]] = data[i]` dağıtımı: aynı yer değiştirmeler **artan** sırada, yerinde
+/// (perm dizisi ve n baytlık geçici tampon gerekmez).
+fn permute(data: &mut [u8], fy: &[u32]) {
+    for (i, &j) in fy.iter().enumerate().skip(1) {
+        data.swap(i, j as usize);
     }
-    data.copy_from_slice(&out);
 }
 
-fn apply_permutation_inv(data: &mut [u8], perm: &[usize]) {
-    let n = data.len();
-    let mut out = vec![0u8; n];
-    for i in 0..n {
-        out[i] = data[perm[i]];
+/// Tersi (`out[i] = data[perm[i]]`): aynı yer değiştirmeler **azalan** sırada.
+fn unpermute(data: &mut [u8], fy: &[u32]) {
+    for (i, &j) in fy.iter().enumerate().skip(1).rev() {
+        data.swap(i, j as usize);
     }
-    data.copy_from_slice(&out);
 }
 
-/// Katman zinciri: her katmanın seq hash'i bir sonrakine prev olarak verilir (deterministik).
-fn layer_hashes(password: &str, salt: &[u8], length: usize) -> [[u8; 32]; 9] {
-    use sha2::{Digest, Sha256};
-    let mut hashes = [[0u8; 32]; 9];
-    for layer in 1..=LAYERS {
-        let prev = if layer == 1 {
-            None
-        } else {
-            Some(&hashes[(layer - 1) as usize])
-        };
-        let seq = generate_hybrid_sequence(password, salt, layer, length, prev);
-        let mut hasher = Sha256::new();
-        for &v in &seq {
-            hasher.update(v.to_le_bytes());
+fn check_len(len: usize) -> Result<()> {
+    if len > u32::MAX as usize {
+        return Err(crate::error::Error::Format("Kaotik layer input too large".into()));
+    }
+    Ok(())
+}
+
+/// Üretim parça boyu (eleman). Aynı zamanda kontrol noktası aralığı.
+const CHUNK: usize = 1 << 13;
+/// Bundan kısa dizilerde iş parçacığı açmak kazandırmaz.
+const PIPELINE_MIN: usize = 4 * CHUNK;
+
+/// Bir katmanın dizisinden türetilen her şey. Dizinin kendisi (8n bayt) hiç saklanmaz.
+struct Layer {
+    /// SHA256(dizi): bir sonraki katmanın parametrelerine zincirlenir.
+    hash: [u8; 32],
+    prk: Zeroizing<[u8; 32]>,
+    sbox: [u8; 256],
+    /// Fisher–Yates seçimleri (4n bayt); `checkpoints` varsa saklanmamıştır.
+    fy: Zeroizing<Vec<u32>>,
+    /// Her `CHUNK` başındaki üreteç durumu: `fy` buradan paralel yeniden üretilir.
+    checkpoints: Option<Vec<ChaosGen>>,
+}
+
+/// Katman dizisini üretir. Çok çekirdekte üreteç ayrı iş parçacığında koşar; özetleme ve
+/// Fisher–Yates seçimleri eşzamanlı yapılır (kritik yol yalnızca seri üreteçtir).
+fn produce_layer(password: &str, salt: &[u8], layer: u32, n: usize, prev: Option<&[u8; 32]>, keep_fy: bool) -> Result<Layer> {
+    let p = Zeroizing::new(derive_extended_params(password, salt, layer, prev));
+    let mut gen = ChaosGen::new(&p);
+    let mut fy = Zeroizing::new(if keep_fy { vec![0u32; n] } else { Vec::new() });
+    let mut checkpoints = (!keep_fy).then(|| Vec::with_capacity(n.div_ceil(CHUNK)));
+    let mut digest = SeqDigest::new();
+    let mut head = Zeroizing::new([0u64; 256]);
+    let head_len = n.min(256);
+
+    let mut consume = |start: usize, chunk: &[u64]| {
+        digest.update(chunk);
+        if start == 0 {
+            head[..head_len].copy_from_slice(&chunk[..head_len]);
         }
-        hashes[layer as usize] = hasher.finalize().into();
+        if keep_fy {
+            fill_fy(&mut fy[start..start + chunk.len()], start, chunk);
+        }
+    };
+    if n >= PIPELINE_MIN && crate::par::workers() > 1 {
+        pipeline(&mut gen, n, checkpoints.as_mut(), &mut consume)?;
+    } else {
+        let mut buf = Zeroizing::new(vec![0u64; CHUNK.min(n)]);
+        for start in (0..n).step_by(CHUNK) {
+            if let Some(c) = checkpoints.as_mut() {
+                c.push(gen.clone());
+            }
+            let chunk = &mut buf[..CHUNK.min(n - start)];
+            gen.fill(chunk);
+            consume(start, chunk);
+        }
     }
-    hashes
+
+    let (hash, prk) = digest.finish(password, salt);
+    let sbox = chaos_sbox(&head[..head_len], &p, layer);
+    Ok(Layer { hash, prk, sbox, fy, checkpoints })
 }
 
+/// Üretici (ayrı iş parçacığı) → tüketici (çağıran) hattı; sabit sayıda tampon dolaşır.
+fn pipeline(
+    gen: &mut ChaosGen,
+    n: usize,
+    mut checkpoints: Option<&mut Vec<ChaosGen>>,
+    consume: &mut dyn FnMut(usize, &[u64]),
+) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+    const DEPTH: usize = 4;
+    let (full_tx, full_rx) = sync_channel::<(usize, Zeroizing<Vec<u64>>)>(DEPTH);
+    let (free_tx, free_rx) = sync_channel::<Zeroizing<Vec<u64>>>(DEPTH);
+    for _ in 0..DEPTH {
+        // Kapasite DEPTH: bloklamaz.
+        let _ = free_tx.send(Zeroizing::new(vec![0u64; CHUNK]));
+    }
+    // `move`: tüketici panik ederse kanallar düşer, üretici beklemeden çıkar (kilitlenme yok).
+    std::thread::scope(move |s| {
+        let producer = s.spawn(move || {
+            for start in (0..n).step_by(CHUNK) {
+                let Ok(mut buf) = free_rx.recv() else { return };
+                if let Some(c) = checkpoints.as_mut() {
+                    c.push(gen.clone());
+                }
+                gen.fill(&mut buf[..CHUNK.min(n - start)]);
+                if full_tx.send((start, buf)).is_err() {
+                    return;
+                }
+            }
+        });
+        for (start, buf) in full_rx.iter() {
+            consume(start, &buf[..CHUNK.min(n - start)]);
+            let _ = free_tx.send(buf);
+        }
+        producer.join().map_err(|_| crate::error::Error::Crypto("chaos generator thread panicked".into()))
+    })
+}
+
+/// Saklanmamış Fisher–Yates seçimlerini kontrol noktalarından tüm çekirdeklerde yeniden üretir.
+fn regenerate_fy(checkpoints: &[ChaosGen], n: usize) -> Result<Zeroizing<Vec<u32>>> {
+    let mut fy = Zeroizing::new(vec![0u32; n]);
+    let mut jobs: Vec<(usize, ChaosGen, &mut [u32])> = fy
+        .chunks_mut(CHUNK)
+        .zip(checkpoints)
+        .enumerate()
+        .map(|(i, (dst, g))| (i * CHUNK, g.clone(), dst))
+        .collect();
+    crate::par::for_each_mut(&mut jobs, |(start, gen, dst)| {
+        let mut buf = Zeroizing::new([0u64; CHUNK]);
+        let seq = &mut buf[..dst.len()];
+        gen.fill(seq);
+        fill_fy(dst, *start, seq);
+        Ok(())
+    })?;
+    drop(jobs);
+    Ok(fy)
+}
+
+fn forward_layer(data: &mut [u8], l: &Layer, salt: &[u8]) -> Result<()> {
+    xor_keystream(data, &l.prk, salt)?;
+    permute(data, &l.fy);
+    for byte in data.iter_mut() {
+        *byte = l.sbox[*byte as usize];
+    }
+    Ok(())
+}
+
+/// 8 kaotik katmanı uygular; çıktı eski sürümle bayt bayt aynıdır. Katman k+1'in dizisi yalnızca
+/// katman k'nin dizi özetine bağlıdır (veriye değil): k uygulanırken k+1 paralel üretilir.
 pub fn apply_chaotic_xor_layers(data: &mut [u8], password: &str, salt: &[u8]) -> Result<()> {
-    let hashes = layer_hashes(password, salt, data.len());
+    check_len(data.len())?;
+    let n = data.len();
+    let mut cur = produce_layer(password, salt, 1, n, None, true)?;
     for layer in 1..=LAYERS {
-        let prev = if layer == 1 {
-            None
-        } else {
-            Some(&hashes[(layer - 1) as usize])
-        };
-        let seq = generate_hybrid_sequence(password, salt, layer, data.len(), prev);
-        let mut key = generate_chaotic_key_hkdf(&seq, password, salt, data.len())?;
-        for (i, byte) in data.iter_mut().enumerate() {
-            *byte ^= key[i];
-        }
-        crypto::secure_zero(key.as_mut_slice());
-
-        let perm = chaos_permutation(&seq, data.len());
-        apply_permutation(data, &perm);
-
-        let sbox = chaos_sbox(&seq, password, salt, layer, prev);
-        for byte in data.iter_mut() {
-            *byte = sbox[*byte as usize];
+        let prev = cur.hash;
+        let next = || (layer < LAYERS).then(|| produce_layer(password, salt, layer + 1, n, Some(&prev), true)).transpose();
+        let mut apply = || forward_layer(data, &cur, salt);
+        let (next, applied) = if n >= PIPELINE_MIN { crate::par::join(next, apply) } else { (next(), apply()) };
+        applied?;
+        match next? {
+            Some(l) => cur = l,
+            None => break,
         }
     }
     Ok(())
 }
 
+/// Geri alırken saklanacak Fisher–Yates seçimleri için bellek bütçesi (bayt). Sığmayan
+/// katmanlar kontrol noktalarından paralel yeniden üretilir.
+const REVERSE_FY_BUDGET: usize = 512 * 1024 * 1024;
+
 pub fn reverse_chaotic_xor_layers(data: &mut [u8], password: &str, salt: &[u8]) -> Result<()> {
-    let hashes = layer_hashes(password, salt, data.len());
-    for layer in (1..=LAYERS).rev() {
-        let prev = if layer == 1 {
-            None
-        } else {
-            Some(&hashes[(layer - 1) as usize])
-        };
-        let seq = generate_hybrid_sequence(password, salt, layer, data.len(), prev);
-        let sbox = chaos_sbox(&seq, password, salt, layer, prev);
-        let inv = inv_sbox(&sbox);
+    reverse_with_budget(data, password, salt, REVERSE_FY_BUDGET)
+}
+
+fn reverse_with_budget(data: &mut [u8], password: &str, salt: &[u8], budget: usize) -> Result<()> {
+    check_len(data.len())?;
+    let n = data.len();
+    // Önce son katmanlar geri alınır: bütçeye sığan en üst katmanların seçimleri saklanır.
+    let keep = if n == 0 { LAYERS as usize } else { (budget / (4 * n)).min(LAYERS as usize) };
+    let mut layers: Vec<Layer> = Vec::with_capacity(LAYERS as usize);
+    let mut prev: Option<[u8; 32]> = None;
+    for layer in 1..=LAYERS {
+        let keep_fy = layer as usize > LAYERS as usize - keep;
+        let l = produce_layer(password, salt, layer, n, prev.as_ref(), keep_fy)?;
+        prev = Some(l.hash);
+        layers.push(l);
+    }
+    for l in layers.iter_mut().rev() {
+        let inv = inv_sbox(&l.sbox);
         for byte in data.iter_mut() {
             *byte = inv[*byte as usize];
         }
-
-        let perm = chaos_permutation(&seq, data.len());
-        apply_permutation_inv(data, &perm);
-
-        let mut key = generate_chaotic_key_hkdf(&seq, password, salt, data.len())?;
-        for (i, byte) in data.iter_mut().enumerate() {
-            *byte ^= key[i];
-        }
-        crypto::secure_zero(key.as_mut_slice());
+        let fy = match l.checkpoints.take() {
+            Some(cps) => regenerate_fy(&cps, n)?,
+            None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
+        };
+        unpermute(data, &fy);
+        drop(fy);
+        xor_keystream(data, &l.prk, salt)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// Optimizasyon öncesi koddan alınmış altın vektörler: katman çıktısı bayt bayt aynı kalmalı
+    /// (aksi halde eski kaotik dosyalar açılamaz).
+    const GOLDEN: &[(usize, &str)] = &[
+        (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (1, "5bad0d1132ac152cf657be8918ae163578448d56d40def9a590fe3dcab0c339b"),
+        (255, "14a5f8b8d0927d82da72a2b9cd2785bab6eb5663ab9a8259a53c7c4e4e9b9225"),
+        (256, "659cbb56b2df9e342985c46f745a03187badc275a00ad37cd91377ed68b6bdba"),
+        (8159, "944113400c381fd78c52ef7546c12767b3e940a10eb7d815bacaf173f6181930"),
+        (8160, "e829c1a5d9951da38d9607596b4d23f3a30546f0e59d14d18c3a4e43715e8a4f"),
+        (8161, "a5550cda6ca40cec954ff938de8349d5296d8d9f9f70cf510a22b1096dcfc543"),
+        (20000, "deca1f2f77b616d64297605dafbfb408907c43b78b1b0d00edac19ade57da817"),
+        (100003, "1075a7029b9c73dc7399c1b4d15cb320b42613a78ab4e65c3faeeb9dff410c1f"),
+    ];
+
+    fn input(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i as u32).wrapping_mul(2654435761).rotate_left(7) as u8).collect()
+    }
+
+    #[test]
+    fn layers_match_golden_vectors_and_invert() {
+        for &(n, want) in GOLDEN {
+            let mut d = input(n);
+            apply_chaotic_xor_layers(&mut d, "kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
+            let got: String = Sha256::digest(&d).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got, want, "n = {n}");
+            reverse_chaotic_xor_layers(&mut d, "kX9#vL2qT!m8Rz4$wP7n", &[7u8; 32]).unwrap();
+            assert_eq!(d, input(n), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn reverse_regenerates_when_over_budget() {
+        let n = 3 * CHUNK + 5; // birden çok kontrol noktası
+        for budget in [0, 4 * n * 3, usize::MAX] {
+            let mut d = input(n);
+            apply_chaotic_xor_layers(&mut d, "pw", &[1u8; 32]).unwrap();
+            reverse_with_budget(&mut d, "pw", &[1u8; 32], budget).unwrap();
+            assert_eq!(d, input(n), "budget {budget}");
+        }
+    }
 }

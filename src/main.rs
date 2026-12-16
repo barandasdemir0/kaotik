@@ -5,7 +5,7 @@ use kaotik::{
     verify_file,
 };
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -395,6 +395,34 @@ fn run() -> kaotik::Result<()> {
                 Box::new(File::open(&input)?)
             };
 
+            // Hızlı yol: ek katman yoksa dosyadan dosyaya akış (sabit bellek, atomik çıktı).
+            let has_layers = quantum_canary || entropy_poison || polymorphic || not_after_unix.is_some();
+            if !has_layers && output != "-" {
+                let result = (|| -> kaotik::Result<()> {
+                    let reader = io::BufReader::with_capacity(1 << 20, input_reader);
+                    let (guard, f) = AtomicOutput::create(&output)?;
+                    let mut w = io::BufWriter::with_capacity(1 << 20, f);
+                    match mode.to_lowercase().as_str() {
+                        "kaotik" => encrypt_kaotik(reader, &mut w, &ctx_pwd)?,
+                        "aes" => encrypt_aes(reader, &mut w, &ctx_pwd)?,
+                        "kyber" => {
+                            let path = key_out.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-out".into()))?;
+                            let mut key_file = create_private(&path)?;
+                            encrypt_kyber(reader, &mut w, &ctx_pwd, &mut key_file)?;
+                        }
+                        _ => return Err(kaotik::Error::Format("Invalid mode. Use kaotik, aes, or kyber.".into())),
+                    }
+                    guard.commit(w)?;
+                    Ok(())
+                })();
+                if mutating && result.is_ok() {
+                    let _ = cli_ext::update_mutation_seed(&state_dir, &output);
+                }
+                pwd.zeroize();
+                ctx_pwd.zeroize();
+                return result;
+            }
+
             let result = (|| -> kaotik::Result<()> {
                 let mut tmp_out = Vec::new();
                 match mode.to_lowercase().as_str() {
@@ -479,6 +507,35 @@ fn run() -> kaotik::Result<()> {
                 mutation_seed.as_ref(),
             );
 
+            // Hızlı yol: ek katman / honey yoksa ve dosya doğrudan KAOS ise akışla çöz.
+            if !(polymorphic || entropy_poison || quantum_canary || honey) && input != "-" && output != "-" {
+                let mut f = File::open(&input)?;
+                let mut magic = [0u8; 4];
+                let is_plain = f.read_exact(&mut magic).is_ok() && &magic == kaotik::format::MAGIC;
+                f.seek(io::SeekFrom::Start(0))?;
+                if is_plain {
+                    let result = (|| -> kaotik::Result<()> {
+                        let reader = io::BufReader::with_capacity(1 << 20, f);
+                        let (guard, out) = AtomicOutput::create(&output)?;
+                        let mut w = io::BufWriter::with_capacity(1 << 20, out);
+                        match mode.to_lowercase().as_str() {
+                            "kaotik" => decrypt_kaotik(reader, &mut w, &ctx_pwd)?,
+                            "aes" => decrypt_aes(reader, &mut w, &ctx_pwd)?,
+                            "kyber" => {
+                                let path = key_file.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-file".into()))?;
+                                decrypt_kyber(reader, &mut w, &ctx_pwd, &mut File::open(&path)?)?;
+                            }
+                            _ => return Err(kaotik::Error::Format("Invalid mode. Use kaotik, aes, or kyber.".into())),
+                        }
+                        guard.commit(w)?;
+                        Ok(())
+                    })();
+                    pwd.zeroize();
+                    ctx_pwd.zeroize();
+                    return result;
+                }
+            }
+
             let mut input_blob = Vec::new();
             if input == "-" {
                 io::stdin().read_to_end(&mut input_blob)?;
@@ -487,7 +544,8 @@ fn run() -> kaotik::Result<()> {
             }
 
             let result = (|| -> kaotik::Result<Vec<u8>> {
-                let mut outer = input_blob.clone();
+                // Kopya yalnızca honey için gerekir (hata durumunda sahte içerik özgün veriden üretilir).
+                let mut outer = if honey { input_blob.clone() } else { std::mem::take(&mut input_blob) };
                 if polymorphic {
                     outer = cli_ext::polymorphic_unwrap(&outer, &ctx_pwd)
                         .map_err(kaotik::Error::Format)?;

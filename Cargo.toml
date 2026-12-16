@@ -40,6 +40,17 @@ slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"], optional = true }
 wasm-bindgen = { version = "0.2.100", optional = true }
 
+# En yüksek performans: tüm crate'ler arası satır içi açma (fat LTO) ve tek kod üretim birimi.
+# panic = "abort" BİLEREK yok: C FFI panikleri yakalayıp hata koduna çevirir (catch_unwind).
+# CPU'ya özel komutlar (AES-NI, PCLMULQDQ, AVX2, SHA-NI) crate'lerde çalışma anında algılanır;
+# böylece tek ikili dosya her x86-64 makinede güvenle çalışır ve destekleyende hızlanır.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
 [profile.dev.package."*"]
 opt-level = 3
 
