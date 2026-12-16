@@ -320,3 +320,8 @@ Kullanıcı tarafında: `sha256sum -c SHA256SUMS` ve
 | Fuzzing (libFuzzer) | `cd fuzz && cargo +nightly fuzz run keyfiles` (hedefler: `cargo fuzz list`) |
 | Kaotik üreteç istatistiği | `cargo test --release chaotic::tests::stat`, `cargo run --release --example chaos_stream \| dieharder -a -g 200` |
 | Tekrarlanabilir derleme | `scripts/reproducible_build.sh` |
+
+Son tam dieharder koşusu (`dieharder -a`, 114 test): **110 PASSED, 4 WEAK, 0 FAILED**; 4 WEAK sonuç
+`-Y 1` (belirsizliği çöz) ile yeniden çalıştırıldı, dördü de PASSED. (WEAK = p değeri %0,5'lik uçta;
+100+ testte birkaç tane beklenir.) Not: `dieharder -d 201` (`rgb_minimum_distance`) boyut 0 ile her
+kaynakta, `/dev/urandom` dahil, FAILED verir; geçerli boyutlar 2–5'in hepsi geçti.
