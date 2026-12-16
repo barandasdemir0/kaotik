@@ -16,6 +16,7 @@ pub mod keystore;
 mod par;
 pub mod passhash;
 pub mod ratchet;
+pub mod shamir;
 pub mod stream;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nist_kyber;
@@ -33,7 +34,7 @@ pub use format::{
     write_encrypted_secret_key, write_aes_chunked_start,
     write_kyber_payload, read_kyber_payload,
     FORMAT_AES, FORMAT_KAOTIK, FORMAT_KYBER,
-    VERSION_AES_CHUNKED, VERSION_AES_STREAM, VERSION_CURRENT, VERSION_KAOTIK_CASCADE, VERSION_KAOTIK_PADDED,
+    VERSION_AES_CHUNKED, VERSION_AES_STREAM, VERSION_CURRENT, VERSION_KAOTIK_CASCADE, VERSION_KAOTIK_PADDED, VERSION_KAOTIK_STREAM,
     VERSION_LEGACY,
 };
 
@@ -84,6 +85,8 @@ fn enforce_min_decrypt_duration(start: Instant) {
     }
 }
 
+/// Eski (v5/v9) dolgu biçimi: yalnızca eski dosyaları üreten testlerde.
+#[cfg(test)]
 fn apply_random_padding(plain: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let mut chooser = [0u8; 1];
     crypto::random_bytes(&mut chooser)?;
@@ -120,25 +123,12 @@ fn remove_random_padding(padded: &[u8]) -> Result<Vec<u8>> {
     Ok(payload[..real_len].to_vec())
 }
 
-/// Kaotik mod (v9): dolgu + 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM; her katmanın
-/// anahtarı tek bir Argon2id sonucundan HKDF ile **bağımsız** türetilir (bkz. `cascade`).
-/// Tek seferde belleğe alır; büyük dosya için AES modu veya `seal` kullanın.
-pub fn encrypt_kaotik<R: Read, W: Write>(reader: R, mut writer: W, password: &str) -> Result<()> {
+/// Kaotik mod (v10): her 1 MiB'lık parça 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM'den
+/// geçer; üç katmanın anahtarı tek Argon2id sonucundan HKDF ile **bağımsız** türetilir (bkz.
+/// `cascade`). Akışlıdır (sabit bellek, boyut sınırı yok) ve parçalar tüm çekirdeklerde işlenir.
+pub fn encrypt_kaotik<R: Read, W: Write>(reader: R, writer: W, password: &str) -> Result<()> {
     validate_password(password)?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader.take(MAX_KAOTIK_SIZE as u64 + 1).read_to_end(&mut plaintext)?;
-    if plaintext.len() > MAX_KAOTIK_SIZE {
-        return Err(Error::Format(format!(
-            "Kaotik mode: input too large (max {} bytes). Use --mode aes for large files.",
-            MAX_KAOTIK_SIZE
-        )));
-    }
-    let mut buf = Zeroizing::new(apply_random_padding(&plaintext)?);
-    drop(plaintext);
-    let header = cascade::encrypt(password, &mut buf)?;
-    writer.write_all(&header)?;
-    writer.write_all(&buf)?;
-    Ok(())
+    cascade::encrypt_stream(reader, writer, password)
 }
 
 /// Kaotik mod dosyasını parola ile çözer.
@@ -150,12 +140,15 @@ pub fn decrypt_kaotik<R: Read, W: Write>(mut reader: R, mut writer: W, password:
         if format_byte != format::FORMAT_KAOTIK {
             return Err(Error::Format("Not a Kaotik format file".into()));
         }
-        if version >= format::VERSION_KAOTIK_CASCADE {
-            if version != format::VERSION_KAOTIK_CASCADE {
-                return Err(Error::Format("Unsupported kaotik version".into()));
-            }
+        if version == format::VERSION_KAOTIK_STREAM {
+            return cascade::decrypt_stream(&mut reader, &mut writer, password);
+        }
+        if version > format::VERSION_KAOTIK_STREAM {
+            return Err(Error::Format("Unsupported kaotik version".into()));
+        }
+        if version == format::VERSION_KAOTIK_CASCADE {
             let max_body = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
-            let padded = cascade::decrypt(&mut reader, password, max_body)?;
+            let padded = cascade::decrypt_v9(&mut reader, password, max_body)?;
             let plain = Zeroizing::new(remove_random_padding(&padded)?);
             writer.write_all(&plain)?;
             return Ok(());
@@ -520,6 +513,9 @@ pub fn decrypt_kyber<R: Read, W: Write>(
 pub fn verify_file<R: Read>(mut reader: R) -> Result<()> {
     let (version, format_byte) = format::read_header(&mut reader)?;
     match format_byte {
+        format::FORMAT_KAOTIK if version == format::VERSION_KAOTIK_STREAM => {
+            cascade::verify_stream(&mut reader)?;
+        }
         format::FORMAT_KAOTIK if version >= format::VERSION_KAOTIK_CASCADE => {
             if version != format::VERSION_KAOTIK_CASCADE {
                 return Err(Error::Format("Unsupported kaotik version".into()));
@@ -730,8 +726,9 @@ mod tests {
         let plain = b"tamper me";
         let mut cipher = Vec::new();
         encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
-        // Başlık alanları (sürüm, salt, kdf, iki nonce), gövde ve iki etiket: hepsi doğrulanmalı.
-        let positions = [5, 7, 38, 40, 63, 64, cascade::HEADER_LEN, cipher.len() - 17, cipher.len() - 1];
+        // Başlık alanları (sürüm, salt, kdf), kayıt uzunluğu, gövde ve iki etiket: hepsi doğrulanmalı.
+        let h = cascade::V10_HEADER_LEN;
+        let positions = [5, 7, 38, 39, h, h + 4, h + 4 + 100, cipher.len() - 17, cipher.len() - 1];
         for pos in positions {
             let mut bad = cipher.clone();
             bad[pos] ^= 0x01;
@@ -751,10 +748,9 @@ mod tests {
         let mut second = Vec::new();
         encrypt_kaotik(Cursor::new(&plain[..]), &mut first, TEST_PASSWORD).unwrap();
         encrypt_kaotik(Cursor::new(&plain[..]), &mut second, TEST_PASSWORD).unwrap();
-        // salt(32) + kdf(1) + xnonce(24) + nonce(12): her biri yeni olmalı.
+        // Dosya başına yeni salt → yeni anahtarlar (nonce'lar parça no'dan türetilir).
         assert_ne!(&first[7..39], &second[7..39]);
-        assert_ne!(&first[40..64], &second[40..64]);
-        assert_ne!(&first[64..cascade::HEADER_LEN], &second[64..cascade::HEADER_LEN]);
+        assert_ne!(&first[cascade::V10_HEADER_LEN..], &second[cascade::V10_HEADER_LEN..]);
     }
 
     #[test]
@@ -765,7 +761,7 @@ mod tests {
         let mut cur = Cursor::new(&cipher);
         let (version, fmt) = read_header(&mut cur).unwrap();
         assert_eq!(fmt, FORMAT_KAOTIK);
-        assert_eq!(version, format::VERSION_KAOTIK_CASCADE);
+        assert_eq!(version, format::VERSION_KAOTIK_STREAM);
     }
 
     /// Eski v5 (parola anahtarlı kaotik + AES-GCM) dosyaları açılmaya devam eder.
@@ -789,12 +785,12 @@ mod tests {
     /// Katmanlar bağımsız anahtarlıdır: v9 dosyasındaki kaotik katman parolayla değil türetilmiş
     /// anahtarla çalışır; yanlış parola her durumda reddedilir; bilinmeyen sürüm reddedilir.
     #[test]
-    fn test_kaotik_v9_rejects_unknown_version_and_weak_kdf() {
+    fn test_kaotik_rejects_unknown_version_and_weak_kdf() {
         let mut cipher = Vec::new();
         encrypt_kaotik(Cursor::new(&b"x"[..]), &mut cipher, TEST_PASSWORD).unwrap();
-        let mut v10 = cipher.clone();
-        v10[4] = 10;
-        assert!(decrypt_kaotik(Cursor::new(&v10), &mut Vec::new(), TEST_PASSWORD).is_err());
+        let mut v11 = cipher.clone();
+        v11[4] = 11;
+        assert!(decrypt_kaotik(Cursor::new(&v11), &mut Vec::new(), TEST_PASSWORD).is_err());
         let mut pbkdf = cipher.clone();
         pbkdf[39] = crypto::KDF_PBKDF2;
         assert!(matches!(
@@ -875,14 +871,51 @@ mod tests {
         assert!(dec.is_empty());
     }
 
+    /// v10 parçalı: tam parça katı (boş son parça), çok parça, kurcalama/kesme/sıra değiştirme.
     #[test]
-    #[ignore] // 257 MiB allocation; run with: cargo test --release test_kaotik_size_limit -- --ignored
-    fn test_kaotik_size_limit() {
-        let plain = vec![0u8; 256 * 1024 * 1024 + 1];
-        let mut cipher = Vec::new();
-        let err = encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap_err();
-        assert!(matches!(err, Error::Format(_)));
-        assert!(plain.len() > MAX_KAOTIK_SIZE);
+    fn test_kaotik_v10_multi_chunk() {
+        let k = cascade::KCHUNK;
+        for len in [k - 1, k, 2 * k + 12345] {
+            let plain: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8).collect();
+            let mut cipher = Vec::new();
+            encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+            assert!(verify_file(Cursor::new(&cipher)).is_ok());
+            let mut dec = Vec::new();
+            decrypt_kaotik(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
+            assert!(dec == plain, "len {len}");
+            if len < 2 * k {
+                continue;
+            }
+            let rec = 4 + k + cascade::OVERHEAD;
+            let h = cascade::V10_HEADER_LEN;
+            // Son kaydı at: önceki kayıt "son" değil diye şifrelendi → reddedilir.
+            let trunc = &cipher[..h + 2 * rec];
+            assert!(decrypt_kaotik(Cursor::new(trunc), &mut Vec::new(), TEST_PASSWORD).is_err());
+            assert!(verify_file(Cursor::new(trunc)).is_ok(), "yapı geçerli, kimlik doğrulama yakalar");
+            // İlk iki kaydın yerini değiştir.
+            let mut swapped = cipher.clone();
+            swapped[h..h + rec].copy_from_slice(&cipher[h + rec..h + 2 * rec]);
+            swapped[h + rec..h + 2 * rec].copy_from_slice(&cipher[h..h + rec]);
+            assert!(decrypt_kaotik(Cursor::new(&swapped), &mut Vec::new(), TEST_PASSWORD).is_err());
+            // Ortadaki bir bayt
+            let mut bad = cipher.clone();
+            bad[h + rec + 4 + 1000] ^= 1;
+            assert!(decrypt_kaotik(Cursor::new(&bad), &mut Vec::new(), TEST_PASSWORD).is_err());
+        }
+    }
+
+    /// v9 (tek blok kaskad) dosyaları açılmaya devam eder.
+    #[test]
+    fn test_kaotik_legacy_v9_still_decrypts() {
+        let plain = b"legacy v9 cascade".repeat(100);
+        let mut buf = apply_random_padding(&plain).unwrap();
+        let header = cascade::encrypt_v9(TEST_PASSWORD, &mut buf).unwrap();
+        let mut file = header.to_vec();
+        file.extend_from_slice(&buf);
+        assert!(verify_file(Cursor::new(&file)).is_ok());
+        let mut dec = Vec::new();
+        decrypt_kaotik(Cursor::new(&file), &mut dec, TEST_PASSWORD).unwrap();
+        assert_eq!(dec, plain);
     }
 
     #[test]

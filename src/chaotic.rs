@@ -335,7 +335,15 @@ struct Layer {
 
 /// Katman dizisini üretir. Çok çekirdekte üreteç ayrı iş parçacığında koşar; özetleme ve
 /// Fisher–Yates seçimleri eşzamanlı yapılır (kritik yol yalnızca seri üreteçtir).
-fn produce_layer(secret: &[u8], salt: &[u8], layer: u32, n: usize, prev: Option<&[u8; 32]>, keep_fy: bool) -> Result<Layer> {
+fn produce_layer(
+    secret: &[u8],
+    salt: &[u8],
+    layer: u32,
+    n: usize,
+    prev: Option<&[u8; 32]>,
+    keep_fy: bool,
+    parallel: bool,
+) -> Result<Layer> {
     let p = Zeroizing::new(derive_extended_params(secret, salt, layer, prev));
     let mut gen = ChaosGen::new(&p);
     let mut fy = Zeroizing::new(if keep_fy { vec![0u32; n] } else { Vec::new() });
@@ -353,7 +361,7 @@ fn produce_layer(secret: &[u8], salt: &[u8], layer: u32, n: usize, prev: Option<
             fill_fy(&mut fy[start..start + chunk.len()], start, chunk);
         }
     };
-    if n >= PIPELINE_MIN && crate::par::workers() > 1 {
+    if parallel && n >= PIPELINE_MIN && crate::par::workers() > 1 {
         pipeline(&mut gen, n, checkpoints.as_mut(), &mut consume)?;
     } else {
         let mut buf = Zeroizing::new(vec![0u64; CHUNK.min(n)]);
@@ -410,7 +418,7 @@ fn pipeline(
 }
 
 /// Saklanmamış Fisher–Yates seçimlerini kontrol noktalarından tüm çekirdeklerde yeniden üretir.
-fn regenerate_fy(checkpoints: &[ChaosGen], n: usize) -> Result<Zeroizing<Vec<u32>>> {
+fn regenerate_fy(checkpoints: &[ChaosGen], n: usize, parallel: bool) -> Result<Zeroizing<Vec<u32>>> {
     let mut fy = Zeroizing::new(vec![0u32; n]);
     let mut jobs: Vec<(usize, ChaosGen, &mut [u32])> = fy
         .chunks_mut(CHUNK)
@@ -418,37 +426,85 @@ fn regenerate_fy(checkpoints: &[ChaosGen], n: usize) -> Result<Zeroizing<Vec<u32
         .enumerate()
         .map(|(i, (dst, g))| (i * CHUNK, g.clone(), dst))
         .collect();
-    crate::par::for_each_mut(&mut jobs, |(start, gen, dst)| {
+    let job = |(start, gen, dst): &mut (usize, ChaosGen, &mut [u32])| {
         let mut buf = Zeroizing::new([0u64; CHUNK]);
         let seq = &mut buf[..dst.len()];
         gen.fill(seq);
         fill_fy(dst, *start, seq);
         Ok(())
-    })?;
+    };
+    if parallel {
+        crate::par::for_each_mut(&mut jobs, job)?;
+    } else {
+        jobs.iter_mut().try_for_each(job)?;
+    }
     drop(jobs);
     Ok(fy)
 }
 
-fn forward_layer(data: &mut [u8], l: &Layer, salt: &[u8]) -> Result<()> {
+/// Sabit zamanlı S-box: `data[i] = table[data[i]]`, ama tablo hiçbir zaman gizli bir dizinle
+/// okunmaz. 256 bayt 32 kelime olarak **her bayt için tamamen** taranır; doğru kelime yalnızca
+/// maskeyle seçilir (`subtle`: derleyici dallanmaya çeviremez). Önbellek-zamanlama saldırısı
+/// (aynı makinedeki başka bir süreç/VM) hangi baytın okunduğunu göremez.
+fn ct_substitute(data: &mut [u8], table: &[u8; 256], parallel: bool) {
+    use subtle::{ConditionallySelectable, ConstantTimeEq};
+    let mut words = Zeroizing::new([0u64; 32]);
+    for (w, c) in words.iter_mut().zip(table.chunks_exact(8)) {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(c);
+        *w = u64::from_le_bytes(a);
+    }
+    let words = &*words;
+    let run = |part: &mut [u8]| {
+        for b in part.iter_mut() {
+            let hi = *b >> 3;
+            let mut acc = 0u64;
+            for (i, &w) in words.iter().enumerate() {
+                acc.conditional_assign(&w, (i as u8).ct_eq(&hi));
+            }
+            // Değişken kaydırma x86-64/ARM64'te sabit sürelidir.
+            *b = (acc >> ((*b & 7) * 8)) as u8;
+        }
+    };
+    if parallel && data.len() >= PIPELINE_MIN {
+        let mut parts: Vec<&mut [u8]> = data.chunks_mut(64 * 1024).collect();
+        let _ = crate::par::for_each_mut(&mut parts, |p| {
+            run(p);
+            Ok(())
+        });
+    } else {
+        run(data);
+    }
+}
+
+fn forward_layer(data: &mut [u8], l: &Layer, salt: &[u8], parallel: bool) -> Result<()> {
     xor_keystream(data, &l.prk, salt)?;
     permute(data, &l.fy);
-    for byte in data.iter_mut() {
-        *byte = l.sbox[*byte as usize];
-    }
+    ct_substitute(data, &l.sbox, parallel);
     Ok(())
 }
 
 /// 8 kaotik katmanı uygular; çıktı eski sürümle bayt bayt aynıdır. Katman k+1'in dizisi yalnızca
 /// katman k'nin dizi özetine bağlıdır (veriye değil): k uygulanırken k+1 paralel üretilir.
 pub fn apply_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
+    apply_layers(data, secret, salt, true)
+}
+
+/// `parallel = false`: tek iş parçacığında (dışarıda zaten parça başına paralellik varken).
+pub(crate) fn apply_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
-    let mut cur = produce_layer(secret, salt, 1, n, None, true)?;
+    let mut cur = produce_layer(secret, salt, 1, n, None, true, parallel)?;
     for layer in 1..=LAYERS {
         let prev = cur.hash;
-        let next = || (layer < LAYERS).then(|| produce_layer(secret, salt, layer + 1, n, Some(&prev), true)).transpose();
-        let mut apply = || forward_layer(data, &cur, salt);
-        let (next, applied) = if n >= PIPELINE_MIN { crate::par::join(next, apply) } else { (next(), apply()) };
+        let next = || {
+            (layer < LAYERS)
+                .then(|| produce_layer(secret, salt, layer + 1, n, Some(&prev), true, parallel))
+                .transpose()
+        };
+        let mut apply = || forward_layer(data, &cur, salt, parallel);
+        let (next, applied) =
+            if parallel && n >= PIPELINE_MIN { crate::par::join(next, apply) } else { (next(), apply()) };
         applied?;
         match next? {
             Some(l) => cur = l,
@@ -463,10 +519,14 @@ pub fn apply_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> 
 const REVERSE_FY_BUDGET: usize = 512 * 1024 * 1024;
 
 pub fn reverse_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
-    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET)
+    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, true)
 }
 
-fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usize) -> Result<()> {
+pub(crate) fn reverse_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
+    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, parallel)
+}
+
+fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usize, parallel: bool) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
     // Önce son katmanlar geri alınır: bütçeye sığan en üst katmanların seçimleri saklanır.
@@ -475,17 +535,15 @@ fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usiz
     let mut prev: Option<[u8; 32]> = None;
     for layer in 1..=LAYERS {
         let keep_fy = layer as usize > LAYERS as usize - keep;
-        let l = produce_layer(secret, salt, layer, n, prev.as_ref(), keep_fy)?;
+        let l = produce_layer(secret, salt, layer, n, prev.as_ref(), keep_fy, parallel)?;
         prev = Some(l.hash);
         layers.push(l);
     }
     for l in layers.iter_mut().rev() {
-        let inv = inv_sbox(&l.sbox);
-        for byte in data.iter_mut() {
-            *byte = inv[*byte as usize];
-        }
+        let inv = Zeroizing::new(inv_sbox(&l.sbox));
+        ct_substitute(data, &inv, parallel);
         let fy = match l.checkpoints.take() {
-            Some(cps) => regenerate_fy(&cps, n)?,
+            Some(cps) => regenerate_fy(&cps, n, parallel)?,
             None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
         };
         unpermute(data, &fy);
@@ -531,12 +589,24 @@ mod tests {
     }
 
     #[test]
+    fn ct_substitute_matches_table_lookup() {
+        let mut table = [0u8; 256];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = (i as u8).wrapping_mul(167).wrapping_add(13);
+        }
+        let mut d: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
+        let want: Vec<u8> = d.iter().map(|&b| table[b as usize]).collect();
+        ct_substitute(&mut d, &table, true);
+        assert_eq!(d, want);
+    }
+
+    #[test]
     fn reverse_regenerates_when_over_budget() {
         let n = 3 * CHUNK + 5; // birden çok kontrol noktası
         for budget in [0, 4 * n * 3, usize::MAX] {
             let mut d = input(n);
             apply_chaotic_xor_layers(&mut d, b"pw", &[1u8; 32]).unwrap();
-            reverse_with_budget(&mut d, b"pw", &[1u8; 32], budget).unwrap();
+            reverse_with_budget(&mut d, b"pw", &[1u8; 32], budget, budget % 2 == 0).unwrap();
             assert_eq!(d, input(n), "budget {budget}");
         }
     }

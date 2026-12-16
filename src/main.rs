@@ -240,16 +240,41 @@ enum Commands {
         /// (macOS Keychain / Windows Credential Manager / Linux keyutils). `--features keyring` gerekir.
         #[arg(long)]
         keyring: Option<String>,
+        /// Gizli anahtarı tek dosya yerine Shamir paylarına böl: "K/N" (örn. 3/5 → 5 pay, herhangi 3'ü
+        /// yeter, 2 pay hiçbir şey söylemez). <ad>.share1..N yazılır, <ad>.key yazılmaz.
+        #[arg(long)]
+        split: Option<String>,
     },
-    /// Dosyayı alıcının açık anahtarına şifreler. Parola yok, boyut sınırı yok.
+    /// Mevcut gizli anahtarı Shamir paylarına böler (K/N). Anahtar parolalıysa KAOTIK_PASSWORD.
+    Split {
+        /// Gizli anahtar dosyası (<ad>.key)
+        #[arg(long)]
+        key: String,
+        /// "K/N", örn. 3/5
+        #[arg(long)]
+        split: String,
+        /// Pay dosyalarının öneki: <önek>.share1..N
+        #[arg(short, long)]
+        output: String,
+    },
+    /// Paylardan gizli anahtar dosyasını yeniden kurar (en az eşik kadar --share).
+    Combine {
+        #[arg(long = "share", required = true)]
+        shares: Vec<String>,
+        /// Yazılacak gizli anahtar dosyası (<ad>.key, 0600)
+        #[arg(short, long)]
+        output: String,
+    },
+    /// Dosyayı alıcıların açık anahtarına şifreler. Parola yok, boyut sınırı yok.
     Seal {
         #[arg(short, long)]
         input: String,
         #[arg(short, long)]
         output: String,
-        /// Alıcının açık anahtar dosyası (<ad>.pub). Kendinize şifrelemek için kendi .pub dosyanız.
-        #[arg(long)]
-        to: String,
+        /// Alıcının açık anahtar dosyası (<ad>.pub). Birden çok alıcı için tekrarlayın
+        /// (--to a.pub --to b.pub): her alıcı kendi gizli anahtarıyla açar.
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
     },
     /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer.
     Open {
@@ -263,6 +288,9 @@ enum Commands {
         /// Gizli anahtarı işletim sistemi anahtar zincirinden al (keygen --keyring ile verilen ad).
         #[arg(long)]
         keyring: Option<String>,
+        /// Gizli anahtar yerine Shamir payları (eşik kadar tekrarlayın). Anahtar diske yazılmaz.
+        #[arg(long = "share")]
+        shares: Vec<String>,
     },
     /// Parolanın tahmini gücünü gösterir (yapay zekâ destekli tahmine karşı kalıp analizi).
     CheckPassword {
@@ -270,6 +298,38 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
+}
+
+/// "K/N" → (k, n)
+fn parse_split(spec: &str) -> kaotik::Result<(u8, u8)> {
+    let bad = || kaotik::Error::Format("--split must look like K/N, e.g. 3/5 (2 <= K <= N <= 255)".into());
+    let (k, n) = spec.split_once('/').ok_or_else(bad)?;
+    let k: u8 = k.trim().parse().map_err(|_| bad())?;
+    let n: u8 = n.trim().parse().map_err(|_| bad())?;
+    if k < 2 || n < k {
+        return Err(bad());
+    }
+    Ok((k, n))
+}
+
+/// Payları <önek>.share1..N olarak (0600, üzerine yazmadan) yazar.
+fn write_shares(sk: &kaotik::hybrid::HybridKemSecretKey, spec: &str, prefix: &str) -> kaotik::Result<()> {
+    let (k, n) = parse_split(spec)?;
+    let paths: Vec<String> = (1..=n).map(|i| format!("{prefix}.share{i}")).collect();
+    if let Some(p) = paths.iter().find(|p| std::path::Path::new(p).exists()) {
+        return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite")));
+    }
+    for (path, share) in paths.iter().zip(kaotik::keyfile::split_secret(sk, k, n)?) {
+        create_new_private(path)?.write_all(&share)?;
+    }
+    eprintln!("{n} shares written ({prefix}.share1..{n}); any {k} of them recover the key, {} reveal nothing.", k - 1);
+    Ok(())
+}
+
+fn load_shares(paths: &[String]) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+    let data = paths.iter().map(|p| std::fs::read(p).map(Zeroizing::new)).collect::<io::Result<Vec<_>>>()?;
+    let refs: Vec<&[u8]> = data.iter().map(|d| &d[..]).collect();
+    kaotik::keyfile::combine_shares(&refs)
 }
 
 /// Hedefle aynı dizinde 0600 geçici dosya; `commit` ile atomik olarak hedefe taşınır,
@@ -769,9 +829,27 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }
-        Commands::Keygen { output, protect, keyring } => {
+        Commands::Keygen { output, protect, keyring, split } => {
             let sk = kaotik::keyfile::generate()?;
             let pk = sk.public_key();
+            if let Some(spec) = split {
+                if protect || keyring.is_some() {
+                    return Err(kaotik::Error::Format("--split cannot be combined with --protect or --keyring".into()));
+                }
+                let pub_path = format!("{output}.pub");
+                if std::path::Path::new(&pub_path).exists() {
+                    return Err(kaotik::Error::Format(format!("{pub_path} already exists; refusing to overwrite a key")));
+                }
+                write_shares(&sk, &spec, &output)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&pub_path)?
+                    .write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
+                eprintln!("Public key: {pub_path} (share this)");
+                println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
+                return Ok(());
+            }
             let secret = kaotik::keyfile::secret_to_bytes(&sk);
             let secret_out: Zeroizing<Vec<u8>> = if protect {
                 let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
@@ -807,23 +885,47 @@ fn run() -> kaotik::Result<()> {
             println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
             Ok(())
         }
+        Commands::Split { key, split, output } => {
+            let raw = Zeroizing::new(std::fs::read(&key)?);
+            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+            let sk = kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
+            write_shares(&sk, &split, &output)?;
+            eprintln!("Now store the shares in different places and delete {key} if you no longer want a single copy.");
+            Ok(())
+        }
+        Commands::Combine { shares, output } => {
+            let sk = load_shares(&shares)?;
+            create_new_private(&output)?.write_all(&kaotik::keyfile::secret_to_bytes(&sk))?;
+            eprintln!("Secret key: {output}");
+            println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&sk.public_key()));
+            Ok(())
+        }
         Commands::Seal { input, output, to } => {
-            let pk = kaotik::keyfile::public_from_bytes(&std::fs::read(&to)?)?;
+            let pks = to
+                .iter()
+                .map(|p| kaotik::keyfile::public_from_bytes(&std::fs::read(p)?))
+                .collect::<kaotik::Result<Vec<_>>>()?;
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            kaotik::keyfile::seal(&pk, reader, &mut w)?;
+            kaotik::keyfile::seal_to_many(&pks, reader, &mut w)?;
             guard.commit(w)?;
             Ok(())
         }
-        Commands::Open { input, output, key, keyring } => {
-            let raw = match (key, keyring) {
-                (Some(path), None) => Zeroizing::new(std::fs::read(&path)?),
-                (None, Some(name)) => keyring_load(&name)?,
-                _ => return Err(kaotik::Error::Format("Give exactly one of --key or --keyring".into())),
+        Commands::Open { input, output, key, keyring, shares } => {
+            let raw = match (key, keyring, shares.is_empty()) {
+                (Some(path), None, true) => Some(Zeroizing::new(std::fs::read(&path)?)),
+                (None, Some(name), true) => Some(keyring_load(&name)?),
+                (None, None, false) => None,
+                _ => return Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
             };
-            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
-            let sk = kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
+            let sk = match raw {
+                Some(raw) => {
+                    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+                    kaotik::keyfile::secret_from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?
+                }
+                None => load_shares(&shares)?,
+            };
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);

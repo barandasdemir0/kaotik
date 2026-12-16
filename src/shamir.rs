@@ -1,0 +1,156 @@
+//! Shamir sır paylaşımı (k-of-n) — GF(2⁸) üzerinde, AES indirgeme polinomu x⁸+x⁴+x³+x+1.
+//!
+//! Sırrın her baytı, sabit terimi o bayt olan ve diğer k−1 katsayısı rastgele seçilen bir
+//! polinomun x = 1..n noktalarındaki değerlerine bölünür. Herhangi k parça Lagrange
+//! interpolasyonuyla sırrı geri verir. **k−1 parça sır hakkında hiçbir bilgi vermez**: k−1
+//! noktadan geçen polinom, sabit terimin 256 olası değerinin her biri için tam olarak bir tanedir
+//! (bilgi-kuramsal güvenlik; işlem gücünden — kuantum dahil — bağımsız).
+//!
+//! Tüm alan işlemleri sabit sürelidir: tablo okuması ve gizli veriye bağlı dallanma yoktur.
+use crate::error::{Error, Result};
+use zeroize::Zeroizing;
+
+/// GF(2⁸) çarpımı (sabit süre: 8 tur, maskeyle).
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        p ^= a & (b & 1).wrapping_neg();
+        let carry = (a >> 7).wrapping_neg();
+        a = (a << 1) ^ (0x1b & carry);
+        b >>= 1;
+    }
+    p
+}
+
+/// Ters: a²⁵⁴ (a ≠ 0). Sabit üs, sabit süre.
+fn gf_inv(a: u8) -> u8 {
+    let mut r = 1u8;
+    let mut base = a;
+    let mut e = 254u8;
+    for _ in 0..8 {
+        let bit = (e & 1).wrapping_neg();
+        r = (gf_mul(r, base) & bit) | (r & !bit);
+        base = gf_mul(base, base);
+        e >>= 1;
+    }
+    r
+}
+
+/// `secret`'i `n` parçaya böler; herhangi `k` parça yeter. Dönüş: (x, y) — x = 1..=n.
+pub fn split(secret: &[u8], k: u8, n: u8) -> Result<Vec<(u8, Zeroizing<Vec<u8>>)>> {
+    if k < 2 || n < k {
+        return Err(Error::Format("Shamir: need 2 <= k <= n <= 255".into()));
+    }
+    let deg = (k - 1) as usize;
+    // Her bayt için k−1 rastgele katsayı (tek seferde, OS rastgeleliğinden).
+    let mut coeffs = Zeroizing::new(vec![0u8; secret.len() * deg]);
+    crate::crypto::random_bytes(&mut coeffs)?;
+    let mut shares: Vec<(u8, Zeroizing<Vec<u8>>)> =
+        (1..=n).map(|x| (x, Zeroizing::new(vec![0u8; secret.len()]))).collect();
+    for (i, &s) in secret.iter().enumerate() {
+        let a = &coeffs[i * deg..(i + 1) * deg];
+        for (x, y) in shares.iter_mut() {
+            // Horner: f(x) = (((a_{k-1}·x + a_{k-2})·x + …)·x + a_1)·x + s
+            let mut acc = 0u8;
+            for &c in a.iter().rev() {
+                acc = gf_mul(acc, *x) ^ c;
+            }
+            y[i] = gf_mul(acc, *x) ^ s;
+        }
+    }
+    Ok(shares)
+}
+
+/// Parçalardan sırrı geri kurar (tam olarak eşik kadar parça verilmelidir; fazlası yok sayılmaz,
+/// çağıran ilk k'yı seçer). x'ler farklı ve sıfırdan farklı, uzunluklar eşit olmalıdır.
+pub fn combine(shares: &[(u8, &[u8])]) -> Result<Zeroizing<Vec<u8>>> {
+    let bad = |m: &str| Error::Format(format!("Shamir: {m}"));
+    let first = shares.first().ok_or_else(|| bad("no shares"))?;
+    let len = first.1.len();
+    for (i, (x, y)) in shares.iter().enumerate() {
+        if *x == 0 || y.len() != len {
+            return Err(bad("malformed share"));
+        }
+        if shares[..i].iter().any(|(x2, _)| x2 == x) {
+            return Err(bad("duplicate share"));
+        }
+    }
+    // Lagrange tabanı 0 noktasında: l_j = Π_{m≠j} x_m / (x_m − x_j)  (GF(2⁸)'de çıkarma = XOR).
+    let basis: Zeroizing<Vec<u8>> = Zeroizing::new(
+        shares
+            .iter()
+            .enumerate()
+            .map(|(j, (xj, _))| {
+                shares.iter().enumerate().filter(|(m, _)| *m != j).fold(1u8, |acc, (_, (xm, _))| {
+                    gf_mul(acc, gf_mul(*xm, gf_inv(*xm ^ *xj)))
+                })
+            })
+            .collect(),
+    );
+    let mut out = Zeroizing::new(vec![0u8; len]);
+    for ((_, y), &l) in shares.iter().zip(basis.iter()) {
+        for (o, &b) in out.iter_mut().zip(y.iter()) {
+            *o ^= gf_mul(b, l);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_axioms() {
+        for a in 1..=255u8 {
+            assert_eq!(gf_mul(a, gf_inv(a)), 1, "inverse of {a}");
+            assert_eq!(gf_mul(a, 1), a);
+        }
+        // 0x53 · 0xCA = 1 (FIPS-197 örneği)
+        assert_eq!(gf_mul(0x53, 0xca), 0x01);
+        assert_eq!(gf_mul(0x57, 0x83), 0xc1);
+    }
+
+    #[test]
+    fn any_k_shares_recover_fewer_do_not() {
+        let secret: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+        let shares = split(&secret, 3, 5).unwrap();
+        let pick = |idx: &[usize]| -> Vec<(u8, &[u8])> { idx.iter().map(|&i| (shares[i].0, &shares[i].1[..])).collect() };
+        for set in [[0, 1, 2], [0, 2, 4], [4, 3, 1], [1, 3, 4]] {
+            assert_eq!(&combine(&pick(&set)).unwrap()[..], &secret[..]);
+        }
+        assert_ne!(&combine(&pick(&[0, 1])).unwrap()[..], &secret[..]);
+        assert!(combine(&pick(&[0, 0, 1])).is_err());
+    }
+
+    /// Lagrange ile (x_i, y_i) noktalarından geçen polinomun `x`'teki değeri.
+    fn eval_at(points: &[(u8, u8)], x: u8) -> u8 {
+        points.iter().enumerate().fold(0u8, |sum, (j, &(xj, yj))| {
+            let l = points.iter().enumerate().filter(|(m, _)| *m != j).fold(1u8, |acc, (_, &(xm, _))| {
+                gf_mul(acc, gf_mul(xm ^ x, gf_inv(xm ^ xj)))
+            });
+            sum ^ gf_mul(yj, l)
+        })
+    }
+
+    /// k−1 parça sırrı belirlemez: 3'ten 2 parça, 256 olası sırrın **her biriyle** tutarlıdır ve
+    /// her aday sır, üçüncü parçanın farklı bir değerine karşılık gelir (birebir eşleme). Yani
+    /// 2 parçayı bilen biri için her sır eşit olasılıklıdır.
+    #[test]
+    fn threshold_minus_one_reveals_nothing() {
+        let shares = split(&[0x42], 3, 5).unwrap();
+        let (x1, y1) = (shares[0].0, shares[0].1[0]);
+        let (x2, y2) = (shares[1].0, shares[1].1[0]);
+        let x3 = shares[2].0;
+        let mut third = [false; 256];
+        for cand in 0..=255u8 {
+            let y3 = eval_at(&[(0, cand), (x1, y1), (x2, y2)], x3);
+            assert!(!third[y3 as usize], "two secrets map to the same third share");
+            third[y3 as usize] = true;
+            // Adaydan ve iki parçadan geçen polinom gerçekten adayı geri verir.
+            assert_eq!(eval_at(&[(x1, y1), (x2, y2), (x3, y3)], 0), cand);
+        }
+        assert_eq!(eval_at(&[(x1, y1), (x2, y2), (x3, shares[2].1[0])], 0), 0x42);
+    }
+}

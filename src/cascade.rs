@@ -1,4 +1,11 @@
-//! Kaotik v9: bağımsız anahtarlı üç katmanlı kaskad.
+//! Kaotik kaskad: bağımsız anahtarlı üç katman.
+//!
+//! **v10 (yazılan biçim)**: veri 1 MiB'lık parçalara bölünür; her parça kendi kaotik tuzuyla
+//! (dosya tuzu || parça no || son-parça bayrağı) kaotik katmanlardan, sonra XChaCha20-Poly1305 ve
+//! AES-256-GCM'den geçer. Parça no ve son-parça bayrağı her iki AEAD'de AAD'dir (kesme, ekleme,
+//! sıra değiştirme reddedilir). Parçalar bağımsız olduğundan tüm çekirdeklerde aynı anda işlenir;
+//! boyut sınırı yoktur, bellek sabittir. Dolgu (boyut gizleme) son parçanın içindedir.
+//! **v9** (yalnızca okunur): tüm veri tek blok.
 //!
 //! ```text
 //! parola ──Argon2id(salt)──► ana anahtar ──HKDF-SHA512──┬─► k_kaos    ─► 8 kaotik katman
@@ -18,7 +25,7 @@ use crate::chaotic;
 use crate::crypto::{self, KEY_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
 use crate::error::{Error, Result};
 use crate::format;
-use std::io::Read;
+use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
 pub(crate) const XNONCE_LEN: usize = 24;
@@ -33,7 +40,18 @@ struct Keys {
     aes: Zeroizing<[u8; KEY_LEN]>,
 }
 
-fn derive_keys(password: &str, salt: &[u8; SALT_LEN]) -> Result<Keys> {
+const V9_LABELS: [&[u8]; 3] = [
+    b"kaotik v9 cascade: chaos layers",
+    b"kaotik v9 cascade: xchacha20-poly1305",
+    b"kaotik v9 cascade: aes-256-gcm",
+];
+const V10_LABELS: [&[u8]; 3] = [
+    b"kaotik v10 cascade: chaos layers",
+    b"kaotik v10 cascade: xchacha20-poly1305",
+    b"kaotik v10 cascade: aes-256-gcm",
+];
+
+fn derive_keys(password: &str, salt: &[u8; SALT_LEN], labels: [&[u8]; 3]) -> Result<Keys> {
     let master = Zeroizing::new(crypto::derive_key(password, salt, crypto::KDF_ARGON2)?);
     let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(salt), &*master);
     let expand = |label: &[u8]| -> Result<Zeroizing<[u8; KEY_LEN]>> {
@@ -41,11 +59,7 @@ fn derive_keys(password: &str, salt: &[u8; SALT_LEN]) -> Result<Keys> {
         hk.expand(label, &mut *k).map_err(|_| Error::Crypto("HKDF expand failed".into()))?;
         Ok(k)
     };
-    Ok(Keys {
-        chaos: expand(b"kaotik v9 cascade: chaos layers")?,
-        xchacha: expand(b"kaotik v9 cascade: xchacha20-poly1305")?,
-        aes: expand(b"kaotik v9 cascade: aes-256-gcm")?,
-    })
+    Ok(Keys { chaos: expand(labels[0])?, xchacha: expand(labels[1])?, aes: expand(labels[2])? })
 }
 
 fn header(salt: &[u8; SALT_LEN], xnonce: &[u8; XNONCE_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; HEADER_LEN] {
@@ -60,8 +74,9 @@ fn header(salt: &[u8; SALT_LEN], xnonce: &[u8; XNONCE_LEN], nonce: &[u8; NONCE_L
     h
 }
 
-/// `buf` (dolgulu düz metin) yerinde şifrelenir; dönüş: dosya başlığı. Dosya = başlık || buf.
-pub(crate) fn encrypt(password: &str, buf: &mut Zeroizing<Vec<u8>>) -> Result<[u8; HEADER_LEN]> {
+/// v9 yazıcı: yalnızca eski dosyaların okunabildiğini sınayan testler için.
+#[cfg(test)]
+pub(crate) fn encrypt_v9(password: &str, buf: &mut Zeroizing<Vec<u8>>) -> Result<[u8; HEADER_LEN]> {
     use aes_gcm::aead::{AeadInPlace, KeyInit as _};
     use chacha20poly1305::aead::{AeadInOut, KeyInit};
 
@@ -70,7 +85,7 @@ pub(crate) fn encrypt(password: &str, buf: &mut Zeroizing<Vec<u8>>) -> Result<[u
     crypto::random_bytes(&mut xnonce)?;
     let nonce = crypto::gen_nonce()?;
     let hdr = header(&salt, &xnonce, &nonce);
-    let keys = derive_keys(password, &salt)?;
+    let keys = derive_keys(password, &salt, V9_LABELS)?;
     let fail = || Error::Crypto("Encryption failed".into());
 
     // Etiketler için yer: yeniden ayırma (ve eski tamponun sıfırlanmadan serbest kalması) olmasın.
@@ -95,7 +110,7 @@ pub(crate) fn encrypt(password: &str, buf: &mut Zeroizing<Vec<u8>>) -> Result<[u
 
 /// Başlığın (magic/sürüm/format) okunmasından sonra kalanı çözer; dönüş: dolgulu düz metin.
 /// Okuma `max_body` ile sınırlanır (bellek tüketimi saldırısı).
-pub(crate) fn decrypt<R: Read>(mut reader: R, password: &str, max_body: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn decrypt_v9<R: Read>(mut reader: R, password: &str, max_body: usize) -> Result<Zeroizing<Vec<u8>>> {
     use aes_gcm::aead::{AeadInPlace, KeyInit as _};
     use chacha20poly1305::aead::{AeadInOut, KeyInit};
 
@@ -122,7 +137,7 @@ pub(crate) fn decrypt<R: Read>(mut reader: R, password: &str, max_body: usize) -
     if buf.len() < OVERHEAD {
         return Err(bad());
     }
-    let keys = derive_keys(password, &salt)?;
+    let keys = derive_keys(password, &salt, V9_LABELS)?;
 
     // 3) AES-256-GCM
     let n = buf.len() - TAG_LEN;
@@ -144,4 +159,298 @@ pub(crate) fn decrypt<R: Read>(mut reader: R, password: &str, max_body: usize) -
     // 1) Kaotik katmanlar
     chaotic::reverse_chaotic_xor_layers(&mut buf, &*keys.chaos, &salt)?;
     Ok(buf)
+}
+
+// ───────────────────────────── v10: parçalı, paralel ─────────────────────────────
+
+/// magic(4) + sürüm(2) + format(1) + salt(32) + kdf(1). Nonce'lar parça no'dan türetilir:
+/// anahtarlar dosya başına yeni (rastgele salt) olduğundan tekrar imkânsızdır.
+pub(crate) const V10_HEADER_LEN: usize = 7 + SALT_LEN + 1;
+/// Parça boyu: kaotik permütasyon bu blok içinde karıştırır.
+pub(crate) const KCHUNK: usize = 1 << 20;
+const PAD_BLOCK: usize = 256;
+const PAD_EXTRA_MAX: usize = 8;
+/// Son parçanın düz metin üst sınırı: veri (< KCHUNK) + dolgu + 4 bayt dolgu uzunluğu.
+const MAX_LAST_PLAIN: usize = KCHUNK - 1 + 4 + (PAD_BLOCK - 1) + PAD_EXTRA_MAX * PAD_BLOCK;
+pub(crate) const MAX_RECORD: usize = MAX_LAST_PLAIN + OVERHEAD;
+
+fn v10_header(salt: &[u8; SALT_LEN]) -> [u8; V10_HEADER_LEN] {
+    let mut h = [0u8; V10_HEADER_LEN];
+    h[..4].copy_from_slice(format::MAGIC);
+    h[4..6].copy_from_slice(&format::VERSION_KAOTIK_STREAM.to_le_bytes());
+    h[6] = format::FORMAT_KAOTIK;
+    h[7..39].copy_from_slice(salt);
+    h[39] = crypto::KDF_ARGON2;
+    h
+}
+
+struct Ctx {
+    chaos: Zeroizing<[u8; KEY_LEN]>,
+    salt: [u8; SALT_LEN],
+    header: [u8; V10_HEADER_LEN],
+    xchacha: chacha20poly1305::XChaCha20Poly1305,
+    aes: aes_gcm::Aes256Gcm,
+}
+
+impl Ctx {
+    fn new(password: &str, salt: [u8; SALT_LEN]) -> Result<Self> {
+        use aes_gcm::aead::KeyInit as _;
+        use chacha20poly1305::aead::KeyInit;
+        let keys = derive_keys(password, &salt, V10_LABELS)?;
+        Ok(Self {
+            xchacha: chacha20poly1305::XChaCha20Poly1305::new((&*keys.xchacha).into()),
+            aes: aes_gcm::Aes256Gcm::new((&*keys.aes).into()),
+            chaos: keys.chaos,
+            salt,
+            header: v10_header(&salt),
+        })
+    }
+
+    fn aad(&self, index: u64, last: bool) -> [u8; V10_HEADER_LEN + 9] {
+        let mut a = [0u8; V10_HEADER_LEN + 9];
+        a[..V10_HEADER_LEN].copy_from_slice(&self.header);
+        a[V10_HEADER_LEN..V10_HEADER_LEN + 8].copy_from_slice(&index.to_be_bytes());
+        a[V10_HEADER_LEN + 8] = last as u8;
+        a
+    }
+
+    /// Kaotik tuzu: dosya tuzu || parça no || son bayrağı (her parçanın dizisi farklı).
+    fn chaos_salt(&self, index: u64, last: bool) -> [u8; SALT_LEN + 9] {
+        let mut s = [0u8; SALT_LEN + 9];
+        s[..SALT_LEN].copy_from_slice(&self.salt);
+        s[SALT_LEN..SALT_LEN + 8].copy_from_slice(&index.to_be_bytes());
+        s[SALT_LEN + 8] = last as u8;
+        s
+    }
+}
+
+fn xnonce(index: u64, last: bool) -> chacha20poly1305::XNonce {
+    let mut n = [0u8; XNONCE_LEN];
+    n[..8].copy_from_slice(&index.to_be_bytes());
+    n[8] = last as u8;
+    chacha20poly1305::XNonce::from(n)
+}
+
+fn anonce(index: u64, last: bool) -> [u8; NONCE_LEN] {
+    let mut n = [0u8; NONCE_LEN];
+    n[..8].copy_from_slice(&index.to_be_bytes());
+    n[8] = last as u8;
+    n
+}
+
+struct KChunk {
+    buf: Zeroizing<Vec<u8>>,
+    len: usize,
+    index: u64,
+    last: bool,
+}
+
+impl KChunk {
+    fn new() -> Self {
+        Self { buf: Zeroizing::new(vec![0u8; MAX_RECORD]), len: 0, index: 0, last: false }
+    }
+}
+
+fn seal_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
+    use aes_gcm::aead::AeadInPlace;
+    use chacha20poly1305::aead::AeadInOut;
+    let fail = || Error::Crypto("Encryption failed".into());
+    let aad = ctx.aad(c.index, c.last);
+    let n = c.len;
+    chaotic::apply_layers(&mut c.buf[..n], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)?;
+    let tag = ctx
+        .xchacha
+        .encrypt_inout_detached(&xnonce(c.index, c.last), &aad, (&mut c.buf[..n]).into())
+        .map_err(|_| fail())?;
+    c.buf[n..n + TAG_LEN].copy_from_slice(&tag);
+    let n = n + TAG_LEN;
+    let tag = ctx
+        .aes
+        .encrypt_in_place_detached((&anonce(c.index, c.last)).into(), &aad, &mut c.buf[..n])
+        .map_err(|_| fail())?;
+    c.buf[n..n + TAG_LEN].copy_from_slice(&tag);
+    c.len = n + TAG_LEN;
+    Ok(())
+}
+
+fn open_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
+    use aes_gcm::aead::AeadInPlace;
+    use chacha20poly1305::aead::AeadInOut;
+    let bad = || Error::Crypto("Decryption failed".into());
+    let aad = ctx.aad(c.index, c.last);
+    let n = c.len - TAG_LEN;
+    let (body, tag) = c.buf[..c.len].split_at_mut(n);
+    ctx.aes
+        .decrypt_in_place_detached((&anonce(c.index, c.last)).into(), &aad, body, aes_gcm::Tag::from_slice(tag))
+        .map_err(|_| bad())?;
+    let n = n - TAG_LEN;
+    let (body, tag) = c.buf[..n + TAG_LEN].split_at_mut(n);
+    let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
+    ctx.xchacha
+        .decrypt_inout_detached(&xnonce(c.index, c.last), &aad, body.into(), tag)
+        .map_err(|_| bad())?;
+    chaotic::reverse_layers(&mut c.buf[..n], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)?;
+    c.len = n;
+    Ok(())
+}
+
+/// Son parçaya dolgu: rastgele baytlar + 4 bayt dolgu uzunluğu (hepsi şifrelenir ve doğrulanır).
+fn add_padding(c: &mut KChunk) -> Result<()> {
+    let mut r = [0u8; 1];
+    crypto::random_bytes(&mut r)?;
+    let extra = r[0] as usize % (PAD_EXTRA_MAX + 1);
+    let base = c.len + 4;
+    let target = base.div_ceil(PAD_BLOCK) * PAD_BLOCK + extra * PAD_BLOCK;
+    let pad = target - base;
+    crypto::random_bytes(&mut c.buf[c.len..c.len + pad])?;
+    c.buf[c.len + pad..target].copy_from_slice(&(pad as u32).to_le_bytes());
+    c.len = target;
+    Ok(())
+}
+
+/// `buf` dolana ya da EOF'a kadar okur.
+fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
+}
+
+/// Kayıt uzunluğu; temiz EOF → None, yarım alan → hata.
+fn read_len<R: Read>(r: &mut R) -> Result<Option<usize>> {
+    let mut b = [0u8; 4];
+    match fill(r, &mut b)? {
+        0 => Ok(None),
+        4 => Ok(Some(u32::from_le_bytes(b) as usize)),
+        _ => Err(Error::Crypto("Decryption failed".into())),
+    }
+}
+
+/// Aynı anda işlenecek parça sayısı (her biri yaklaşık bir çekirdek-saniye iş).
+fn batch_len() -> usize {
+    crate::par::workers().max(1)
+}
+
+pub(crate) fn encrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &str) -> Result<()> {
+    let ctx = Ctx::new(password, crypto::gen_salt()?)?;
+    w.write_all(&ctx.header)?;
+    let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+    let mut index = 0u64;
+    let mut done = false;
+    while !done {
+        let mut n = 0;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            c.len = fill(&mut r, &mut c.buf[..KCHUNK])?;
+            c.index = index;
+            // Tam dolmayan parça sondur (dosya KCHUNK'ın katıysa son parça boş veri + dolgu).
+            c.last = c.len < KCHUNK;
+            if c.last {
+                add_padding(c)?;
+                done = true;
+            }
+            index = index.checked_add(1).ok_or_else(|| Error::Format("Too many chunks".into()))?;
+            n += 1;
+        }
+        // Tek parça varsa çekirdekler parçanın içinde paylaşılır; çok parçada parça başına bir çekirdek.
+        let inner = n == 1;
+        crate::par::for_each_mut(&mut batch[..n], |c| seal_chunk(&ctx, c, inner))?;
+        for c in &batch[..n] {
+            w.write_all(&(c.len as u32).to_le_bytes())?;
+            w.write_all(&c.buf[..c.len])?;
+        }
+    }
+    Ok(())
+}
+
+/// Başlığın ilk 7 baytı (magic/sürüm/format) okunduktan sonra çağrılır.
+pub(crate) fn decrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &str) -> Result<()> {
+    let bad = || Error::Crypto("Decryption failed".into());
+    let mut salt = [0u8; SALT_LEN];
+    let mut kdf = [0u8; 1];
+    r.read_exact(&mut salt)?;
+    r.read_exact(&mut kdf)?;
+    if kdf[0] != crypto::KDF_ARGON2 {
+        return Err(Error::Format("Unsupported KDF for kaotik v10".into()));
+    }
+    let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
+    let ctx = Ctx::new(password, salt)?;
+    let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+    let mut index = 0u64;
+    loop {
+        let mut n = 0;
+        let mut done = false;
+        while n < batch.len() && !done {
+            let len = pending;
+            if !(OVERHEAD + 4..=MAX_RECORD).contains(&len) {
+                return Err(bad());
+            }
+            let c = &mut batch[n];
+            r.read_exact(&mut c.buf[..len]).map_err(|_| bad())?;
+            c.len = len;
+            c.index = index;
+            index = index.checked_add(1).ok_or_else(bad)?;
+            match read_len(&mut r)? {
+                None => {
+                    c.last = true;
+                    done = true;
+                }
+                Some(next) => {
+                    // Son olmayan her parça tam boydadır.
+                    if len != KCHUNK + OVERHEAD {
+                        return Err(bad());
+                    }
+                    c.last = false;
+                    pending = next;
+                }
+            }
+            n += 1;
+        }
+        let inner = n == 1;
+        crate::par::for_each_mut(&mut batch[..n], |c| open_chunk(&ctx, c, inner))?;
+        for c in &batch[..n] {
+            let mut end = c.len;
+            if c.last {
+                let mut p = [0u8; 4];
+                p.copy_from_slice(&c.buf[end - 4..end]);
+                let pad = u32::from_le_bytes(p) as usize;
+                end = (end - 4).checked_sub(pad).ok_or_else(bad)?;
+            }
+            w.write_all(&c.buf[..end])?;
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+/// v10 dosya yapısını denetler (parola gerekmez).
+pub(crate) fn verify_stream<R: Read>(mut r: R) -> Result<()> {
+    let bad = || Error::Format("Invalid kaotik v10 structure".into());
+    let mut rest = [0u8; SALT_LEN + 1];
+    r.read_exact(&mut rest)?;
+    if rest[SALT_LEN] != crypto::KDF_ARGON2 {
+        return Err(bad());
+    }
+    let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
+    loop {
+        if !(OVERHEAD + 4..=MAX_RECORD).contains(&pending) {
+            return Err(bad());
+        }
+        let skipped = std::io::copy(&mut (&mut r).take(pending as u64), &mut std::io::sink())?;
+        if skipped != pending as u64 {
+            return Err(bad());
+        }
+        match read_len(&mut r)? {
+            None => return Ok(()),
+            Some(next) if pending == KCHUNK + OVERHEAD => pending = next,
+            Some(_) => return Err(bad()),
+        }
+    }
 }

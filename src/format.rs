@@ -18,6 +18,8 @@ pub const VERSION_KAOTIK_PADDED: u16 = 5;
 pub const VERSION_AES_STREAM: u16 = 8;
 /// Kaotik v9: bağımsız anahtarlı kaskad (kaotik + XChaCha20-Poly1305 + AES-256-GCM), tek Argon2id.
 pub const VERSION_KAOTIK_CASCADE: u16 = 9;
+/// Kaotik v10: v9 kaskadı 1 MiB'lık bağımsız parçalarda (akışlı, paralel, boyut sınırı yok).
+pub const VERSION_KAOTIK_STREAM: u16 = 10;
 
 pub const FORMAT_KAOTIK: u8 = 0x01;
 pub const FORMAT_KYBER: u8 = 0x02;
