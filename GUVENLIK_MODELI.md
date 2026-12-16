@@ -40,7 +40,6 @@ Ulaşılabilecek en iyi hedef şudur:
 | C / C++ / Go (cgo) / Swift / Kotlin-Java (JNI) / C# (P/Invoke) | `cargo build --release --features ffi` → `libkaotik.{so,dylib,a}` / `kaotik.dll` + `include/kaotik.h` |
 | Python | `bindings/python/kaotik.py` (ctypes, bağımlılık yok) |
 | Web / Node / Deno | `cargo build --target wasm32-unknown-unknown --features wasm --lib` + `wasm-bindgen` (bkz. `bindings/js/README.md`) |
-| Masaüstü | Tauri uygulamasında yeni `pq` modu (XChaCha20 + Argon2id, sınırsız boyut) |
 
 ## Uygulama türüne göre kullanım
 
@@ -67,7 +66,7 @@ Ulaşılabilecek en iyi hedef şudur:
 - [x] 5. Çevrimdışı vendor derlemesi onarıldı, `target/` git'ten çıkarıldı.
 - [x] 6. PQ Double Ratchet (`ratchet`): imzalı ön anahtar, karşılıklı kimlik doğrulama, sırasız teslim, replay reddi, hatada durum geri alma, şifreli dışa aktarma.
 - [x] 7. SLH-DSA-SHAKE-256s (`hashsig`) — kök kimlik anahtarları için.
-- [x] 8. Bağlamalar: C ABI (ratchet dahil), Python, WebAssembly; Tauri'de `pq` modu.
+- [x] 8. Bağlamalar: C ABI (ratchet dahil), Python, WebAssembly.
 - [x] 9. Akış şifreleme (`stream`): sabit bellek, kesme/ekleme/sıra saldırılarına dayanıklı.
 - [x] 10. Anahtar saklama (`keystore`): Argon2id kutusu + OS anahtar zinciri (Keychain / Credential Manager / keyutils).
 - [x] 11. Fuzz hedefleri (`fuzz/`), CI: 3 işletim sistemi test, wasm derleme, `cargo audit`, fuzz duman testi.
@@ -76,8 +75,31 @@ Ulaşılabilecek en iyi hedef şudur:
 - [x] 14. Sabit-zaman duman testi: `cargo run --release --example ct_check` (dudect / Welch t-testi).
 - [x] 15. Fuzz'lar gerçekten çalıştırıldı (cargo-fuzz, nightly); CI'da her PR'da tekrar koşar.
 - [x] 16. `vendor_hashes.txt` taşınabilir biçimde yeniden üretildi; CI'da `scripts/vendor_hashes.sh --check`.
-- [x] 17. Tauri masaüstü uygulaması CI'da (Ubuntu 22.04) derleniyor.
+- [x] 17. Masaüstü arayüzü (Tauri) kaldırıldı: proje kriptografi çekirdeğine odaklanır; saldırı yüzeyi küçüldü.
+- [x] 19. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
 - [ ] 18. **Bağımsız profesyonel güvenlik denetimi** — kod yazarak yapılamaz; dış uzman gerekir.
+
+### Kapatılan açıklar (iç tarama, Aralık 2026)
+
+| Önem | Bulgu | Düzeltme |
+|------|-------|----------|
+| Kritik | CLI ek katmanları (`--quantum-canary`, `--polymorphic`, `--entropy-poison`, `chaff-*`, `stego-*`, dead-man acil anahtarı) dosyaya parolanın **tuzsuz/hızlı SHA-256** özetinden türetilmiş etiket yazıyordu → Argon2id atlanıp parola SHA-256 hızında kaba kuvvetle denenebiliyordu. | v2 biçimleri: dosya başına tuz + Argon2id + HKDF, HMAC-SHA256 etiket, sabit zamanlı karşılaştırma. v1 dosyalar yalnızca okunur. |
+| Yüksek | AES modu (v4) parçaları birbirine ve başlığa bağlı değildi → **dosya sonu kesilerek** (son parçalar atılıp sonlandırıcı eklenerek) eksik veri "başarılı" çözülüyordu; KDF baytı doğrulanmıyordu. | Format v8: başlık + parça no + son-parça bayrağı AAD; kesme/ekleme/sıra/başlık değişikliği reddedilir. v4 okunmaya devam eder. |
+| Orta | `--quantum-canary` ile çözerken katman başlığı silinirse kontrol sessizce atlanıyordu. | Katman zorunlu. |
+| Orta | `chaff-unpack` / `stego-extract` / `plausible-open` zararlı başlıkla devasa bellek ayırma veya tamsayı taşması (panik). | Sınır ve taşma denetimleri. |
+| Orta | Ratchet: atlanmış her anahtar için başlık çözme denemesi (≤2000 AEAD/mesaj) → sahte mesajla CPU DoS. | Her farklı başlık anahtarı bir kez denenir. |
+| Orta | Kaotik / Kyber çözmede sınırsız `read_to_end` → bellek tüketimi. | Okuma sınırı. |
+| Düşük | Bilinmeyen KDF baytı sessizce PBKDF2'ye düşüyordu. | Reddedilir. |
+| Düşük | FFI `emit`: `into_boxed_slice` yeniden ayırınca düz metin heap'te sıfırlanmadan kalıyordu. | Kopyala + sıfırla. |
+| Düşük | CLI: Kyber gizli anahtar ve çözülmüş çıktılar herkesçe okunur izinle yazılıyordu; chaff/stego/plausible parolayı yalnızca komut satırından alıyordu. | 0600 izin; `KAOTIK_PASSWORD` / `KAOTIK_DECOY_PASSWORD` / `KAOTIK_HIDDEN_PASSWORD`. |
+| Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
+
+Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
+- **Dead-man switch:** son kullanma tarihi düz başlıkta ve sistem saatine bağlı; başlık silinerek veya saat
+  geri alınarak aşılır.
+- **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
+- **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
+- Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
 
 ### Hâlâ bilinen sınırlar (dürüstçe)
 

@@ -40,25 +40,6 @@ jobs:
       - name: Build wasm library
         run: cargo build --release --offline --lib --target wasm32-unknown-unknown --features wasm
 
-  tauri:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: System libraries for Tauri 1
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: Use crates.io (Tauri deps are not vendored)
-        run: rm .cargo/config.toml
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build frontend (distDir)
-        run: cd tauri-app && npm ci && npm run build
-      - name: Check desktop app
-        run: cd tauri-app/src-tauri && cargo check
-
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -68,22 +49,6 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Audit desktop app lockfile
-        # Tauri 1 / GTK3 zincirinde yamasi olmayan iki bulgu (Tauri 2'ye gecisle kapanir):
-        #  RUSTSEC-2024-0429 glib 0.15 (VariantStrIter; uygulama kodu bu API'yi cagirmiyor)
-        #  RUSTSEC-2026-0097 rand 0.7 (yalnizca derleme zamani phf_generator)
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit -f tauri-app/src-tauri/Cargo.lock --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0097
-
-  npm-audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: cd tauri-app && npm ci && npm audit --audit-level=moderate
 
   fuzz-smoke:
     runs-on: ubuntu-latest

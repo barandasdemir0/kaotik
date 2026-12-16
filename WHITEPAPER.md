@@ -92,7 +92,7 @@ Uygulanan temel test sınıfları:
 
 1. Bağımsız üçüncü taraf güvenlik denetimi henüz tamamlanmamıştır.
 2. Geniş kapsamlı benchmark raporları geliştirme aşamasındadır.
-3. Tauri arayüzü iskelet olarak eklidir; ürün seviyesi UX sertleştirmesi planlanmaktadır.
+3. Grafik arayüz yoktur; kütüphane, CLI ve bağlamalar (C/Python/WASM) üzerinden kullanılır.
 
 ## 9. Sonuç
 

@@ -7,7 +7,7 @@ use kaotik::{
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 mod cli_ext;
 
@@ -111,8 +111,9 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). Yoksa KAOTIK_PASSWORD kullanılır.
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
         #[arg(long, default_value_t = 64)]
         fake_packets: u32,
     },
@@ -122,8 +123,9 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). Yoksa KAOTIK_PASSWORD kullanılır.
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
     /// Şifreli veriyi taşıyıcı dosyanın bitlerine gömer.
     StegoEmbed {
@@ -133,8 +135,9 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). Yoksa KAOTIK_PASSWORD kullanılır.
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
     /// Taşıyıcı dosyadan gömülü veriyi çıkarır.
     StegoExtract {
@@ -142,8 +145,9 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). Yoksa KAOTIK_PASSWORD kullanılır.
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
     /// Dead-man switch zarfı uygular.
     SealSwitch {
@@ -173,10 +177,12 @@ enum Commands {
         hidden_input: String,
         #[arg(short, long)]
         output: String,
+        /// Yoksa KAOTIK_DECOY_PASSWORD kullanılır.
         #[arg(long)]
-        decoy_password: String,
+        decoy_password: Option<String>,
+        /// Yoksa KAOTIK_HIDDEN_PASSWORD kullanılır.
         #[arg(long)]
-        hidden_password: String,
+        hidden_password: Option<String>,
     },
     /// Plausible container açar; hangi parola verilirse o katman açılır.
     PlausibleOpen {
@@ -184,8 +190,9 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). Yoksa KAOTIK_PASSWORD kullanılır.
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
 }
 
@@ -264,13 +271,15 @@ fn run() -> kaotik::Result<()> {
 
                 let final_blob = if let Some(expiry) = not_after_unix {
                     cli_ext::deadman_wrap(&tmp_out, expiry, emergency_key.as_deref())
+                        .map_err(kaotik::Error::Format)?
                 } else {
                     tmp_out
                 };
 
                 let mut wrapped = final_blob;
                 if quantum_canary {
-                    wrapped = cli_ext::quantum_canary_wrap(&wrapped, &ctx_pwd);
+                    wrapped = cli_ext::quantum_canary_wrap(&wrapped, &ctx_pwd)
+                        .map_err(kaotik::Error::Format)?;
                 }
                 if entropy_poison {
                     wrapped = cli_ext::entropy_poison_wrap(&wrapped, &ctx_pwd)
@@ -371,7 +380,7 @@ fn run() -> kaotik::Result<()> {
                 Ok(out_buf)
             })();
 
-            let final_output = match result {
+            let final_output = Zeroizing::new(match result {
                 Ok(v) => v,
                 Err(_) if honey => cli_ext::generate_honey_decoy(&input_blob, &ctx_pwd, &mode),
                 Err(e) => {
@@ -379,7 +388,7 @@ fn run() -> kaotik::Result<()> {
                     ctx_pwd.zeroize();
                     return Err(e);
                 }
-            };
+            });
 
             if output == "-" {
                 io::stdout().write_all(&final_output)?;
@@ -408,6 +417,7 @@ fn run() -> kaotik::Result<()> {
             password,
             fake_packets,
         } => {
+            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let payload = std::fs::read(&input)?;
             let packed = cli_ext::chaff_pack(&payload, &password, fake_packets)
                 .map_err(kaotik::Error::Format)?;
@@ -419,9 +429,10 @@ fn run() -> kaotik::Result<()> {
             output,
             password,
         } => {
+            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let blob = std::fs::read(&input)?;
-            let payload = cli_ext::chaff_unpack(&blob, &password).map_err(kaotik::Error::Format)?;
-            std::fs::write(&output, payload)?;
+            let payload = Zeroizing::new(cli_ext::chaff_unpack(&blob, &password).map_err(kaotik::Error::Format)?);
+            create_private(&output)?.write_all(&payload)?;
             Ok(())
         }
         Commands::StegoEmbed {
@@ -430,6 +441,7 @@ fn run() -> kaotik::Result<()> {
             output,
             password,
         } => {
+            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let carrier_bytes = std::fs::read(&carrier)?;
             let secret = std::fs::read(&input)?;
             let stego = cli_ext::stego_embed(&carrier_bytes, &secret, &password)
@@ -442,9 +454,10 @@ fn run() -> kaotik::Result<()> {
             output,
             password,
         } => {
+            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let stego = std::fs::read(&input)?;
-            let payload = cli_ext::stego_extract(&stego, &password).map_err(kaotik::Error::Format)?;
-            std::fs::write(&output, payload)?;
+            let payload = Zeroizing::new(cli_ext::stego_extract(&stego, &password).map_err(kaotik::Error::Format)?);
+            create_private(&output)?.write_all(&payload)?;
             Ok(())
         }
         Commands::SealSwitch {
@@ -454,7 +467,8 @@ fn run() -> kaotik::Result<()> {
             emergency_key,
         } => {
             let blob = std::fs::read(&input)?;
-            let wrapped = cli_ext::deadman_wrap(&blob, not_after_unix, emergency_key.as_deref());
+            let wrapped = cli_ext::deadman_wrap(&blob, not_after_unix, emergency_key.as_deref())
+                .map_err(kaotik::Error::Format)?;
             std::fs::write(&output, wrapped)?;
             Ok(())
         }
@@ -466,7 +480,7 @@ fn run() -> kaotik::Result<()> {
             let blob = std::fs::read(&input)?;
             let unwrapped =
                 cli_ext::deadman_unwrap(&blob, emergency_key.as_deref()).map_err(kaotik::Error::Format)?;
-            std::fs::write(&output, unwrapped)?;
+            create_private(&output)?.write_all(&unwrapped)?;
             Ok(())
         }
         Commands::PlausibleCreate {
@@ -476,6 +490,8 @@ fn run() -> kaotik::Result<()> {
             decoy_password,
             hidden_password,
         } => {
+            let decoy_password = Zeroizing::new(get_password(std::env::var("KAOTIK_DECOY_PASSWORD").ok(), decoy_password)?);
+            let hidden_password = Zeroizing::new(get_password(std::env::var("KAOTIK_HIDDEN_PASSWORD").ok(), hidden_password)?);
             let decoy_plain = std::fs::read(&decoy_input)?;
             let hidden_plain = std::fs::read(&hidden_input)?;
             let container = cli_ext::plausible_create(
@@ -493,10 +509,11 @@ fn run() -> kaotik::Result<()> {
             output,
             password,
         } => {
+            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let blob = std::fs::read(&input)?;
-            let opened = cli_ext::plausible_open(&blob, &password)
-                .map_err(kaotik::Error::Format)?;
-            std::fs::write(&output, opened)?;
+            let opened = Zeroizing::new(cli_ext::plausible_open(&blob, &password)
+                .map_err(kaotik::Error::Format)?);
+            create_private(&output)?.write_all(&opened)?;
             Ok(())
         }
     }

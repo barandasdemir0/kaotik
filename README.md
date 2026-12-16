@@ -157,7 +157,7 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 1. Yeni dosyalarda varsayılan KDF `Argon2id` kullanılır: `m_cost=65536` (64 MiB), `t_cost=3`.
 2. Eski dosyalar için geri uyumluluk amacıyla `PBKDF2-SHA512` (`500_000` iterasyon) desteklenir.
 3. Her yeni şifrelemede rastgele `salt` ve `nonce` üretilir; aynı parola/girdi ile bile metadata tekrar etmez.
-4. AES streaming modunda her blok için `nonce_for_chunk` ile benzersiz nonce türetilir.
+4. AES streaming modunda (format v8) her blok için `nonce_for_chunk` ile benzersiz nonce türetilir; başlık, blok sırası ve son-blok bayrağı AAD ile doğrulanır (dosya sonunun kesilmesi tespit edilir).
 
 ## Tests
 
@@ -179,30 +179,6 @@ cargo build --release --features ffi
 ```
 
 Oluşan kütüphanede `kaotik_encrypt_aes`, `kaotik_decrypt_aes`, `kaotik_verify_file` export edilir. Header üretmek için `cbindgen` kullanılabilir.
-
-## Tauri GUI (cross-platform)
-
-Rust motorunun ustune Tauri tabanli bir masaustu arayuzu eklendi:
-
-1. Konum: `tauri-app/`
-2. Destek: Windows, Linux, macOS
-3. Akislar: encrypt, decrypt, verify ve parola politikasi dogrulama
-
-Calistirma:
-
-```bash
-cd tauri-app
-npm install
-npm run tauri dev
-```
-
-Uretim build:
-
-```bash
-cd tauri-app
-npm install
-npm run tauri build
-```
 
 ## WASM
 

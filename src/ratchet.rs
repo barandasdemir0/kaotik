@@ -296,13 +296,23 @@ impl Session {
     fn decrypt_inner(&mut self, msg: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let (enc_hdr, body) = split_message(msg)?;
         let full_aad = [&self.ad[..], enc_hdr, aad].concat();
-        // 1) Atlanmış mesaj mı?
+        // 1) Atlanmış mesaj mı? Her farklı başlık anahtarı yalnızca bir kez denenir
+        //    (aksi halde tek bir sahte mesaj binlerce AEAD denemesine yol açar → DoS).
+        let mut tried: Zeroizing<Vec<[u8; 32]>> = Zeroizing::new(Vec::new());
         for i in 0..self.skipped.len() {
-            if let Some(h) = self.open_header(&self.skipped[i].0, enc_hdr) {
-                if let Some(j) = self.skipped.iter().position(|(k, n, _)| k[..] == self.skipped[i].0[..] && *n == h.n) {
+            let hk = *self.skipped[i].0;
+            if tried.contains(&hk) {
+                continue;
+            }
+            tried.push(hk);
+            if let Some(h) = self.open_header(&hk, enc_hdr) {
+                // Başlık bu anahtarla açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin
+                // yeni bir mesajı olabilir → 2. adıma geç.
+                if let Some(j) = self.skipped.iter().position(|(k, n, _)| k[..] == hk[..] && *n == h.n) {
                     let (_, _, mk) = self.skipped.remove(j);
                     return hybrid::open(&mk, body, &full_aad);
                 }
+                break;
             }
         }
         // 2) Mevcut alma zinciri mi, yoksa yeni tur mu?
@@ -326,7 +336,7 @@ impl Session {
         self.skip_until(h.n)?;
         let (mk, next) = kdf_ck(self.recv_ck.as_ref().ok_or_else(err)?);
         self.recv_ck = Some(next);
-        self.recv_n += 1;
+        self.recv_n = self.recv_n.checked_add(1).ok_or_else(err)?;
         hybrid::open(&mk, body, &full_aad)
     }
 

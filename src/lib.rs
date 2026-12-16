@@ -30,7 +30,7 @@ pub use format::{
     write_encrypted_secret_key, write_aes_chunked_start,
     write_kyber_payload, read_kyber_payload,
     FORMAT_AES, FORMAT_KAOTIK, FORMAT_KYBER,
-    VERSION_AES_CHUNKED, VERSION_CURRENT, VERSION_KAOTIK_PADDED, VERSION_LEGACY,
+    VERSION_AES_CHUNKED, VERSION_AES_STREAM, VERSION_CURRENT, VERSION_KAOTIK_PADDED, VERSION_LEGACY,
 };
 
 use std::io::{Read, Write};
@@ -151,7 +151,10 @@ pub fn decrypt_kaotik<R: Read, W: Write>(mut reader: R, mut writer: W, password:
         if format_byte != format::FORMAT_KAOTIK {
             return Err(Error::Format("Not a Kaotik format file".into()));
         }
-        let (salt, kdf, nonce, ciphertext_with_tag) = format::read_kaotik_payload(&mut reader, version)?;
+        // Bellek tüketimi saldırısına karşı okuma sınırı (sınır + 1: aşım tespit edilsin).
+        let limit = (MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + 32 + 64) as u64;
+        let (salt, kdf, nonce, ciphertext_with_tag) =
+            format::read_kaotik_payload(&mut (&mut reader).take(limit + 1), version)?;
         if ciphertext_with_tag.len() > MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + 32 {
             return Err(Error::Format("Kaotik ciphertext too large".into()));
         }
@@ -211,34 +214,74 @@ pub fn encrypt_kyber<R: Read, W: Write>(
     Ok(())
 }
 
+/// Okuyucudan tampon dolana veya akış bitene kadar okur (kısa okumalara dayanıklı).
+fn fill_buf<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
+}
+
+/// v8 parça AAD'si: tam başlık || parça no (BE) || son-parça bayrağı.
+fn aes_chunk_aad(header: &[u8], index: u32, last: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(header.len() + 5);
+    aad.extend_from_slice(header);
+    aad.extend_from_slice(&index.to_be_bytes());
+    aad.push(last as u8);
+    aad
+}
+
+fn aes_stream_header(salt: &[u8; format::SALT_LEN], kdf: u8, base_nonce: &[u8; format::NONCE_LEN]) -> Vec<u8> {
+    let mut h = Vec::with_capacity(7 + format::SALT_LEN + 1 + format::NONCE_LEN);
+    h.extend_from_slice(format::MAGIC);
+    h.extend_from_slice(&format::VERSION_AES_STREAM.to_le_bytes());
+    h.push(format::FORMAT_AES);
+    h.extend_from_slice(salt);
+    h.push(kdf);
+    h.extend_from_slice(base_nonce);
+    h
+}
+
 /// AES modu: sadece AES-256-GCM, 64 KiB chunk (streaming). Büyük dosyalar bellekte tutulmaz.
+/// Format v8: başlık ve parça sırası AAD ile doğrulanır; son parça işaretlidir, böylece dosya
+/// sonunun kesilmesi, parça eklenmesi/yer değiştirmesi ve başlık (KDF) değişikliği tespit edilir.
 pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
     validate_password(password)?;
     let salt = crypto::gen_salt()?;
     let base_nonce = crypto::gen_nonce()?;
     let kdf = crypto::KDF_ARGON2;
-    let mut key = crypto::derive_key(password, &salt, kdf)?;
-    format::write_header(&mut writer, format::VERSION_AES_CHUNKED, format::FORMAT_AES)?;
-    format::write_aes_chunked_start(&mut writer, &salt, kdf, &base_nonce)?;
+    let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
+    let header = aes_stream_header(&salt, kdf, &base_nonce);
+    writer.write_all(&header)?;
+    let mut cur = Zeroizing::new(vec![0u8; AES_CHUNK_SIZE]);
+    let mut next = Zeroizing::new(vec![0u8; AES_CHUNK_SIZE]);
+    let mut cur_len = fill_buf(&mut reader, &mut cur)?;
     let mut chunk_index: u32 = 0;
-    let mut buf = vec![0u8; AES_CHUNK_SIZE];
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let next_len = if cur_len == AES_CHUNK_SIZE { fill_buf(&mut reader, &mut next)? } else { 0 };
+        let last = next_len == 0;
         let nonce = crypto::nonce_for_chunk(&base_nonce, chunk_index);
-        let ct = crypto::aes_gcm_encrypt(&key, &nonce, &buf[..n])?;
+        let ct = crypto::aes_gcm_encrypt_aad(&key, &nonce, &cur[..cur_len], &aes_chunk_aad(&header, chunk_index, last))?;
         writer.write_all(&(ct.len() as u32).to_le_bytes())?;
         writer.write_all(&ct)?;
-        chunk_index = chunk_index.saturating_add(1);
-        if chunk_index == u32::MAX {
-            crypto::secure_zero(&mut key);
-            return Err(Error::Format("Too many chunks".into()));
+        if last {
+            break;
         }
+        chunk_index = chunk_index
+            .checked_add(1)
+            .filter(|i| *i < u32::MAX)
+            .ok_or_else(|| Error::Format("Too many chunks".into()))?;
+        std::mem::swap(&mut cur, &mut next);
+        cur_len = next_len;
     }
     writer.write_all(&0u32.to_le_bytes())?;
-    crypto::secure_zero(&mut key);
+    writer.flush()?;
     Ok(())
 }
 
@@ -251,7 +294,51 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
         if format_byte != format::FORMAT_AES {
             return Err(Error::Format("Not an AES format file".into()));
         }
-        if version >= format::VERSION_AES_CHUNKED {
+        if version == format::VERSION_AES_STREAM {
+            let (salt, kdf, base_nonce) = format::read_aes_chunked_start(&mut reader)?;
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
+            let header = aes_stream_header(&salt, kdf, &base_nonce);
+            let mut chunk_index: u32 = 0;
+            loop {
+                let mut len_buf = [0u8; 4];
+                reader.read_exact(&mut len_buf)?;
+                let len = u32::from_le_bytes(len_buf) as usize;
+                // Son parça bayrağı görülmeden sonlandırıcı → kesilmiş dosya.
+                if !(crypto::TAG_LEN..=AES_CHUNK_SIZE + crypto::TAG_LEN).contains(&len) {
+                    return Err(Error::Crypto("Decryption failed".into()));
+                }
+                let mut ct = vec![0u8; len];
+                reader.read_exact(&mut ct)?;
+                let nonce = crypto::nonce_for_chunk(&base_nonce, chunk_index);
+                if let Ok(pt) = crypto::aes_gcm_decrypt_aad(&key, &nonce, &ct, &aes_chunk_aad(&header, chunk_index, false)) {
+                    let pt = Zeroizing::new(pt);
+                    if pt.len() != AES_CHUNK_SIZE {
+                        return Err(Error::Crypto("Decryption failed".into()));
+                    }
+                    writer.write_all(&pt)?;
+                } else {
+                    let pt = Zeroizing::new(crypto::aes_gcm_decrypt_aad(
+                        &key, &nonce, &ct, &aes_chunk_aad(&header, chunk_index, true),
+                    )?);
+                    // Son parçadan sonra yalnızca sonlandırıcı ve dosya sonu gelmeli.
+                    let mut term = [0u8; 4];
+                    reader.read_exact(&mut term)?;
+                    let mut extra = [0u8; 1];
+                    if term != [0u8; 4] || fill_buf(&mut reader, &mut extra)? != 0 {
+                        return Err(Error::Crypto("Decryption failed".into()));
+                    }
+                    writer.write_all(&pt)?;
+                    writer.flush()?;
+                    return Ok(());
+                }
+                chunk_index = chunk_index
+                    .checked_add(1)
+                    .filter(|i| *i < u32::MAX)
+                    .ok_or_else(|| Error::Format("Too many chunks".into()))?;
+            }
+        } else if version >= format::VERSION_AES_CHUNKED {
+            // Eski v4: geri uyumluluk için okunur. Bu sürümde sonun kesilmesi tespit edilemez;
+            // dosyaları yeniden şifreleyip v8'e taşıyın.
             let (salt, kdf, base_nonce) = format::read_aes_chunked_start(&mut reader)?;
             let mut key = crypto::derive_key(password, &salt, kdf)?;
             let mut chunk_index: u32 = 0;
@@ -303,7 +390,9 @@ pub fn decrypt_kyber<R: Read, W: Write>(
     let start = Instant::now();
     let result = (|| {
         validate_password(password)?;
-        let (_key_ver, key_salt, key_kdf, key_nonce, encrypted_sk) = format::read_encrypted_secret_key(key_file_reader)?;
+        // Anahtar dosyası birkaç KiB'tır; büyük/zararlı dosyada belleği şişirmemek için sınırla.
+        let (_key_ver, key_salt, key_kdf, key_nonce, encrypted_sk) =
+            format::read_encrypted_secret_key(&mut key_file_reader.take(64 * 1024))?;
         let mut key_file_key = crypto::derive_key(password, &key_salt, key_kdf)?;
         let mut sk_bytes = Zeroizing::new(crypto::aes_gcm_decrypt(&key_file_key, &key_nonce, &encrypted_sk)?);
         crypto::secure_zero(&mut key_file_key);
@@ -572,6 +661,56 @@ mod tests {
             lengths.insert(cipher.len());
         }
         assert!(lengths.len() > 1, "random padding should produce varying ciphertext lengths");
+    }
+
+    #[test]
+    fn test_aes_v8_detects_truncation_and_tampering() {
+        for len in [0usize, 10, AES_CHUNK_SIZE, AES_CHUNK_SIZE + 1, 3 * AES_CHUNK_SIZE + 7] {
+            let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut cipher = Vec::new();
+            encrypt_aes(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+            let (ver, _) = read_header(&mut Cursor::new(&cipher)).unwrap();
+            assert_eq!(ver, format::VERSION_AES_STREAM);
+            let mut dec = Vec::new();
+            decrypt_aes(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
+            assert_eq!(dec, plain, "len {len}");
+            assert!(verify_file(Cursor::new(&cipher)).is_ok());
+
+            // Ekleme: sonlandırıcıdan sonra fazladan bayt
+            let mut ext = cipher.clone();
+            ext.push(0);
+            assert!(decrypt_aes(Cursor::new(&ext), &mut Vec::new(), TEST_PASSWORD).is_err());
+            // Başlıktaki salt/kdf değişikliği
+            let mut hdr = cipher.clone();
+            hdr[10] ^= 1;
+            assert!(decrypt_aes(Cursor::new(&hdr), &mut Vec::new(), TEST_PASSWORD).is_err());
+            // Kesme: ilk parçadan sonra sonlandırıcı koy (sondaki parçalar atılmış)
+            if len > AES_CHUNK_SIZE {
+                let first_end = 7 + 32 + 1 + 12 + 4 + AES_CHUNK_SIZE + 16;
+                let mut cut = cipher[..first_end].to_vec();
+                cut.extend_from_slice(&0u32.to_le_bytes());
+                assert!(decrypt_aes(Cursor::new(&cut), &mut Vec::new(), TEST_PASSWORD).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_aes_legacy_v4_still_decrypts() {
+        // Eski v4 kodlayıcının birebir kopyası (AAD yok, son-parça bayrağı yok).
+        let plain = b"legacy v4 content".to_vec();
+        let salt = [3u8; 32];
+        let base_nonce = [5u8; 12];
+        let key = crypto::derive_key(TEST_PASSWORD, &salt, crypto::KDF_ARGON2).unwrap();
+        let mut c = Vec::new();
+        format::write_header(&mut c, format::VERSION_AES_CHUNKED, format::FORMAT_AES).unwrap();
+        format::write_aes_chunked_start(&mut c, &salt, crypto::KDF_ARGON2, &base_nonce).unwrap();
+        let ct = crypto::aes_gcm_encrypt(&key, &crypto::nonce_for_chunk(&base_nonce, 0), &plain).unwrap();
+        c.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        c.extend_from_slice(&ct);
+        c.extend_from_slice(&0u32.to_le_bytes());
+        let mut dec = Vec::new();
+        decrypt_aes(Cursor::new(&c), &mut dec, TEST_PASSWORD).unwrap();
+        assert_eq!(dec, plain);
     }
 
     #[test]

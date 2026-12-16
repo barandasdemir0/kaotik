@@ -35,10 +35,12 @@ pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
 }
 
 /// kdf: 0 = PBKDF2, 1 = Argon2id. Eski dosyalar için geri uyumlu.
+/// Bilinmeyen KDF kimliği reddedilir (sessizce PBKDF2'ye düşülmez).
 pub fn derive_key(password: &str, salt: &[u8], kdf: u8) -> Result<[u8; KEY_LEN]> {
     match kdf {
         KDF_ARGON2 => derive_key_argon2(password, salt),
-        _ => derive_key_pbkdf2(password, salt),
+        KDF_PBKDF2 => derive_key_pbkdf2(password, salt),
+        _ => Err(Error::Format("Unknown KDF".into())),
     }
 }
 
@@ -74,6 +76,29 @@ pub fn aes_gcm_decrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphertext:
         .decrypt(nonce.into(), ciphertext)
         .map_err(|_| Error::Crypto("Decryption failed".into()))?;
     Ok(plaintext)
+}
+
+/// AES-256-GCM, ek doğrulanmış veri (AAD) ile.
+pub fn aes_gcm_encrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm,
+    };
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
+    cipher
+        .encrypt(nonce.into(), Payload { msg: plaintext, aad })
+        .map_err(|e| Error::Crypto(e.to_string()))
+}
+
+pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm,
+    };
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
+    cipher
+        .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
+        .map_err(|_| Error::Crypto("Decryption failed".into()))
 }
 
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {

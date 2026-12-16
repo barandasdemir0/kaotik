@@ -1,3 +1,11 @@
+//! CLI ek katmanları (chaff, stego, dead-man, polymorphic, entropy-poison, quantum-canary).
+//!
+//! **Güvenlik notu (v2 biçimleri):** v1 biçimleri dosyaya parolanın *hızlı* SHA-256 özetinden
+//! türetilmiş etiket/anahtar yazıyordu. Bu, dosyayı ele geçirenin parola tahminlerini Argon2id
+//! yerine SHA-256 hızında (milyonlarca kat hızlı) denemesine izin veriyordu. v2 biçimlerinde tüm
+//! parola bağımlı değerler dosya başına rastgele tuzla Argon2id + HKDF'den türetilir ve etiketler
+//! HMAC-SHA256 ile sabit zamanlı karşılaştırılır. v1 dosyaları yalnızca okunabilir (geri uyum).
+use hmac::{Hmac, Mac};
 use kaotik::{crypto, decrypt_kaotik, encrypt_kaotik};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -5,14 +13,49 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const CHAFF_MAGIC: &[u8; 5] = b"CHFF1";
+const CHAFF_MAGIC_V2: &[u8; 5] = b"CHFF2";
 const DEADMAN_MAGIC: &[u8; 4] = b"DMS1";
+const DEADMAN_MAGIC_V2: &[u8; 4] = b"DMS2";
 const PLAUSIBLE_MAGIC: &[u8; 4] = b"PDN1";
 const ENTROPY_MAGIC: &[u8; 4] = b"ENP1";
+const ENTROPY_MAGIC_V2: &[u8; 4] = b"ENP2";
 const QCAN_MAGIC: &[u8; 4] = b"QCN1";
+const QCAN_MAGIC_V2: &[u8; 4] = b"QCN2";
 const STEGO_LEN_BYTES: usize = 8;
+const STEGO_SALT_LEN: usize = 16;
 const MUTATION_STATE_FILE: &str = ".kaotik_mutation_state";
+
+/// Paroladan (Argon2id, dosyaya özgü tuz) amaç-ayrık 32 baytlık anahtar.
+fn wrap_key(password: &str, salt: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let master = Zeroizing::new(crypto::derive_key_argon2(password, salt).map_err(|e| e.to_string())?);
+    let okm = Zeroizing::new(
+        crypto::hkdf_expand(&master[..], label, 32, Some(b"kaotik-cli-wrap-v2")).map_err(|e| e.to_string())?,
+    );
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&okm);
+    Ok(k)
+}
+
+fn hmac256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    for p in parts {
+        m.update(&(p.len() as u64).to_be_bytes());
+        m.update(p);
+    }
+    m.finalize().into_bytes().into()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+fn seed_from_key(k: &[u8; 32]) -> u64 {
+    u64::from_le_bytes(k[..8].try_into().expect("8"))
+}
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -57,6 +100,7 @@ pub fn derive_context_password(
     format!("{}|CTX:{}A1!", password, &hex[..16])
 }
 
+/// Not: tohum, önceki şifreli çıktının SHA-256 özetidir (gizli değildir); ek güvenlik sağlamaz.
 pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
     let path = base_dir.join(MUTATION_STATE_FILE);
     let data = fs::read(path).ok()?;
@@ -108,22 +152,24 @@ fn make_tag(password: &str, idx: u32, data: &[u8], salt: &[u8; 16]) -> [u8; 16] 
 pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 16];
     crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
+    let key = wrap_key(password, &salt, b"chaff")?;
 
     let mut packets: Vec<(u32, Vec<u8>, [u8; 16])> = Vec::new();
     let chunk = 512usize;
-    let real_count = payload.len().div_ceil(chunk) as u32;
+    let real_count = u32::try_from(payload.len().div_ceil(chunk)).map_err(|_| "Payload too large".to_string())?;
 
     for (i, c) in payload.chunks(chunk).enumerate() {
         let idx = i as u32;
-        let data = c.to_vec();
-        let tag = make_tag(password, idx, &data, &salt);
-        packets.push((idx, data, tag));
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&hmac256(&key, &[&idx.to_le_bytes(), c])[..16]);
+        packets.push((idx, c.to_vec(), tag));
     }
 
-    let mut seed = derive_seed(password, &salt);
+    let mut lens = [0u8; 8];
     for i in 0..fake_packets {
-        let idx = real_count + i;
-        let fake_len = 32 + (splitmix64(&mut seed) as usize % chunk);
+        let idx = real_count.checked_add(i).ok_or("Too many packets")?;
+        crypto::random_bytes(&mut lens).map_err(|e| e.to_string())?;
+        let fake_len = 32 + (u64::from_le_bytes(lens) as usize % chunk);
         let mut data = vec![0u8; fake_len];
         crypto::random_bytes(&mut data).map_err(|e| e.to_string())?;
         let mut tag = [0u8; 16];
@@ -131,13 +177,14 @@ pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<V
         packets.push((idx, data, tag));
     }
 
+    let mut seed = seed_from_key(&hmac256(&key, &[b"shuffle"]));
     for i in (1..packets.len()).rev() {
         let j = (splitmix64(&mut seed) as usize) % (i + 1);
         packets.swap(i, j);
     }
 
     let mut out = Vec::new();
-    out.extend_from_slice(CHAFF_MAGIC);
+    out.extend_from_slice(CHAFF_MAGIC_V2);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&real_count.to_le_bytes());
     out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
@@ -154,7 +201,8 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if blob.len() < 5 + 16 + 4 + 4 {
         return Err("Invalid chaff blob".into());
     }
-    if &blob[..5] != CHAFF_MAGIC {
+    let v2 = &blob[..5] == CHAFF_MAGIC_V2;
+    if !v2 && &blob[..5] != CHAFF_MAGIC {
         return Err("Invalid chaff magic".into());
     }
     let mut off = 5usize;
@@ -169,6 +217,11 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     tc.copy_from_slice(&blob[off..off + 4]);
     off += 4;
     let total = u32::from_le_bytes(tc);
+    // Zararlı başlıkla devasa bellek ayırmayı engelle: her paket en az 24 bayt.
+    if real_count > total || (total as usize).saturating_mul(24) > blob.len() - off {
+        return Err("Malformed chaff header".into());
+    }
+    let key = if v2 { Some(wrap_key(password, &salt, b"chaff")?) } else { None };
 
     let mut real: Vec<Option<Vec<u8>>> = vec![None; real_count as usize];
     for _ in 0..total {
@@ -189,15 +242,18 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
         tag.copy_from_slice(&blob[off..off + 16]);
         off += 16;
 
-        if off + len > blob.len() {
+        if len > blob.len() - off {
             return Err("Malformed chaff packet body".into());
         }
         let data = &blob[off..off + len];
         off += len;
 
         if idx < real_count {
-            let expected = make_tag(password, idx, data, &salt);
-            if expected == tag {
+            let ok = match &key {
+                Some(k) => ct_eq(&hmac256(k, &[&idx.to_le_bytes(), data])[..16], &tag),
+                None => ct_eq(&make_tag(password, idx, data, &salt), &tag),
+            };
+            if ok {
                 real[idx as usize] = Some(data.to_vec());
             }
         }
@@ -214,30 +270,40 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn deadman_wrap(payload: &[u8], expires_unix: u64, emergency_key: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(DEADMAN_MAGIC);
+/// Dead-man switch zarfı.
+///
+/// **Uyarı:** Bu bir *kriptografik zaman kilidi değildir*. Son kullanma tarihi düz metin
+/// başlıktadır ve sistem saatine göre denetlenir; saati geri almak veya başlığı silmek kilidi
+/// aşar. Gerçek koruma içteki parola şifrelemesidir. Acil durum anahtarı v2'de Argon2id ile
+/// tuzlanarak saklanır (v1'deki tuzsuz SHA-256 özetinin aksine kaba kuvvete dayanıklıdır).
+pub fn deadman_wrap(payload: &[u8], expires_unix: u64, emergency_key: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(4 + 8 + 1 + 32 + payload.len());
+    out.extend_from_slice(DEADMAN_MAGIC_V2);
     out.extend_from_slice(&expires_unix.to_le_bytes());
+    let mut salt = [0u8; 16];
+    crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
     if let Some(k) = emergency_key {
-        let mut h = Sha256::new();
-        h.update(k.as_bytes());
-        let d = h.finalize();
+        let h = wrap_key(k, &salt, b"deadman-emergency")?;
         out.push(1);
-        out.extend_from_slice(&d[..16]);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&h[..16]);
     } else {
         out.push(0);
+        out.extend_from_slice(&salt);
         out.extend_from_slice(&[0u8; 16]);
     }
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 pub fn deadman_unwrap(blob: &[u8], emergency_key: Option<&str>) -> Result<Vec<u8>, String> {
-    if blob.len() < 4 + 8 + 1 + 16 {
-        return Err("Invalid dead-man blob".into());
-    }
-    if &blob[..4] != DEADMAN_MAGIC {
+    let v2 = blob.len() >= 4 && &blob[..4] == DEADMAN_MAGIC_V2;
+    if !v2 && (blob.len() < 4 || &blob[..4] != DEADMAN_MAGIC) {
         return Ok(blob.to_vec());
+    }
+    let salt_len = if v2 { 16 } else { 0 };
+    if blob.len() < 4 + 8 + 1 + salt_len + 16 {
+        return Err("Invalid dead-man blob".into());
     }
     let mut off = 4usize;
     let mut ts = [0u8; 8];
@@ -246,6 +312,8 @@ pub fn deadman_unwrap(blob: &[u8], emergency_key: Option<&str>) -> Result<Vec<u8
     let expires = u64::from_le_bytes(ts);
     let has_emergency = blob[off];
     off += 1;
+    let salt = &blob[off..off + salt_len];
+    off += salt_len;
     let hash = &blob[off..off + 16];
     off += 16;
     let now = SystemTime::now()
@@ -259,10 +327,14 @@ pub fn deadman_unwrap(blob: &[u8], emergency_key: Option<&str>) -> Result<Vec<u8
 
     if has_emergency == 1 {
         if let Some(key) = emergency_key {
-            let mut h = Sha256::new();
-            h.update(key.as_bytes());
-            let d = h.finalize();
-            if &d[..16] == hash {
+            let ok = if v2 {
+                ct_eq(&wrap_key(key, salt, b"deadman-emergency")?[..16], hash)
+            } else {
+                let mut h = Sha256::new();
+                h.update(key.as_bytes());
+                ct_eq(&h.finalize()[..16], hash)
+            };
+            if ok {
                 return Ok(blob[off..].to_vec());
             }
         }
@@ -286,52 +358,91 @@ fn permuted_positions(len: usize, password: &str) -> Vec<usize> {
     p
 }
 
+/// Anahtardan türetilmiş karıştırmayla `0..len` konumlarının permütasyonu.
+fn keyed_positions(len: usize, seed: u64) -> Vec<usize> {
+    let mut seed = seed;
+    let mut p: Vec<usize> = (0..len).collect();
+    for i in (1..len).rev() {
+        let j = (splitmix64(&mut seed) as usize) % (i + 1);
+        p.swap(i, j);
+    }
+    p
+}
+
+/// v2: ilk 128 taşıyıcı baytın LSB'lerinde rastgele tuz; kalan konumlar Argon2id ile
+/// türetilmiş anahtarla karıştırılır (v1'deki SHA-256(parola) tohumunun aksine kaba kuvvete dayanıklı).
 pub fn stego_embed(carrier: &[u8], secret: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let salt_bits = STEGO_SALT_LEN * 8;
     let mut payload = Vec::with_capacity(STEGO_LEN_BYTES + secret.len());
     payload.extend_from_slice(&(secret.len() as u64).to_le_bytes());
     payload.extend_from_slice(secret);
 
-    let needed_bits = payload.len() * 8;
-    if needed_bits > carrier.len() {
+    let needed_bits = payload.len().checked_mul(8).ok_or("Payload too large")?;
+    if carrier.len() < salt_bits || needed_bits > carrier.len() - salt_bits {
         return Err("Carrier file too small for payload".into());
     }
 
-    let pos = permuted_positions(carrier.len(), password);
+    let mut salt = [0u8; STEGO_SALT_LEN];
+    crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
+    let key = wrap_key(password, &salt, b"stego")?;
+    let pos = keyed_positions(carrier.len() - salt_bits, seed_from_key(&key));
+
     let mut out = carrier.to_vec();
+    for bit_idx in 0..salt_bits {
+        let bit = (salt[bit_idx / 8] >> (bit_idx % 8)) & 1;
+        out[bit_idx] = (out[bit_idx] & 0xFE) | bit;
+    }
     for bit_idx in 0..needed_bits {
         let byte = payload[bit_idx / 8];
         let bit = (byte >> (bit_idx % 8)) & 1;
-        let at = pos[bit_idx];
+        let at = salt_bits + pos[bit_idx];
         out[at] = (out[at] & 0xFE) | bit;
     }
     Ok(out)
 }
 
+/// Verilen konum dizisinden (uzunluk önekli) yükü okur; tüm uzunluklar taşma denetimli.
+fn stego_read(bits: &[u8], pos: &[usize], base: usize) -> Option<Vec<u8>> {
+    let read_bit = |i: usize| bits[base + pos[i]] & 1;
+    if pos.len() < STEGO_LEN_BYTES * 8 {
+        return None;
+    }
+    let mut len_bytes = [0u8; STEGO_LEN_BYTES];
+    for bit_idx in 0..(STEGO_LEN_BYTES * 8) {
+        len_bytes[bit_idx / 8] |= read_bit(bit_idx) << (bit_idx % 8);
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
+    let needed_bits = STEGO_LEN_BYTES.checked_add(payload_len)?.checked_mul(8)?;
+    if needed_bits > pos.len() {
+        return None;
+    }
+    let mut payload = vec![0u8; payload_len];
+    for bit_idx in 0..(payload_len * 8) {
+        payload[bit_idx / 8] |= read_bit(STEGO_LEN_BYTES * 8 + bit_idx) << (bit_idx % 8);
+    }
+    Some(payload)
+}
+
 pub fn stego_extract(stego: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let salt_bits = STEGO_SALT_LEN * 8;
     if stego.len() < STEGO_LEN_BYTES * 8 {
         return Err("Stego file too small".into());
     }
+    // v2
+    if stego.len() >= salt_bits + STEGO_LEN_BYTES * 8 {
+        let mut salt = [0u8; STEGO_SALT_LEN];
+        for bit_idx in 0..salt_bits {
+            salt[bit_idx / 8] |= (stego[bit_idx] & 1) << (bit_idx % 8);
+        }
+        let key = wrap_key(password, &salt, b"stego")?;
+        let pos = keyed_positions(stego.len() - salt_bits, seed_from_key(&key));
+        if let Some(p) = stego_read(stego, &pos, salt_bits) {
+            return Ok(p);
+        }
+    }
+    // v1 (eski dosyalar)
     let pos = permuted_positions(stego.len(), password);
-
-    let mut len_bytes = [0u8; STEGO_LEN_BYTES];
-    for bit_idx in 0..(STEGO_LEN_BYTES * 8) {
-        let at = pos[bit_idx];
-        let bit = stego[at] & 1;
-        len_bytes[bit_idx / 8] |= bit << (bit_idx % 8);
-    }
-    let payload_len = u64::from_le_bytes(len_bytes) as usize;
-    let needed_bits = (STEGO_LEN_BYTES + payload_len) * 8;
-    if needed_bits > stego.len() {
-        return Err("Stego payload length invalid".into());
-    }
-
-    let mut payload = vec![0u8; payload_len];
-    for bit_idx in 0..(payload_len * 8) {
-        let at = pos[(STEGO_LEN_BYTES * 8) + bit_idx];
-        let bit = stego[at] & 1;
-        payload[bit_idx / 8] |= bit << (bit_idx % 8);
-    }
-    Ok(payload)
+    stego_read(stego, &pos, 0).ok_or_else(|| "Stego payload length invalid".into())
 }
 
 fn runtime_entropy_hash() -> [u8; 32] {
@@ -370,21 +481,27 @@ pub fn entropy_poison_wrap(payload: &[u8], password: &str) -> Result<Vec<u8>, St
     for i in 0..32 {
         ticket[i] = salt[i] ^ entropy[i];
     }
-    let mut h = Sha256::new();
-    h.update(password.as_bytes());
-    h.update(ticket);
-    let key: [u8; 32] = h.finalize().into();
-    let masked = xor_stream(payload, &key);
-    let mut out = Vec::with_capacity(4 + 32 + masked.len());
-    out.extend_from_slice(ENTROPY_MAGIC);
+    let key = wrap_key(password, &ticket, b"entropy-poison")?;
+    let aad = [&ENTROPY_MAGIC_V2[..], &ticket].concat();
+    let sealed = kaotik::hybrid::seal(&key, payload, &aad).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(4 + 32 + sealed.len());
+    out.extend_from_slice(ENTROPY_MAGIC_V2);
     out.extend_from_slice(&ticket);
-    out.extend_from_slice(&masked);
+    out.extend_from_slice(&sealed);
     Ok(out)
 }
 
 pub fn entropy_poison_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if blob.len() < 4 + 32 {
         return Err("Invalid entropy-poison blob".into());
+    }
+    if &blob[..4] == ENTROPY_MAGIC_V2 {
+        let ticket = &blob[4..36];
+        let key = wrap_key(password, ticket, b"entropy-poison")?;
+        let aad = [&ENTROPY_MAGIC_V2[..], ticket].concat();
+        return kaotik::hybrid::open(&key, &blob[36..], &aad)
+            .map(|p| p.to_vec())
+            .map_err(|_| "Entropy-poison layer: wrong password or corrupted".into());
     }
     if &blob[..4] != ENTROPY_MAGIC {
         return Ok(blob.to_vec());
@@ -400,10 +517,8 @@ pub fn entropy_poison_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, Str
 pub fn polymorphic_wrap(payload: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 32];
     crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
-    let mut h = Sha256::new();
-    h.update(password.as_bytes());
-    h.update(salt);
-    let key: [u8; 32] = h.finalize().into();
+    let key = wrap_key(password, &salt, b"polymorphic")?;
+    let len32 = u32::try_from(payload.len()).map_err(|_| "Payload too large".to_string())?;
 
     let mut r = [0u8; 2];
     crypto::random_bytes(&mut r).map_err(|e| e.to_string())?;
@@ -421,103 +536,110 @@ pub fn polymorphic_wrap(payload: &[u8], password: &str) -> Result<Vec<u8>, Strin
     let meta_pos = 40 + (key[0] as usize % 24);
     let mut meta = [0u8; 8];
     meta[..4].copy_from_slice(&(prefix as u32).to_le_bytes());
-    meta[4..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    meta[4..].copy_from_slice(&len32.to_le_bytes());
     for i in 0..8 {
         out[meta_pos + i] = meta[i] ^ key[i];
     }
-
-    let mut c = Sha256::new();
-    c.update(password.as_bytes());
-    c.update(payload);
-    c.update(salt);
-    let canary = c.finalize();
-    for i in 0..8 {
-        out[meta_pos + 8 + i] = canary[i] ^ key[8 + i];
-    }
+    let canary = hmac256(&key, &[b"canary", &meta, payload]);
+    out[meta_pos + 8..meta_pos + 16].copy_from_slice(&canary[..8]);
     Ok(out)
+}
+
+fn polymorphic_parse(blob: &[u8], key: &[u8; 32]) -> Option<(usize, usize, usize, [u8; 8])> {
+    let meta_pos = 40 + (key[0] as usize % 24);
+    if meta_pos + 16 > blob.len() {
+        return None;
+    }
+    let mut meta = [0u8; 8];
+    for i in 0..8 {
+        meta[i] = blob[meta_pos + i] ^ key[i];
+    }
+    let prefix = u32::from_le_bytes(meta[..4].try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(meta[4..].try_into().ok()?) as usize;
+    let start = 32usize.checked_add(prefix)?;
+    let end = start.checked_add(len)?;
+    if end > blob.len() {
+        return None;
+    }
+    Some((meta_pos, start, end, meta))
 }
 
 pub fn polymorphic_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if blob.len() < 32 + 64 {
         return Err("Invalid polymorphic blob".into());
     }
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(&blob[..32]);
+    let salt = &blob[..32];
 
+    // v2 (Argon2id + HMAC)
+    let key = wrap_key(password, salt, b"polymorphic")?;
+    if let Some((meta_pos, start, end, meta)) = polymorphic_parse(blob, &key) {
+        let canary = hmac256(&key, &[b"canary", &meta, &blob[start..end]]);
+        if ct_eq(&canary[..8], &blob[meta_pos + 8..meta_pos + 16]) {
+            return Ok(blob[start..end].to_vec());
+        }
+    }
+
+    // v1 (eski dosyalar)
     let mut h = Sha256::new();
     h.update(password.as_bytes());
     h.update(salt);
     let key: [u8; 32] = h.finalize().into();
-
-    let meta_pos = 40 + (key[0] as usize % 24);
-    if meta_pos + 16 > blob.len() {
-        return Err("Invalid polymorphic metadata".into());
-    }
-
-    let mut meta = [0u8; 8];
-    for i in 0..8 {
-        meta[i] = blob[meta_pos + i] ^ key[i];
-    }
-    let mut pb = [0u8; 4];
-    pb.copy_from_slice(&meta[..4]);
-    let prefix = u32::from_le_bytes(pb) as usize;
-    let mut lb = [0u8; 4];
-    lb.copy_from_slice(&meta[4..]);
-    let len = u32::from_le_bytes(lb) as usize;
-
-    let start = 32 + prefix;
-    let end = start.saturating_add(len);
-    if end > blob.len() {
-        return Err("Invalid polymorphic payload bounds".into());
-    }
-    let payload = blob[start..end].to_vec();
-
+    let (meta_pos, start, end, _) = polymorphic_parse(blob, &key).ok_or("Invalid polymorphic payload bounds")?;
+    let payload = &blob[start..end];
     let mut c = Sha256::new();
     c.update(password.as_bytes());
-    c.update(&payload);
+    c.update(payload);
     c.update(salt);
     let canary = c.finalize();
+    let mut expect = [0u8; 8];
     for i in 0..8 {
-        let got = blob[meta_pos + 8 + i] ^ key[8 + i];
-        if got != canary[i] {
-            return Err("Invalid polymorphic canary".into());
-        }
+        expect[i] = canary[i] ^ key[8 + i];
     }
-
-    Ok(payload)
-}
-
-pub fn quantum_canary_wrap(payload: &[u8], password: &str) -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(password.as_bytes());
-    h.update(b"|quantum-canary|");
-    h.update(payload);
-    let canary = h.finalize();
-    let mut out = Vec::with_capacity(4 + 16 + payload.len());
-    out.extend_from_slice(QCAN_MAGIC);
-    out.extend_from_slice(&canary[..16]);
-    out.extend_from_slice(payload);
-    out
-}
-
-pub fn quantum_canary_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
-    if blob.len() < 4 + 16 {
-        return Err("Invalid quantum canary blob".into());
-    }
-    if &blob[..4] != QCAN_MAGIC {
-        return Ok(blob.to_vec());
-    }
-    let tag = &blob[4..20];
-    let payload = &blob[20..];
-    let mut h = Sha256::new();
-    h.update(password.as_bytes());
-    h.update(b"|quantum-canary|");
-    h.update(payload);
-    let canary = h.finalize();
-    if &canary[..16] != tag {
-        return Err("Quantum canary tripped".into());
+    if !ct_eq(&expect, &blob[meta_pos + 8..meta_pos + 16]) {
+        return Err("Invalid polymorphic canary".into());
     }
     Ok(payload.to_vec())
+}
+
+pub fn quantum_canary_wrap(payload: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let mut salt = [0u8; 32];
+    crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
+    let key = wrap_key(password, &salt, b"quantum-canary")?;
+    let tag = hmac256(&key, &[payload]);
+    let mut out = Vec::with_capacity(4 + 32 + 16 + payload.len());
+    out.extend_from_slice(QCAN_MAGIC_V2);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&tag[..16]);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// `--quantum-canary` istendiğinde katmanın varlığı zorunludur: başlığın silinmesi
+/// (eskiden sessizce kabul ediliyordu) artık hata verir.
+pub fn quantum_canary_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    if blob.len() >= 4 + 32 + 16 && &blob[..4] == QCAN_MAGIC_V2 {
+        let salt = &blob[4..36];
+        let tag = &blob[36..52];
+        let payload = &blob[52..];
+        let key = wrap_key(password, salt, b"quantum-canary")?;
+        if !ct_eq(&hmac256(&key, &[payload])[..16], tag) {
+            return Err("Quantum canary tripped".into());
+        }
+        return Ok(payload.to_vec());
+    }
+    if blob.len() >= 4 + 16 && &blob[..4] == QCAN_MAGIC {
+        let tag = &blob[4..20];
+        let payload = &blob[20..];
+        let mut h = Sha256::new();
+        h.update(password.as_bytes());
+        h.update(b"|quantum-canary|");
+        h.update(payload);
+        if !ct_eq(&h.finalize()[..16], tag) {
+            return Err("Quantum canary tripped".into());
+        }
+        return Ok(payload.to_vec());
+    }
+    Err("Quantum canary layer missing".into())
 }
 
 pub fn plausible_create(
@@ -563,7 +685,7 @@ pub fn plausible_open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let mut b_len_b = [0u8; 4];
     b_len_b.copy_from_slice(&blob[8..12]);
     let b_len = u32::from_le_bytes(b_len_b) as usize;
-    if blob.len() < 12 + a_len + b_len {
+    if a_len.checked_add(b_len).and_then(|n| n.checked_add(12)).is_none_or(|n| blob.len() < n) {
         return Err("Malformed plausible container".into());
     }
     let a = &blob[12..12 + a_len];
@@ -576,4 +698,93 @@ pub fn plausible_open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
         }
     }
     Err("No plausible layer matched the password".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PW: &str = "CokGucluParola!2026xyz";
+    const BAD: &str = "YanlisParola!2026xyzabc";
+
+    #[test]
+    fn v2_layers_roundtrip_and_reject_wrong_password() {
+        let data: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+
+        let q = quantum_canary_wrap(&data, PW).unwrap();
+        assert_eq!(&q[..4], QCAN_MAGIC_V2);
+        assert_eq!(quantum_canary_unwrap(&q, PW).unwrap(), data);
+        assert!(quantum_canary_unwrap(&q, BAD).is_err());
+        assert!(quantum_canary_unwrap(&q[52..], PW).is_err(), "stripped canary must not pass");
+
+        let e = entropy_poison_wrap(&data, PW).unwrap();
+        assert_eq!(&e[..4], ENTROPY_MAGIC_V2);
+        assert_eq!(entropy_poison_unwrap(&e, PW).unwrap(), data);
+        assert!(entropy_poison_unwrap(&e, BAD).is_err());
+
+        let p = polymorphic_wrap(&data, PW).unwrap();
+        assert_eq!(polymorphic_unwrap(&p, PW).unwrap(), data);
+        assert!(polymorphic_unwrap(&p, BAD).is_err());
+
+        let c = chaff_pack(&data, PW, 16).unwrap();
+        assert_eq!(&c[..5], CHAFF_MAGIC_V2);
+        assert_eq!(chaff_unpack(&c, PW).unwrap(), data);
+        assert!(chaff_unpack(&c, BAD).is_err());
+
+        let carrier = vec![0x55u8; 40_000];
+        let s = stego_embed(&carrier, &data, PW).unwrap();
+        assert_eq!(stego_extract(&s, PW).unwrap(), data);
+        assert_ne!(stego_extract(&s, BAD).ok(), Some(data.clone()));
+
+        let d = deadman_wrap(&data, 0, Some("acil-anahtar")).unwrap();
+        assert_eq!(&d[..4], DEADMAN_MAGIC_V2);
+        assert!(deadman_unwrap(&d, None).is_err());
+        assert!(deadman_unwrap(&d, Some("yanlis")).is_err());
+        assert_eq!(deadman_unwrap(&d, Some("acil-anahtar")).unwrap(), data);
+        let live = deadman_wrap(&data, u64::MAX, None).unwrap();
+        assert_eq!(deadman_unwrap(&live, None).unwrap(), data);
+    }
+
+    #[test]
+    fn v1_files_still_open() {
+        let data = b"eski format".to_vec();
+        // quantum canary v1
+        let mut h = Sha256::new();
+        h.update(PW.as_bytes());
+        h.update(b"|quantum-canary|");
+        h.update(&data);
+        let q1 = [&QCAN_MAGIC[..], &h.finalize()[..16], &data].concat();
+        assert_eq!(quantum_canary_unwrap(&q1, PW).unwrap(), data);
+        // dead-man v1 with emergency key
+        let mut h = Sha256::new();
+        h.update(b"acil");
+        let d1 = [&DEADMAN_MAGIC[..], &0u64.to_le_bytes(), &[1u8], &h.finalize()[..16], &data].concat();
+        assert_eq!(deadman_unwrap(&d1, Some("acil")).unwrap(), data);
+        // entropy poison v1
+        let ticket = [9u8; 32];
+        let mut h = Sha256::new();
+        h.update(PW.as_bytes());
+        h.update(ticket);
+        let k: [u8; 32] = h.finalize().into();
+        let e1 = [&ENTROPY_MAGIC[..], &ticket, &xor_stream(&data, &k)].concat();
+        assert_eq!(entropy_poison_unwrap(&e1, PW).unwrap(), data);
+    }
+
+    #[test]
+    fn malformed_inputs_do_not_panic_or_overallocate() {
+        // chaff: devasa real_count
+        let mut c = CHAFF_MAGIC.to_vec();
+        c.extend_from_slice(&[0u8; 16]);
+        c.extend_from_slice(&u32::MAX.to_le_bytes());
+        c.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(chaff_unpack(&c, PW).is_err());
+        // stego: uzunluk alanı taşma üretecek kadar büyük (tüm LSB'ler 1)
+        let s = vec![0xFFu8; 4096];
+        assert!(stego_extract(&s, PW).is_err());
+        // plausible: taşan uzunluklar
+        let mut pd = PLAUSIBLE_MAGIC.to_vec();
+        pd.extend_from_slice(&u32::MAX.to_le_bytes());
+        pd.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(plausible_open(&pd, PW).is_err());
+    }
 }

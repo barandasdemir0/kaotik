@@ -13,6 +13,9 @@ pub const VERSION_CURRENT: u16 = 3;
 pub const VERSION_AES_CHUNKED: u16 = 4;
 /// Kaotik payload + rastgele dolgu (boyut gizleme).
 pub const VERSION_KAOTIK_PADDED: u16 = 5;
+/// AES chunked v2: başlık + parça sırası + son-parça bayrağı AAD ile doğrulanır
+/// (kesme / ekleme / başlık değiştirme tespit edilir).
+pub const VERSION_AES_STREAM: u16 = 8;
 
 pub const FORMAT_KAOTIK: u8 = 0x01;
 pub const FORMAT_KYBER: u8 = 0x02;

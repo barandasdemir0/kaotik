@@ -230,4 +230,5 @@ Not:
 
 1. `--polymorphic` dosyada sabit bir acik header izi birakmadan sarma katmani uygular.
 2. `--entropy-poison` runtime kosullariyla ek maskeleme katmani uygular.
-3. `--quantum-canary` tasima/bozma durumlarina karsi canary dogrulamasi yapar.
+3. `--quantum-canary` tasima/bozma durumlarina karsi canary dogrulamasi yapar (v2: Argon2id + HMAC).
+4. Dead-man switch ve `--mutating` kriptografik koruma saglamaz; bkz. GUVENLIK_MODELI.md.
