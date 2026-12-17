@@ -24,6 +24,7 @@ pub mod passhash;
 pub mod ratchet;
 pub mod selftest;
 pub mod repair;
+pub mod timelock;
 pub(crate) mod stealth;
 mod timing;
 pub mod shamir;

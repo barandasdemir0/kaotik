@@ -449,6 +449,27 @@ enum Commands {
     },
     /// Dosyanın ne olduğunu gösterir (biçim, sürüm, alıcı sayısı, anahtar kartı, son kullanma…).
     /// Hiçbir şey çözmez, parola/anahtar istemez.
+    /// Zaman kilidi: dosya ancak yaklaşık bu kadar **sıralı** hesaplamadan sonra açılır (ör. 30m, 24h,
+    /// 7d). Süre bu bilgisayarın hızıyla ölçülür; daha hızlı donanım (≤ ~10×) daha erken açabilir.
+    TimelockLock {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// Bu makinede açma süresi (s, m, h, d).
+        #[arg(long)]
+        duration: String,
+    },
+    /// Zaman kilitli dosyayı açar (sıralı hesaplar; ilerleme kaydedilir, kesilirse kaldığı yerden sürer).
+    TimelockOpen {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// İlerleme dosyası (varsayılan: <girdi>.progress).
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
     /// Onarım verisi üretir (<dosya>.krep): disk bozulmasında dosyayı geri kurmak için Reed–Solomon.
     RepairCreate {
         #[arg(short, long)]
@@ -545,6 +566,33 @@ fn select_key_material(
 /// Çözmeden önce soyulması gereken dış katman etiketleri (dead-man sarmalayıcı).
 fn is_layer_magic(m: &[u8; 4]) -> bool {
     m == b"DMS1" || m == b"DMS2"
+}
+
+/// "90s", "30m", "24h", "7d" → saniye.
+fn parse_duration(s: &str) -> kaotik::Result<u64> {
+    let t = s.trim();
+    let (num, mul) = match t.chars().last() {
+        Some('s') => (&t[..t.len() - 1], 1u64),
+        Some('m') => (&t[..t.len() - 1], 60),
+        Some('h') => (&t[..t.len() - 1], 3600),
+        Some('d') => (&t[..t.len() - 1], 86_400),
+        _ => (t, 1),
+    };
+    num.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mul))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| kaotik::Error::Format(format!("Invalid duration: {s} (use e.g. 90s, 30m, 24h, 7d)")))
+}
+
+fn human_duration(secs: u64) -> String {
+    match secs {
+        0..=119 => format!("{secs}s"),
+        120..=7199 => format!("{}m", secs / 60),
+        7200..=172_799 => format!("{:.1}h", secs as f64 / 3600.0),
+        _ => format!("{:.1}d", secs as f64 / 86_400.0),
+    }
 }
 
 /// "500", "64K", "50M", "2G" → bayt.
@@ -2030,6 +2078,67 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
         }
         Commands::Info { input } => print_info(&input),
         Commands::RepairCreate { input, percent, output } => make_repair(&input, percent, output),
+        Commands::TimelockLock { input, output, duration } => {
+            let secs = parse_duration(&duration)?;
+            eprintln!("Measuring this computer's speed...");
+            let rate = kaotik::timelock::squarings_per_second(1500)?;
+            let t = rate.checked_mul(secs).ok_or_else(|| kaotik::Error::Format("Duration too long".into()))?;
+            let (reader, meta) = open_input(&input)?;
+            if meta.is_some() {
+                return Err(kaotik::Error::Format("Time-lock a single file (archive a folder first with seal/encrypt)".into()));
+            }
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            kaotik::timelock::lock(t, reader, &mut w)?;
+            guard.commit(w)?;
+            eprintln!(
+                "Locked: {t} sequential steps (~{} on this computer at {rate}/s).\n\
+                 Faster hardware may open it sooner (typically up to ~10x); more cores do not help.",
+                human_duration(secs)
+            );
+            Ok(())
+        }
+        Commands::TimelockOpen { input, output, checkpoint } => {
+            let mut r = io::BufReader::new(File::open(&input)?);
+            let (t, n) = kaotik::timelock::read_header(&mut r)?;
+            let cp_path = checkpoint.unwrap_or_else(|| format!("{input}.progress"));
+            let mut solver = kaotik::timelock::Solver::new(&n, t);
+            if let Ok(cp) = std::fs::read(&cp_path) {
+                if solver.resume(&cp) {
+                    eprintln!("Resuming from {cp_path}: {}/{t}", solver.done());
+                }
+            }
+            let start = std::time::Instant::now();
+            let start_done = solver.done();
+            let mut last_save = std::time::Instant::now();
+            loop {
+                let finished = solver.step(200_000);
+                let el = start.elapsed().as_secs_f64().max(1e-9);
+                let rate = (solver.done() - start_done) as f64 / el;
+                let left = if rate > 0.0 { (t - solver.done()) as f64 / rate } else { 0.0 };
+                eprint!(
+                    "\r{:5.1}%  {}/{t}  ~{} left   ",
+                    100.0 * solver.done() as f64 / t as f64,
+                    solver.done(),
+                    human_duration(left as u64)
+                );
+                if finished {
+                    break;
+                }
+                if last_save.elapsed().as_secs() >= 30 {
+                    std::fs::write(&cp_path, solver.checkpoint())?;
+                    last_save = std::time::Instant::now();
+                }
+            }
+            eprintln!();
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            kaotik::timelock::open_body(&solver, r, &mut w)?;
+            guard.commit(w)?;
+            let _ = std::fs::remove_file(&cp_path);
+            eprintln!("Opened: {output}");
+            Ok(())
+        }
         Commands::RepairCheck { input, with } => {
             let sc = with.unwrap_or_else(|| format!("{input}.krep"));
             let rep = kaotik::repair::check(io::BufReader::new(File::open(&input)?), File::open(&sc)?)?;
