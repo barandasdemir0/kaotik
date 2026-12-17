@@ -176,7 +176,7 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 * **İnkâr edilebilir dosya** (iki parola), **eşikli şifreleme** (`seal --threshold 2`), **Reed–Solomon onarım verisi** (`--repair 5`), **zaman kilidi** (`timelock-lock --duration 24h`).
 * Parmak izi **12 kelime / QR**, klasör tarihleri korunur, ilerleme çubuğu, `completions` ve `man`.
 * **Öz test** her açılışta; **Kani** biçimsel kanıtları; Windows/macOS/Linux imzalı sürümler + SBOM + SLSA kökeni.
-* Ayrıntılar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md), güvenlik: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
+* Ayrıntılar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md), güvenlik: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md), bayt düzeyinde biçimler: [FORMAT.md](FORMAT.md).
 
 ## Performans
 

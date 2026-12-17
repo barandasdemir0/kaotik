@@ -1,0 +1,275 @@
+# Kaotik dosya biçimleri (bayt düzeyinde)
+
+Bu belge, Kaotik'in **yazdığı** biçimleri başka bir dilde yeniden yazılabilecek kadar ayrıntılı
+anlatır. Kaynak kod (`src/`) bağlayıcıdır; bu belge ile kod çelişirse kod doğrudur ve belge
+düzeltilmelidir. Eski biçimler (kaotik v5/v9/v10/v11, AES v8, seal v1–v3) yalnızca okunur; burada
+kısaca anılır.
+
+Kurallar: `||` art arda ekleme; `u16/u32/u64 BE` büyük-endian işaretsiz tamsayı; aksi
+belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve tırnaksız yazılır.
+
+## İçindekiler
+1. [Parola → anahtar](#1-parola--anahtar)
+2. [Çerçeve katmanı (düz metin tarafı)](#2-çerçeve-katmanı)
+3. [Parolalı dosya: kaotik v12 (etiketsiz)](#3-parolalı-dosya-kaotik-v12)
+4. [İnkâr edilebilir dosya](#4-inkâr-edilebilir-dosya)
+5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4)
+6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika)
+7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
+8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
+9. [Zaman kilidi (.ktl)](#9-zaman-kilidi-ktl)
+10. [Test vektörleri](#10-test-vektörleri)
+
+---
+
+## 1. Parola → anahtar
+
+**Komut satırı dönüşümü.** `kaotik encrypt/decrypt` kullanıcının parolasını `P` doğrudan
+kullanmaz; kütüphaneye şunu verir:
+
+```
+P' = P || "|CTX:" || hex16(SHA-256(P)) || "A1!"
+```
+
+`hex16`: özetin küçük harfli onaltılık yazımının ilk 16 karakteri. (`--gps`, `--time-slot` gibi
+seçenekler özete `"|gps|" || değer` vb. ekler; varsayılan kullanımda yoktur.) Kütüphane API'si
+(`encrypt_kaotik`, `decrypt_kaotik`) parolayı olduğu gibi kullanır.
+
+**Argon2id.** `master = Argon2id(P', salt, m = 65536 KiB, t = 3, p = 1, çıktı 32, sürüm 0x13)`.
+Maliyet biçimin parçasıdır; dosyada yazmaz.
+
+**Alt anahtarlar.** `HKDF-SHA512(salt = salt, IKM = master)` ile üç bağımsız 32 baytlık anahtar:
+
+| Anahtar | v12 `info` etiketi |
+|---|---|
+| `k_kaos` | `kaotik v12 stealth cascade: chaos layers` |
+| `k_xchacha` | `kaotik v12 stealth cascade: xchacha20-poly1305` |
+| `k_aes` | `kaotik v12 stealth cascade: aes-256-gcm` |
+
+## 2. Çerçeve katmanı
+
+Şifrelenen düz metin, kullanıcının verisinin kendisi değil, **çerçevelerden** oluşan bir akıştır.
+Hepsi şifrenin içindedir.
+
+```
+çerçeve = tür(1) || uzunluk(u64 BE) || yük
+sıra    = META? DATA* SIG? PAD? END            (başka her sıra reddedilir)
+```
+
+| Tür | Değer | Yük |
+|---|---|---|
+| DATA | 0 | veri, en çok 65536 bayt; boş dosyada hiç DATA çerçevesi yoktur |
+| SIG | 1 | `u32 BE uz || imzacı_açık_anahtarı || u32 BE uz || bağlam || u32 BE uz || imza` |
+| PAD | 2 | sıfır baytlar |
+| END | 3 | boş (uzunluk 0) |
+| META | 4 | üst bilgi, ör. `kaotik-dir-v1` (içerik bir klasör arşivi) |
+
+SIG ve META yükleri en çok 65536 bayttır. **İmza** şu 64 baytlık özetin üçlü imzasıdır
+(Ed25519 + ML-DSA-87 + SLH-DSA; bkz. `src/signfile.rs`):
+
+```
+SHA-512("kaotik-frames-sig-v1" || u64 BE |meta| || meta || u64 BE |bağlam| || bağlam || SHA-512(veri))
+```
+
+`bağlam`: parolalı dosyada boş; seal dosyasında alıcıların kimlikleri
+(`SHA-256("kaotik-recipient-v1" || açık_anahtar)`) art arda.
+
+**Dolgu hedefi.** `toplam = şimdiye kadar yazılan + 18` (PAD ve END başlıkları). Hedef:
+- varsayılan: `PADMÉ(max(toplam, 256))`; PADMÉ(L): `e = ⌊log₂ L⌋`, `s = ⌊log₂ e⌋ + 1`,
+  son `e − s` bit sıfırlanacak şekilde yukarı yuvarla;
+- `--size-class pow2`: `ikinin_kuvveti_yukarı(max(toplam, 65536))`;
+- `--size-class <N>`: tam `N` (toplam daha büyükse hata);
+- inkâr edilebilir dosyanın yarıları: ortak hedef (bkz. §4).
+
+PAD çerçevesinin yük uzunluğu `hedef − toplam`'dır; böylece çerçeve akışının toplam boyu tam
+hedef olur.
+
+## 3. Parolalı dosya: kaotik v12
+
+Dosyada hiçbir etiket, sürüm ya da uzunluk alanı yoktur:
+
+```
+dosya = salt(32) || kayıt_0 || kayıt_1 || … || kayıt_son
+```
+
+- `salt` rastgeledir; §10'daki bilinen etiketlerden biriyle başlıyorsa yeniden üretilir.
+- Çerçeveli düz metin 1 MiB'lık (1 048 576) **parçalara** bölünür. Son parça her zaman 1 MiB'tan
+  kısadır (veri tam katsa son parça boştur). Kayıt = parça + 32 bayt; son olmayan her kayıt tam
+  `1 048 608` bayttır, son kayıt daha kısadır. Okuyucu son kaydı uzunluktan tanır.
+- Parça `i` (u64), `son` ∈ {0,1}:
+
+```
+AAD      = "KAOS" || u16 LE 12 || 0x01 || salt || 0x01 || u64 BE i || son      (49 bayt)
+kaos_tuz = salt || u64 BE i || son
+xnonce   = u64 BE i || son || 0^15                                             (24 bayt)
+nonce    = u64 BE i || son || 0^3                                              (12 bayt)
+
+c1 = KAOTİK_KATMANLAR(k_kaos, kaos_tuz, parça)
+c2, t1 = XChaCha20-Poly1305(k_xchacha, xnonce, AAD, c1)
+c3, t2 = AES-256-GCM(k_aes, nonce, AAD, c2 || t1)
+kayıt  = c3 || t2                       (|kayıt| = |parça| + 32)
+```
+
+AAD'nin ilk 40 baytı eski v10/v11 başlığının biçimidir; dosyaya yazılmaz, yalnızca sürümü (12) ve
+tuzu doğrulamaya bağlar.
+
+**KAOTİK_KATMANLAR** 8 katmandır. Her katman, `SHA-256(k_kaos || katman_no || kaos_tuz ||
+önceki_katmanın_dizi_özeti)`'nden türetilen 12 parametreli tamsayı kaotik üretecin dizisinden
+(veri baytı başına bir 64 bitlik sayı) şunları kullanır: HKDF ile anahtar akışı (XOR),
+Fisher–Yates yer değiştirmesi ve sabit zamanlı S-kutusu. Kesin tanım `src/chaotic.rs`'dedir;
+uygulamanın doğruluğu oradaki altın vektörlerle (`GOLDEN`) sınanır (§10). Bu katman yalnızca ek
+derinliktir: gizlilik, altındaki iki standart AEAD'in **ikisinin de** kırılmamasına dayanır.
+
+## 4. İnkâr edilebilir dosya
+
+```
+dosya = yarı_A || yarı_B          (|yarı_A| = |yarı_B|)
+yarı  = v12 dosyası (§3), kendi tuzuyla
+```
+
+- `yarı_A` görünen içeriktir. `yarı_B` gizli içeriktir; gizli içerik yoksa aynı boyda rastgele
+  baytlardır.
+- İki yarının çerçeve akışları aynı hedef boya doldurulur:
+  `L = max(|görünen|, |gizli|, reserve)`,
+  `hedef = PADMÉ(max(L + 9·⌈L / 65536⌉ + 18, 256))` (L baytlık imzasız içeriğin çerçeveli boyu).
+- Çözücü önce dosyanın tamamını tek bir v12 dosyası olarak dener, sonra ilk yarıyı, sonra ikinci
+  yarıyı. Her adayda yalnızca son kaydı doğrular, sonra tamamını çözer.
+
+## 5. Anahtarlı dosya: seal v4
+
+```
+dosya   = stanza_1 || … || stanza_n || akış
+stanza  = temsilci(32) || kemeleon(1889) || sarılı_yük(37) || etiket(16)      (1974 bayt)
+```
+
+Alıcı sayısı dosyada yazmaz. Okuyucu stanzaları sırayla dener (en çok 1024).
+
+**Kapsülleme** (alıcı açık anahtarı `pk_x` (X25519, 32) || `pk_m` (ML-KEM-1024, 1568)):
+1. Geçici X25519 anahtarı `e` (32 rastgele bayt, kenetlenmiş). Nokta
+   `E = e·B + T`, burada `T` 8 burulma noktasından rastgele biridir (`T` paylaşılan sırrı
+   değiştirmez, ama noktayı alt gruptan çıkarır). `u = E`'nin Montgomery u-koordinatı.
+2. `temsilci`: `u`'nun Elligator 2 ters görüntüsü (RFC 9380 §6.7.1, curve25519, Z = 2), 254 bit
+   küçük-endian; üst 2 bit rastgele. Ters görüntüsü olmayan `u` için 1. adım tekrarlanır.
+   Çözücü: üst 2 biti sıfırla, alan elemanı `r`'yi `map_to_curve_elligator2`'ye ver, `u`'yu al.
+3. `ss_x = X25519(e, pk_x)`. `(ct_m, ss_m) = ML-KEM-1024.Encaps(pk_m)`.
+4. `kemeleon` (aşağıda): `ct_m`'nin rastgele görünen kodlaması.
+5. Ortak sır:
+
+```
+transkript = SHA-512( ∀ x ∈ [u, pk_x, ct_m, pk_m]:  u32 BE |x| || x )
+ss = HKDF-SHA512-Expand(PRK = HKDF-Extract(salt = SUITE, ss_m || ss_x), info = transkript, 32)
+SUITE = "KAOTIK-HYBRID-v1/X25519+MLKEM1024/Ed25519+MLDSA87/XChaCha20Poly1305/HKDF-SHA512"
+```
+
+**Kemeleon** (ML-KEM-1024 şifreli metni → 1889 bayt):
+1. `ct_m`'yi FIPS 203 ByteDecode ile 1280 katsayıya aç: önce 1024 tane 11 bitlik, sonra 256 tane
+   5 bitlik (bitler küçük-endian, art arda).
+2. Her katsayı `y` için `Compress_d(x) = y` koşulunu sağlayan `x ∈ [0, 3329)` değerlerinden birini
+   tekdüze rastgele seç.
+3. `V = Σ xᵢ·3329ⁱ` (i = 0 ilk katsayı). `X`: 15112 bitlik tekdüze rastgele sayı,
+   `Y = ⌊X / 3329¹²⁸⁰⌋·3329¹²⁸⁰ + V`. `Y ≥ 2¹⁵¹¹²` ise baştan dene. Çıktı: `Y`, 1889 bayt
+   küçük-endian.
+4. Çözücü: `Y`'yi 3329'a art arda bölerek kalanları al, her birini `Compress_d` ile sıkıştır,
+   ByteEncode ile paketle, standart ML-KEM çözmesi uygula.
+
+**Sarılı yük** (37 bayt, düz hâli):
+
+```
+tür(1: 1 = anahtar, 2 = Shamir payı) || alıcı_sayısı(u16 BE) || eşik_k(1) || pay_x(1) || değer(32)
+```
+
+`tür = 1` için `k = x = 0` ve `değer = DEK`. Eşikli dosyada (`tür = 2`) `değer`, DEK'in GF(2⁸)
+Shamir payıdır (`src/shamir.rs`). Sarma:
+
+```
+wrap_key = HKDF-SHA512(salt = SUITE, IKM = ss).Expand(info = u32 BE 10 || "kpqf4 wrap" || ct, 32)
+sarılı_yük || etiket = XChaCha20-Poly1305(wrap_key, nonce = 0^24, AAD = ct, yük)
+ct = temsilci || kemeleon
+```
+
+İlk stanza bilinen bir etiketle başlıyorsa yeniden üretilir.
+
+**Eşik parçası** (`share-open` çıktısı, düz biçim):
+`"KPRT" || 1 || SHA-256("kaotik-v4-header" || tüm stanzalar) || u16 BE n || k || x || pay(32)`.
+
+**Akış** (`DEK` ile, çerçeve katmanı §2 içinde):
+
+```
+akış   = önek(19 rastgele) || kayıt_0 || …       (son olmayan kayıt 65536 + 16 bayt; son daha kısa)
+nonce  = önek || u32 BE sayaç || son              (24 bayt)
+AAD    = "kaotik stealth stream v1" || önek || "kaotik seal v4"
+kayıt  = XChaCha20-Poly1305(DEK, nonce, AAD, parça) || etiket
+```
+
+## 6. Açık anahtar kartı ve sertifika
+
+**Kart v2** (`<ad>.pub`, etiketli):
+`"KPQP" || 2 || son_kullanma_günü(u32 BE; 0 = süresiz) || iptal_özeti(32) || pk_x(32) || pk_m(1568)`.
+`iptal_özeti = SHA-256("kaotik-revocation-hash-v1" || iptal_sırrı)`. Parmak izi:
+`SHA-256("kaotik-card-fingerprint-v2" || kartın tamamı)`'nın ilk 16 baytı, `XXXX-…` olarak.
+12 kelime: aynı 16 bayt, BIP-39 kodlaması (128 bit + 4 bit sağlama).
+
+**Sertifika** (`<kart>.cert`):
+
+```
+"KCRT" || 1 || kart_özeti(32) || verilme_günü(u32 BE) || u16 BE |ad| || ad(UTF-8, ≤ 256)
+       || u32 BE |imzacı| || imzacı_açık_anahtarı || u32 BE |imza| || imza
+kart_özeti = SHA-256("kaotik-card-cert-v1" || kartın tamamı)
+imza       = üçlü imza( "kaotik-card-cert-v1" || kart_özeti || verilme_günü || u16 BE |ad| || ad )
+```
+
+## 7. Klasör arşivi (KDIR v2)
+
+Klasör şifrelenirken düz metin bu arşivdir; çerçevede `META = "kaotik-dir-v1"` bulunur.
+
+```
+"KDIR" || 2 || kayıt* || 0
+kayıt = tür(1: klasör, 2: dosya) || u16 BE |yol| || yol || izin(u32 BE) || mtime(i64 BE, Unix sn)
+        || [dosyada: u64 BE boyut || içerik]
+```
+
+Yol `/` ayraçlı, göreli UTF-8'dir; `..`, `.`, boş bileşen, `\`, `:`, NUL ve denetim karakterleri
+reddedilir. Sürüm 1'de `mtime` alanı yoktur.
+
+## 8. Onarım verisi (.krep)
+
+```
+başlık = "KREP" || 1 || dosya_boyu(u64 BE) || S(u32 BE) || K(u16 BE) || m(u16 BE) || G(u32 BE)
+         || SHA-256(dosya) || parça_özetleri(16'şar) || eşlik_özetleri(16'şar) || SHA-256(önceki her şey)
+.krep  = başlık || eşlik_parçaları || başlık
+```
+
+Parça `t` (S baytlık; son parça sıfırla tamamlanır) grup `t mod G`'ye, grup içinde `j = ⌊t / G⌋`
+sırasına girer. Grup `g`'nin eşlik parçası `i` (0 ≤ i < m): `Σⱼ C[i][j] · veri_j`, GF(2⁸)
+(indirgeme polinomu 0x11B) üzerinde Cauchy katsayısı `C[i][j] = 1 / (i ⊕ (m + j))`. Eşlik
+parçaları `g·m + i` sırasıyla yazılır. Parça özeti:
+`SHA-256("kaotik-repair-v1" || tür(0 veri, 1 eşlik) || u64 BE sıra || parça)`'nın ilk 16 baytı.
+Ayrıntı: `src/repair.rs`.
+
+## 9. Zaman kilidi (.ktl)
+
+```
+"KTLK" || 1 || T(u64 BE) || N(256 bayt BE) || akış
+```
+
+`N = p·q` (iki 1024 bitlik asal). Oluşturan `φ(N)`'yi bildiğinden `b = 2^(2^T mod φ(N)) mod N`'yi
+hızlı hesaplar. Açan T kez sırayla kare alır: `b = 2^(2^T) mod N`.
+
+```
+anahtar = SHA-512("kaotik-timelock-v1" || N || u64 BE T || b(256 bayt BE))[0..32]
+akış    = §5'teki akış; AAD sonu "kaotik seal v4" yerine "kaotik timelock v1" || ilk 269 bayt
+```
+
+## 10. Test vektörleri
+
+| Ne | Nerede |
+|---|---|
+| §1–§3'ün kendisi: v12 dosyası yalnızca bu belgedeki adımlarla (kütüphanenin çözücüsü olmadan) açılır | `tests/format_spec.rs` |
+| Her biçimden bilinen dosyalar (parola `kX9#vL2qT!m8Rz4$wP7n`, test anahtarları) | `tests/fixtures/`, açıklama `tests/fixtures/README.md`; `scripts/compat_check.sh` hepsini açar |
+| Elligator 2 eşlemesi: RFC 9380 Ek J.7 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |
+| ML-KEM sıkıştırması (FIPS 203), tüm girdiler | `src/stealth.rs` → `compression_matches_fips203_exhaustively` |
+| Kaotik katmanlar: uzunluk → SHA-256(çıktı) | `src/chaotic.rs` → `GOLDEN` |
+| QR: ISO 18004 Ek I RS örneği | `src/qr.rs` → `rs_matches_known_vector` |
+
+**Bilinen etiketler** (etiketsiz dosyanın ilk 4 baytı bunlardan biri olamaz):
+`KAOS KAOT KCRT KDIR KKEY KPQF KPQP KPQS KPRT KREP KREV KSGP KSGS KSHR KSIG KSPW KSTR KTLK KTPM KYBK`.
