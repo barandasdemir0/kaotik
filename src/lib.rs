@@ -16,6 +16,7 @@ pub mod hybrid;
 pub mod keyfile;
 pub mod keystore;
 mod par;
+pub mod paper;
 pub mod passhash;
 pub mod ratchet;
 pub mod shamir;

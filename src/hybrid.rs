@@ -133,6 +133,16 @@ impl HybridKemSecretKey {
         Ok(Self { x25519: *x, mlkem_seed: *s })
     }
 
+    /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). İki bileşenin
+    /// tohumu HKDF-SHA512 ile bağımsız türetilir.
+    pub fn from_master_seed(seed: &[u8; 32]) -> Self {
+        let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-kem-seed-v1"), seed);
+        let mut sk = Self { x25519: [0; 32], mlkem_seed: [0; MLKEM_SEED_LEN] };
+        hk.expand(b"x25519", &mut sk.x25519).expect("32 <= 255*64");
+        hk.expand(b"ml-kem-1024", &mut sk.mlkem_seed).expect("64 <= 255*64");
+        sk
+    }
+
     pub fn public_key(&self) -> HybridKemPublicKey {
         let x_pub = x25519_dalek::x25519(self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
         let ek = mlkem_dk(&self.mlkem_seed).encapsulation_key().to_bytes();

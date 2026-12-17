@@ -30,5 +30,10 @@ check "kaotik v11 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v11.kao" -o 
 # Negatif: tek pay yetmemeli, yanlış anahtar açmamalı.
 if "$BIN" open -i "$FX/msg.v1.kpq" -o "$OUT/out" --key "$FX/test2.key" >/dev/null 2>&1; then echo "FAIL wrong key accepted"; fail=1; else echo "OK   wrong key rejected"; fi
 if "$BIN" open -i "$FX/msg.v2.kpq" -o "$OUT/out" --share "$FX/test3.share1" >/dev/null 2>&1; then echo "FAIL one share accepted"; fail=1; else echo "OK   one share rejected"; fi
+# Kâğıt yedek: kelimelerden aynı anahtar dosyası çıkmalı (kodlama sabit kalmalı).
+if "$BIN" paper-restore -o "$OUT/p" < "$FX/test4.words" >/dev/null 2>&1 && cmp -s "$OUT/p.key" "$FX/test4.key" && cmp -s "$OUT/p.pub" "$FX/test4.pub"; then echo "OK   paper restore"; else echo "FAIL paper restore"; fail=1; fi
+# İptal edilmiş karta şifreleme reddedilmeli; iptalsiz v2 karta izin verilmeli.
+if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/r.kpq" --to "$FX/test4.pub" --revoked "$FX/test4.revoke.cert" >/dev/null 2>&1; then echo "FAIL revoked key accepted"; fail=1; else echo "OK   revoked key refused"; fi
+if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/r.kpq" --to "$FX/test4.pub" >/dev/null 2>&1; then echo "OK   v2 card accepted"; else echo "FAIL v2 card"; fail=1; fi
 if "$BIN" decrypt -i "$FX/empty.v11.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub" >/dev/null 2>&1; then echo "FAIL unsigned accepted with --from"; fail=1; else echo "OK   unsigned rejected with --from"; fi
 exit $fail

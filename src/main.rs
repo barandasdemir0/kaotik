@@ -255,6 +255,10 @@ enum Commands {
         /// `ykman` gerekir (KAOTIK_YKMAN ile başka yol verilebilir).
         #[arg(long)]
         yubikey: Option<u8>,
+        /// Son kullanma: YYYY-MM-DD, <n>d, <n>y (örn. 2y) ya da never. Süresi dolan karta şifreleme
+        /// reddedilir (eski dosyalar açılmaya devam eder). Varsayılan: süresiz.
+        #[arg(long)]
+        expires: Option<String>,
     },
     /// Mevcut gizli anahtarı Shamir paylarına böler (K/N). Anahtar parolalıysa KAOTIK_PASSWORD.
     Split {
@@ -293,6 +297,9 @@ enum Commands {
         /// Boyut gizleme dolgusunu (PADMÉ, en fazla ~%12) kapat.
         #[arg(long)]
         no_pad: bool,
+        /// İptal sertifikaları (tekrarlanabilir). Kartın yanındaki <ad>.revoke da otomatik denetlenir.
+        #[arg(long)]
+        revoked: Vec<String>,
     },
     /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer. İmzalıysa gönderenin parmak izini gösterir.
     Open {
@@ -330,6 +337,39 @@ enum Commands {
         /// Yeni alıcılar (tam liste; eskiler çıkarılır).
         #[arg(long = "to", required = true)]
         to: Vec<String>,
+        #[arg(long)]
+        revoked: Vec<String>,
+    },
+    /// İptal sertifikası üretir (<ad>.revoke). Yayınlandığında bu anahtara şifreleme durur.
+    /// Önceden üretip güvenli yerde saklayın: anahtar çalınır ya da kaybolursa yayınlarsınız.
+    Revoke {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        keyring: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        #[arg(short, long)]
+        output: String,
+    },
+    /// Gizli anahtarı kâğıda yazılacak kelimelere çevirir (27 kelime; --split K/N ile 33'er kelimelik paylar).
+    PaperBackup {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        keyring: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        #[arg(long)]
+        split: Option<String>,
+    },
+    /// Kâğıttaki kelimelerden anahtarı geri kurar (standart girdiden okur): <ad>.key ve <ad>.pub.
+    PaperRestore {
+        #[arg(short, long)]
+        output: String,
+        /// Gizli anahtarı parolayla kilitle (KAOTIK_PASSWORD).
+        #[arg(long)]
+        protect: bool,
     },
     /// İmza anahtar çifti üretir: Ed25519 + ML-DSA-87 + SLH-DSA (üç matematik ailesi).
     /// <ad>.sigkey gizli (0600), <ad>.sigpub paylaşılır.
@@ -369,8 +409,26 @@ enum Commands {
     },
 }
 
-fn load_public_keys(paths: &[String]) -> kaotik::Result<Vec<kaotik::hybrid::HybridKemPublicKey>> {
-    paths.iter().map(|p| kaotik::keyfile::public_from_bytes(&std::fs::read(p)?)).collect()
+/// Alıcı kartlarını yükler; süresi dolmuş ya da iptal edilmiş kartı reddeder. İptal sertifikaları:
+/// `--revoked` ile verilenler + kartın yanındaki `<ad>.revoke` dosyası (varsa).
+fn load_public_keys(paths: &[String], revoked: &[String]) -> kaotik::Result<Vec<kaotik::hybrid::HybridKemPublicKey>> {
+    let mut certs = revoked.iter().map(std::fs::read).collect::<io::Result<Vec<_>>>()?;
+    let today = kaotik::keyfile::today_days();
+    paths
+        .iter()
+        .map(|p| {
+            let card = kaotik::keyfile::PublicCard::parse(&std::fs::read(p)?)?;
+            let sibling = std::path::Path::new(p).with_extension("revoke");
+            if let Ok(c) = std::fs::read(&sibling) {
+                certs.push(c);
+            }
+            card.check_usable(today, &certs).map_err(|e| match e {
+                kaotik::Error::Format(m) => kaotik::Error::Format(format!("{p}: {m}")),
+                other => other,
+            })?;
+            Ok(card.pk)
+        })
+        .collect()
 }
 
 fn load_signing_key(path: &str) -> kaotik::Result<kaotik::signfile::SigningKey> {
@@ -385,12 +443,85 @@ fn select_secret_key(
     keyring: Option<String>,
     shares: &[String],
 ) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+    select_key_material(key, keyring, shares).map(kaotik::keyfile::KeyMaterial::into_kem)
+}
+
+fn select_key_material(
+    key: Option<String>,
+    keyring: Option<String>,
+    shares: &[String],
+) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
     match (key, keyring, shares.is_empty()) {
-        (Some(path), None, true) => load_secret_key(&Zeroizing::new(std::fs::read(&path)?)),
-        (None, Some(name), true) => load_secret_key(&keyring_load(&name)?),
+        (Some(path), None, true) => load_key_material(&Zeroizing::new(std::fs::read(&path)?)),
+        (None, Some(name), true) => load_key_material(&keyring_load(&name)?),
         (None, None, false) => load_shares(shares),
         _ => Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
     }
+}
+
+/// Son kullanma: `YYYY-MM-DD`, `<n>d`, `<n>y` ya da `never` → UNIX gün numarası (0 = süresiz).
+fn parse_expiry(s: &str) -> kaotik::Result<u32> {
+    let bad = || kaotik::Error::Format("--expires must be YYYY-MM-DD, <n>d, <n>y or never".into());
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("never") {
+        return Ok(0);
+    }
+    let today = kaotik::keyfile::today_days();
+    let add = |n: &str, mul: u32| -> kaotik::Result<u32> {
+        let n: u32 = n.parse().map_err(|_| bad())?;
+        n.checked_mul(mul).and_then(|d| today.checked_add(d)).filter(|_| n > 0).ok_or_else(bad)
+    };
+    if let Some(n) = s.strip_suffix('d') {
+        return add(n, 1);
+    }
+    if let Some(n) = s.strip_suffix('y') {
+        return add(n, 365);
+    }
+    let p: Vec<&str> = s.split('-').collect();
+    let [y, m, d] = p.as_slice() else { return Err(bad()) };
+    let (y, m, d): (i64, i64, i64) =
+        (y.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?);
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(bad());
+    }
+    // Howard Hinnant, days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let days = u32::try_from(days).map_err(|_| bad())?;
+    if days <= today {
+        return Err(kaotik::Error::Format("--expires must be in the future".into()));
+    }
+    Ok(days)
+}
+
+/// UNIX gün numarası → `YYYY-MM-DD`.
+fn format_day(days: u32) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Yeni anahtarın açık kartını yazar (üzerine yazmadan) ve parmak izini gösterir.
+fn write_public_card(km: &kaotik::keyfile::KeyMaterial, pub_path: &str) -> kaotik::Result<()> {
+    let card = km.public_card();
+    std::fs::OpenOptions::new().write(true).create_new(true).open(pub_path)?.write_all(&card)?;
+    eprintln!("Public key: {pub_path} (share this)");
+    if km.expires_days() != 0 {
+        eprintln!("Expires: {}", format_day(km.expires_days()));
+    }
+    println!("Fingerprint: {}", kaotik::keyfile::PublicCard::parse(&card)?.fingerprint());
+    Ok(())
 }
 
 /// Parolalı (kaotik v11) dosyada imza bilgisi; imzasız dosyada yalnızca `--from` varsa konuşur.
@@ -437,12 +568,12 @@ fn check_sender(
 }
 
 /// Gizli anahtar dosyası: düz (KPQS), parolalı (KKEY) ya da YubiKey'e bağlı (KYBK).
-fn load_secret_key(raw: &[u8]) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
     if yubikey::is_locked(raw) {
-        return kaotik::keyfile::secret_from_bytes(&yubikey::unlock(raw)?, None);
+        return kaotik::keyfile::KeyMaterial::from_bytes(&yubikey::unlock(raw)?, None);
     }
     let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
-    kaotik::keyfile::secret_from_bytes(raw, pw.as_deref().map(|s| s.as_str()))
+    kaotik::keyfile::KeyMaterial::from_bytes(raw, pw.as_deref().map(|s| s.as_str()))
 }
 
 /// YubiKey HMAC-SHA1 challenge-response ile anahtar kilidi (KeePassXC'deki yöntem).
@@ -550,23 +681,23 @@ fn parse_split(spec: &str) -> kaotik::Result<(u8, u8)> {
 }
 
 /// Payları <önek>.share1..N olarak (0600, üzerine yazmadan) yazar.
-fn write_shares(sk: &kaotik::hybrid::HybridKemSecretKey, spec: &str, prefix: &str) -> kaotik::Result<()> {
+fn write_shares(km: &kaotik::keyfile::KeyMaterial, spec: &str, prefix: &str) -> kaotik::Result<()> {
     let (k, n) = parse_split(spec)?;
     let paths: Vec<String> = (1..=n).map(|i| format!("{prefix}.share{i}")).collect();
     if let Some(p) = paths.iter().find(|p| std::path::Path::new(p).exists()) {
         return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite")));
     }
-    for (path, share) in paths.iter().zip(kaotik::keyfile::split_secret(sk, k, n)?) {
+    for (path, share) in paths.iter().zip(kaotik::keyfile::split_key(km, k, n)?) {
         create_new_private(path)?.write_all(&share)?;
     }
     eprintln!("{n} shares written ({prefix}.share1..{n}); any {k} of them recover the key, {} reveal nothing.", k - 1);
     Ok(())
 }
 
-fn load_shares(paths: &[String]) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+fn load_shares(paths: &[String]) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
     let data = paths.iter().map(|p| std::fs::read(p).map(Zeroizing::new)).collect::<io::Result<Vec<_>>>()?;
     let refs: Vec<&[u8]> = data.iter().map(|d| &d[..]).collect();
-    kaotik::keyfile::combine_shares(&refs)
+    kaotik::keyfile::combine_key(&refs)
 }
 
 /// Hedefle aynı dizinde 0600 geçici dosya; `commit` ile atomik olarak hedefe taşınır,
@@ -1174,9 +1305,11 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }
-        Commands::Keygen { output, protect, keyring, split, yubikey } => {
-            let sk = kaotik::keyfile::generate()?;
-            let pk = sk.public_key();
+        Commands::Keygen { output, protect, keyring, split, yubikey, expires } => {
+            let km = kaotik::keyfile::KeyMaterial::generate(match &expires {
+                Some(e) => parse_expiry(e)?,
+                None => 0,
+            })?;
             if let Some(slot) = yubikey {
                 if protect || keyring.is_some() || split.is_some() {
                     return Err(kaotik::Error::Format("--yubikey cannot be combined with --protect, --keyring or --split".into()));
@@ -1187,16 +1320,10 @@ fn run() -> kaotik::Result<()> {
                         return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
                     }
                 }
-                let blob = yubikey::lock(slot, &kaotik::keyfile::secret_to_bytes(&sk))?;
+                let blob = yubikey::lock(slot, &km.to_bytes())?;
                 create_new_private(&key_path)?.write_all(&blob)?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&pub_path)?
-                    .write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
-                eprintln!("Secret key: {key_path} (bound to YubiKey slot {slot})\nPublic key: {pub_path} (share this)");
-                println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
-                return Ok(());
+                eprintln!("Secret key: {key_path} (bound to YubiKey slot {slot})");
+                return write_public_card(&km, &pub_path);
             }
             if let Some(spec) = split {
                 if protect || keyring.is_some() {
@@ -1206,17 +1333,10 @@ fn run() -> kaotik::Result<()> {
                 if std::path::Path::new(&pub_path).exists() {
                     return Err(kaotik::Error::Format(format!("{pub_path} already exists; refusing to overwrite a key")));
                 }
-                write_shares(&sk, &spec, &output)?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&pub_path)?
-                    .write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
-                eprintln!("Public key: {pub_path} (share this)");
-                println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
-                return Ok(());
+                write_shares(&km, &spec, &output)?;
+                return write_public_card(&km, &pub_path);
             }
-            let secret = kaotik::keyfile::secret_to_bytes(&sk);
+            let secret = km.to_bytes();
             let secret_out: Zeroizing<Vec<u8>> = if protect {
                 let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
                 kaotik::validate_password(&pw)?;
@@ -1231,7 +1351,7 @@ fn run() -> kaotik::Result<()> {
                 }
             }
             if let Some(name) = &keyring {
-                keyring_store(name, &kaotik::keyfile::secret_to_bytes(&sk))?;
+                keyring_store(name, &km.to_bytes())?;
                 eprintln!("Secret key stored in OS keyring as \"{name}\".");
                 if protect {
                     let key_path = format!("{output}.key");
@@ -1245,28 +1365,112 @@ fn run() -> kaotik::Result<()> {
                 create_new_private(&key_path)?.write_all(&secret_out)?;
                 eprintln!("Secret key: {key_path} (keep it private{})", if protect { ", password-protected" } else { "" });
             }
-            let mut pf = std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_path)?;
-            pf.write_all(&kaotik::keyfile::public_to_bytes(&pk))?;
-            eprintln!("Public key: {pub_path} (share this)");
-            println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&pk));
-            Ok(())
+            write_public_card(&km, &pub_path)
         }
         Commands::Split { key, split, output } => {
             let raw = Zeroizing::new(std::fs::read(&key)?);
-            let sk = load_secret_key(&raw)?;
-            write_shares(&sk, &split, &output)?;
+            let km = load_key_material(&raw)?;
+            write_shares(&km, &split, &output)?;
             eprintln!("Now store the shares in different places and delete {key} if you no longer want a single copy.");
             Ok(())
         }
         Commands::Combine { shares, output } => {
-            let sk = load_shares(&shares)?;
-            create_new_private(&output)?.write_all(&kaotik::keyfile::secret_to_bytes(&sk))?;
+            let km = load_shares(&shares)?;
+            create_new_private(&output)?.write_all(&km.to_bytes())?;
             eprintln!("Secret key: {output}");
-            println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&sk.public_key()));
+            println!("Fingerprint: {}", kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint());
             Ok(())
         }
-        Commands::Seal { input, output, to, sign_with, no_pad } => {
-            let pks = load_public_keys(&to)?;
+        Commands::Revoke { key, keyring, shares, output } => {
+            let km = select_key_material(key, keyring, &shares)?;
+            let cert = km.revocation()?;
+            create_new_private(&output)?.write_all(&cert)?;
+            let fp = kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint();
+            eprintln!(
+                "Revocation certificate for {fp}: {output}\nPublish it next to the public key (as <name>.revoke) to stop \
+                 people encrypting to this key. Keep it private until then: anyone holding it can revoke the key."
+            );
+            Ok(())
+        }
+        Commands::PaperBackup { key, keyring, shares, split } => {
+            let km = select_key_material(key, keyring, &shares)?;
+            let payload = km.paper_payload()?;
+            let fp = kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint();
+            eprintln!("Write these words on paper. Anyone who sees them has your key. Key {fp}");
+            let lines: Vec<String> = match split {
+                None => vec![kaotik::paper::encode(&payload[..])?.join(" ")],
+                Some(spec) => {
+                    let (k, n) = parse_split(&spec)?;
+                    eprintln!("{n} shares; any {k} recover the key, fewer reveal nothing. Keep them in different places.");
+                    kaotik::paper::split(&payload, k, n)?
+                }
+            };
+            for (i, line) in lines.iter().enumerate() {
+                if lines.len() > 1 {
+                    println!("Share {}:", i + 1);
+                }
+                for (j, chunk) in line.split(' ').collect::<Vec<_>>().chunks(6).enumerate() {
+                    let cells: Vec<String> = chunk.iter().enumerate().map(|(c, w)| format!("{:>2}. {w:<9}", j * 6 + c + 1)).collect();
+                    println!("  {}", cells.join(" "));
+                }
+            }
+            Ok(())
+        }
+        Commands::PaperRestore { output, protect } => {
+            eprintln!("Type the words (one share per line for split backups), then an empty line or EOF:");
+            // "Share N:" başlıkları payları ayırır; başlık yoksa her satır bir pay ya da hepsi tek anahtar.
+            let mut groups: Vec<String> = Vec::new();
+            let mut raw: Vec<String> = Vec::new();
+            let mut headers = false;
+            for line in io::stdin().lines() {
+                let line = Zeroizing::new(line?);
+                let t = line.trim();
+                if t.is_empty() {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+                if t.starts_with("Share") {
+                    headers = true;
+                    groups.push(String::new());
+                    continue;
+                }
+                raw.push(t.to_string());
+                match groups.last_mut() {
+                    Some(g) => {
+                        g.push(' ');
+                        g.push_str(t);
+                    }
+                    None => groups.push(t.to_string()),
+                }
+            }
+            let payload = if headers { kaotik::paper::restore(&groups) } else { Err(kaotik::Error::Format(String::new())) }
+                .or_else(|_| kaotik::paper::restore(&raw))
+                .or_else(|_| kaotik::paper::restore(&[raw.join(" ")]))?;
+            groups.zeroize();
+            raw.zeroize();
+            let km = kaotik::keyfile::KeyMaterial::from_paper(&payload);
+            let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
+            for p in [&key_path, &pub_path] {
+                if std::path::Path::new(p).exists() {
+                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
+                }
+            }
+            let secret = km.to_bytes();
+            let out: Zeroizing<Vec<u8>> = if protect {
+                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                kaotik::validate_password(&pw)?;
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+            } else {
+                secret
+            };
+            create_new_private(&key_path)?.write_all(&out)?;
+            eprintln!("Secret key: {key_path}");
+            write_public_card(&km, &pub_path)
+        }
+        Commands::Seal { input, output, to, sign_with, no_pad, revoked } => {
+            let pks = load_public_keys(&to, &revoked)?;
             let signer = match sign_with {
                 Some(p) => Some(load_signing_key(&p)?),
                 None => None,
@@ -1296,9 +1500,9 @@ fn run() -> kaotik::Result<()> {
             guard.commit_maybe_dir(w, info.meta.as_deref())?;
             Ok(())
         }
-        Commands::Rekey { input, output, key, keyring, shares, to } => {
+        Commands::Rekey { input, output, key, keyring, shares, to, revoked } => {
             let sk = select_secret_key(key, keyring, &shares)?;
-            let pks = load_public_keys(&to)?;
+            let pks = load_public_keys(&to, &revoked)?;
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);

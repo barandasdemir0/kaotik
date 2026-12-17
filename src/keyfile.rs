@@ -46,7 +46,11 @@ pub fn public_to_bytes(pk: &HybridKemPublicKey) -> Vec<u8> {
     [&PUB_MAGIC[..], &[VERSION], &pk.to_bytes()].concat()
 }
 
+/// Açık anahtar (v1 ya da v2 kart). Son kullanma / iptal denetimi için [`PublicCard`].
 pub fn public_from_bytes(b: &[u8]) -> Result<HybridKemPublicKey> {
+    if b.len() == PUB_V2_HDR + KEM_PUBLIC_LEN && &b[..4] == PUB_MAGIC && b[4] == KEY_V2 {
+        return HybridKemPublicKey::from_bytes(&b[PUB_V2_HDR..]);
+    }
     if b.len() != 5 + KEM_PUBLIC_LEN || &b[..4] != PUB_MAGIC || b[4] != VERSION {
         return Err(Error::Format("Not a Kaotik public key file".into()));
     }
@@ -68,6 +72,9 @@ pub fn secret_from_bytes(b: &[u8], password: Option<&str>) -> Result<HybridKemSe
         let inner = crate::keystore::unlock(pw, b)?;
         return secret_from_bytes(&inner, None);
     }
+    if b.len() == SEC_V2_LEN && &b[..4] == SEC_MAGIC && b[4] == KEY_V2 {
+        return KeyMaterial::from_bytes(b, None).map(KeyMaterial::into_kem);
+    }
     if b.len() != 5 + KEM_SECRET_LEN || &b[..4] != SEC_MAGIC || b[4] != VERSION {
         return Err(Error::Format("Not a Kaotik secret key file".into()));
     }
@@ -86,6 +93,194 @@ pub fn fingerprint(pk: &HybridKemPublicKey) -> String {
         .map(|c| format!("{:02X}{:02X}", c[0], c[1]))
         .collect::<Vec<_>>()
         .join("-")
+}
+
+// ───────────────────────── v2 anahtarlar: tohum, son kullanma, iptal ─────────────────────────
+
+const KEY_V2: u8 = 2;
+const SEC_V2_LEN: usize = 5 + 32 + 4;
+const PUB_V2_HDR: usize = 5 + 4 + 32;
+const REV_MAGIC: &[u8; 4] = b"KREV";
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Bugünün UNIX gün numarası.
+pub fn today_days() -> u32 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    u32::try_from(secs / SECONDS_PER_DAY).unwrap_or(u32::MAX)
+}
+
+/// Gizli anahtar malzemesi. v2: 32 baytlık ana tohum (kâğıda 27 kelime) + son kullanma günü;
+/// açık kart ve iptal sertifikası tohumdan **yeniden üretilebilir**. v1: ham anahtar.
+pub struct KeyMaterial {
+    kem: HybridKemSecretKey,
+    seed: Option<Zeroizing<[u8; 32]>>,
+    expires_days: u32,
+}
+
+fn revocation_secret(seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-revocation-v1"), seed);
+    let mut r = Zeroizing::new([0u8; 32]);
+    hk.expand(b"revocation secret", &mut *r).expect("32 <= 255*64");
+    r
+}
+
+fn revocation_hash(r: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(b"kaotik-revocation-hash-v1").chain_update(r).finalize().into()
+}
+
+impl KeyMaterial {
+    /// `expires_days`: UNIX gün numarası, 0 = süresiz.
+    pub fn generate(expires_days: u32) -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        crate::crypto::random_bytes(&mut *seed)?;
+        Ok(Self::from_seed(seed, expires_days))
+    }
+
+    pub fn from_seed(seed: Zeroizing<[u8; 32]>, expires_days: u32) -> Self {
+        Self { kem: HybridKemSecretKey::from_master_seed(&seed), seed: Some(seed), expires_days }
+    }
+
+    /// Kâğıt yedek yükünden (tohum || son kullanma).
+    pub fn from_paper(p: &[u8; crate::paper::PAYLOAD_LEN]) -> Self {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&p[..32]);
+        Self::from_seed(seed, u32::from_be_bytes([p[32], p[33], p[34], p[35]]))
+    }
+
+    pub fn kem(&self) -> &HybridKemSecretKey {
+        &self.kem
+    }
+
+    pub fn into_kem(self) -> HybridKemSecretKey {
+        self.kem
+    }
+
+    pub fn expires_days(&self) -> u32 {
+        self.expires_days
+    }
+
+    /// Gizli anahtar dosyası (v2: `"KPQS" || 2 || tohum || son_kullanma`, v1: ham).
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        match &self.seed {
+            None => secret_to_bytes(&self.kem),
+            Some(seed) => {
+                let mut v = Zeroizing::new(Vec::with_capacity(SEC_V2_LEN));
+                v.extend_from_slice(SEC_MAGIC);
+                v.push(KEY_V2);
+                v.extend_from_slice(&seed[..]);
+                v.extend_from_slice(&self.expires_days.to_be_bytes());
+                v
+            }
+        }
+    }
+
+    /// Kilitliyse (`KKEY`) `password` gerekir.
+    pub fn from_bytes(b: &[u8], password: Option<&str>) -> Result<Self> {
+        if b.len() >= 4 && &b[..4] == b"KKEY" {
+            let pw = password.ok_or_else(|| Error::Password("Secret key is password-protected".into()))?;
+            let inner = crate::keystore::unlock(pw, b)?;
+            return Self::from_bytes(&inner, None);
+        }
+        if b.len() == SEC_V2_LEN && &b[..4] == SEC_MAGIC && b[4] == KEY_V2 {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(&b[5..37]);
+            return Ok(Self::from_seed(seed, u32::from_be_bytes([b[37], b[38], b[39], b[40]])));
+        }
+        Ok(Self { kem: secret_from_bytes(b, None)?, seed: None, expires_days: 0 })
+    }
+
+    /// Açık anahtar kartı. v2: `"KPQP" || 2 || son_kullanma(u32 BE) || iptal_özeti(32) || açık_anahtar`.
+    pub fn public_card(&self) -> Vec<u8> {
+        let pk = self.kem.public_key();
+        match &self.seed {
+            None => public_to_bytes(&pk),
+            Some(seed) => {
+                let mut v = Vec::with_capacity(PUB_V2_HDR + KEM_PUBLIC_LEN);
+                v.extend_from_slice(PUB_MAGIC);
+                v.push(KEY_V2);
+                v.extend_from_slice(&self.expires_days.to_be_bytes());
+                v.extend_from_slice(&revocation_hash(&revocation_secret(seed)[..]));
+                v.extend_from_slice(&pk.to_bytes());
+                v
+            }
+        }
+    }
+
+    /// İptal sertifikası (`"KREV" || 1 || r`). Yayınlandığında bu anahtara şifreleme durur.
+    /// Önceden üretip güvenli yerde saklamak önerilir (anahtar kaybolursa da iptal edebilmek için).
+    pub fn revocation(&self) -> Result<Vec<u8>> {
+        let seed = self.seed.as_ref().ok_or_else(|| Error::Format("Old (v1) keys cannot be revoked; make a new key".into()))?;
+        Ok([&REV_MAGIC[..], &[1], &revocation_secret(seed)[..]].concat())
+    }
+
+    /// Kâğıt yedek yükü (tohum || son kullanma).
+    pub fn paper_payload(&self) -> Result<Zeroizing<[u8; crate::paper::PAYLOAD_LEN]>> {
+        let seed = self.seed.as_ref().ok_or_else(|| Error::Format("Old (v1) keys have no seed; make a new key".into()))?;
+        let mut p = Zeroizing::new([0u8; crate::paper::PAYLOAD_LEN]);
+        p[..32].copy_from_slice(&seed[..]);
+        p[32..].copy_from_slice(&self.expires_days.to_be_bytes());
+        Ok(p)
+    }
+}
+
+/// Açık anahtar kartı (v1 ya da v2).
+pub struct PublicCard {
+    pub pk: HybridKemPublicKey,
+    /// UNIX gün numarası; 0 = süresiz.
+    pub expires_days: u32,
+    rev_hash: Option<[u8; 32]>,
+    raw: Vec<u8>,
+}
+
+impl PublicCard {
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        if b.len() == PUB_V2_HDR + KEM_PUBLIC_LEN && &b[..4] == PUB_MAGIC && b[4] == KEY_V2 {
+            let mut rh = [0u8; 32];
+            rh.copy_from_slice(&b[9..41]);
+            return Ok(Self {
+                pk: HybridKemPublicKey::from_bytes(&b[PUB_V2_HDR..])?,
+                expires_days: u32::from_be_bytes([b[5], b[6], b[7], b[8]]),
+                rev_hash: Some(rh),
+                raw: b.to_vec(),
+            });
+        }
+        Ok(Self { pk: public_from_bytes(b)?, expires_days: 0, rev_hash: None, raw: b.to_vec() })
+    }
+
+    /// v2'de parmak izi **kartın tamamını** (son kullanma ve iptal özeti dahil) kapsar: süresi
+    /// silinmiş ya da iptal özeti değiştirilmiş bir kart farklı parmak izi verir.
+    pub fn fingerprint(&self) -> String {
+        if self.rev_hash.is_none() {
+            return fingerprint(&self.pk);
+        }
+        let d = Sha256::new().chain_update(b"kaotik-card-fingerprint-v2").chain_update(&self.raw).finalize();
+        d[..16].chunks(2).map(|c| format!("{:02X}{:02X}", c[0], c[1])).collect::<Vec<_>>().join("-")
+    }
+
+    pub fn is_expired(&self, today: u32) -> bool {
+        self.expires_days != 0 && today >= self.expires_days
+    }
+
+    /// Sertifika bu kartı iptal ediyor mu?
+    pub fn is_revoked_by(&self, cert: &[u8]) -> bool {
+        match &self.rev_hash {
+            Some(h) if cert.len() == 37 && &cert[..4] == REV_MAGIC && cert[4] == 1 => {
+                bool::from(subtle::ConstantTimeEq::ct_eq(&revocation_hash(&cert[5..])[..], &h[..]))
+            }
+            _ => false,
+        }
+    }
+
+    /// Şifrelemeden önce: süresi dolmuşsa ya da verilen sertifikalardan biri iptal ediyorsa hata.
+    pub fn check_usable(&self, today: u32, revocations: &[Vec<u8>]) -> Result<()> {
+        if revocations.iter().any(|c| self.is_revoked_by(c)) {
+            return Err(Error::Format(format!("Key {} is REVOKED; do not encrypt to it", self.fingerprint())));
+        }
+        if self.is_expired(today) {
+            return Err(Error::Format(format!("Key {} has expired; ask the owner for a new key", self.fingerprint())));
+        }
+        Ok(())
+    }
 }
 
 fn header() -> [u8; 5] {
@@ -133,12 +328,20 @@ fn share_pk_hash(pk: &HybridKemPublicKey) -> [u8; 32] {
 /// Gizli anahtarı Shamir ile `n` paya böler; herhangi `k` pay anahtarı geri kurar, `k−1` pay
 /// hiçbir şey söylemez. Pay dosyası: `"KSHR" || 1 || k || x || takım_no(16) || pk_özeti(32) || y`.
 pub fn split_secret(sk: &HybridKemSecretKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
-    let mut secret = secret_to_bytes(sk);
+    split_bytes(secret_to_bytes(sk), &sk.public_key(), k, n)
+}
+
+/// [`split_secret`], v2 anahtar için (tohum ve son kullanma da paylara girer).
+pub fn split_key(km: &KeyMaterial, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    split_bytes(km.to_bytes(), &km.kem().public_key(), k, n)
+}
+
+fn split_bytes(mut secret: Zeroizing<Vec<u8>>, pk: &HybridKemPublicKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     let check = share_check(&secret);
     secret.extend_from_slice(&check);
     let mut set_id = [0u8; 16];
     crate::crypto::random_bytes(&mut set_id)?;
-    let pk_hash = share_pk_hash(&sk.public_key());
+    let pk_hash = share_pk_hash(pk);
     Ok(crate::shamir::split(&secret, k, n)?
         .into_iter()
         .map(|(x, y)| {
@@ -156,16 +359,25 @@ pub fn split_secret(sk: &HybridKemSecretKey, k: u8, n: u8) -> Result<Vec<Zeroizi
 /// Paylardan gizli anahtarı kurar. Paylar aynı takımdan olmalı; en az eşik kadar farklı pay
 /// gerekir. Sonuç, paylarda kayıtlı açık anahtar özetiyle denetlenir (bozuk/sahte pay reddedilir).
 pub fn combine_shares(shares: &[&[u8]]) -> Result<HybridKemSecretKey> {
+    combine_key(shares).map(KeyMaterial::into_kem)
+}
+
+/// [`combine_shares`]; v2 anahtarda tohum ve son kullanma da geri gelir.
+pub fn combine_key(shares: &[&[u8]]) -> Result<KeyMaterial> {
     let bad = |m: &str| Error::Format(format!("Key shares: {m}"));
     let first = shares.first().ok_or_else(|| bad("no shares given"))?;
-    let valid = |b: &[u8]| b.len() == SHARE_HDR + SHARE_BODY && &b[..4] == SHARE_MAGIC && b[4] == SHARE_VERSION;
+    let valid = |b: &[u8]| {
+        (b.len() == SHARE_HDR + SHARE_BODY || b.len() == SHARE_HDR + SEC_V2_LEN + SHARE_CHECK_LEN)
+            && &b[..4] == SHARE_MAGIC
+            && b[4] == SHARE_VERSION
+    };
     if !valid(first) {
         return Err(bad("not a Kaotik key share"));
     }
     let k = first[5] as usize;
     let mut picked: Vec<(u8, &[u8])> = Vec::with_capacity(k);
     for b in shares {
-        if !valid(b) {
+        if !valid(b) || b.len() != first.len() {
             return Err(bad("not a Kaotik key share"));
         }
         if b[5] != first[5] || b[7..SHARE_HDR] != first[7..SHARE_HDR] {
@@ -183,11 +395,11 @@ pub fn combine_shares(shares: &[&[u8]]) -> Result<HybridKemSecretKey> {
     if !bool::from(subtle::ConstantTimeEq::ct_eq(&share_check(secret)[..], check)) {
         return Err(bad("shares are corrupted or forged"));
     }
-    let sk = secret_from_bytes(secret, None).map_err(|_| bad("shares are corrupted"))?;
-    if share_pk_hash(&sk.public_key())[..] != first[23..SHARE_HDR] {
+    let km = KeyMaterial::from_bytes(secret, None).map_err(|_| bad("shares are corrupted"))?;
+    if share_pk_hash(&km.kem().public_key())[..] != first[23..SHARE_HDR] {
         return Err(bad("shares are corrupted or forged"));
     }
-    Ok(sk)
+    Ok(km)
 }
 
 /// Gönderim seçenekleri (v3).
@@ -599,5 +811,42 @@ mod tests {
         let n = bad.len();
         bad[n / 2] ^= 1;
         assert!(open(&bob, &bad[..], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn v2_keys_cards_expiry_revocation_and_shares() {
+        let km = KeyMaterial::generate(today_days() + 365).unwrap();
+        let back = KeyMaterial::from_bytes(&km.to_bytes(), None).unwrap();
+        assert_eq!(back.public_card(), km.public_card(), "card is reproducible from the seed");
+        let card = PublicCard::parse(&km.public_card()).unwrap();
+        assert!(card.pk == km.kem().public_key());
+        card.check_usable(today_days(), &[]).unwrap();
+        assert!(card.is_expired(today_days() + 365));
+        // Kartı değiştirmek (süreyi silmek) parmak izini değiştirir.
+        let mut forged = km.public_card();
+        forged[5..9].copy_from_slice(&[0; 4]);
+        assert_ne!(PublicCard::parse(&forged).unwrap().fingerprint(), card.fingerprint());
+        // İptal: yalnızca doğru sertifika.
+        let rev = km.revocation().unwrap();
+        assert!(card.check_usable(today_days(), std::slice::from_ref(&rev)).is_err());
+        let other = KeyMaterial::generate(0).unwrap();
+        assert!(!card.is_revoked_by(&other.revocation().unwrap()));
+        assert!(!PublicCard::parse(&other.public_card()).unwrap().is_expired(u32::MAX));
+        // Kâğıt yükünden aynı anahtar.
+        let p = km.paper_payload().unwrap();
+        assert_eq!(KeyMaterial::from_paper(&p).public_card(), km.public_card());
+        // Paylar v2 anahtarı (tohum dahil) taşır; v1 paylar ve dosyalar çalışmaya devam eder.
+        let shares = split_key(&km, 2, 3).unwrap();
+        let got = combine_key(&[&shares[2], &shares[0]]).unwrap();
+        assert_eq!(&got.to_bytes()[..], &km.to_bytes()[..]);
+        let v1 = fixture_key("test.key");
+        assert!(KeyMaterial::from_bytes(&secret_to_bytes(&v1), None).unwrap().revocation().is_err());
+        // v2 anahtarla seal/open.
+        let mut ct = Vec::new();
+        seal_to_many(std::slice::from_ref(&card.pk), &b"merhaba"[..], &mut ct).unwrap();
+        let sk = secret_from_bytes(&km.to_bytes(), None).unwrap();
+        let mut pt = Vec::new();
+        open(&sk, &ct[..], &mut pt).unwrap();
+        assert_eq!(pt, b"merhaba");
     }
 }
