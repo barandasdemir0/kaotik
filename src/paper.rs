@@ -21,6 +21,20 @@ fn words() -> Vec<&'static str> {
     LIST.lines().collect()
 }
 
+/// Parmak izini (`XXXX-XXXX-…`, 16 bayt) 12 kelimeye çevirir: sesli okuyup karşılaştırmak
+/// onaltılık rakamlardan kolaydır. Aynı BIP-39 kodlaması: 128 bit + 4 bit sağlama.
+pub fn fingerprint_words(fp: &str) -> Result<String> {
+    let hex: String = fp.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.is_ascii() {
+        return Err(Error::Format("Invalid fingerprint".into()));
+    }
+    let bytes = (0..16)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .map_err(|_| Error::Format("Invalid fingerprint".into()))?;
+    Ok(encode(&bytes)?.join(" "))
+}
+
 /// Veriyi (uzunluğu 4'ün katı) kelimelere çevirir.
 pub fn encode(data: &[u8]) -> Result<Vec<&'static str>> {
     if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > 64 {

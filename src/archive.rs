@@ -1,8 +1,10 @@
 //! Klasör şifreleme için basit, akışlı arşiv. **Dosya adları, klasör yapısı ve dosya boyutları
 //! şifrenin içindedir**: dışarıdan yalnızca toplam (PADMÉ ile yuvarlanmış) boyut görünür.
 //!
-//! Biçim: `"KDIR" || 1 || kayıt* || 0`. Kayıt: `tür(1: klasör, 2: dosya) || yol_uz(u16 BE) || yol
-//! || izin(u32 BE) || [dosyada: boyut(u64 BE) || içerik]`. Yol `/` ayraçlı, göreli, UTF-8'dir.
+//! Biçim: `"KDIR" || sürüm || kayıt* || 0`. Kayıt: `tür(1: klasör, 2: dosya) || yol_uz(u16 BE) ||
+//! yol || izin(u32 BE) || [v2: değişiklik zamanı(i64 BE, Unix saniyesi)] || [dosyada: boyut(u64 BE)
+//! || içerik]`. Yol `/` ayraçlı, göreli, UTF-8'dir. Yazılan sürüm 2'dir (zamanlar korunur); sürüm 1
+//! arşivleri okunmaya devam eder.
 //!
 //! Açarken (bkz. [`extract`]) kötü niyetli arşive karşı: mutlak yol, `..`, `.`, boş bileşen, `\`,
 //! `:`, NUL, aynı yolun iki kez yazılması reddedilir; sembolik bağ hiç oluşturulmaz; izinlerden
@@ -14,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 /// Çerçeve katmanındaki üst bilgi: "içerik bir klasör arşividir".
 pub const DIR_META: &[u8] = b"kaotik-dir-v1";
-const MAGIC: &[u8; 5] = b"KDIR\x01";
+const MAGIC_V1: &[u8; 5] = b"KDIR\x01";
+const MAGIC: &[u8; 5] = b"KDIR\x02";
 const TAG_END: u8 = 0;
 const TAG_DIR: u8 = 1;
 const TAG_FILE: u8 = 2;
@@ -26,7 +29,22 @@ struct Entry {
     abs: PathBuf,
     is_dir: bool,
     mode: u32,
+    mtime: i64,
     size: u64,
+}
+
+fn mtime_of(md: &std::fs::Metadata) -> i64 {
+    match md.modified().map(|t| t.duration_since(std::time::UNIX_EPOCH)) {
+        Ok(Ok(d)) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Ok(Err(e)) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+fn system_time(secs: i64) -> std::time::SystemTime {
+    let d = std::time::Duration::from_secs(secs.unsigned_abs());
+    let e = std::time::UNIX_EPOCH;
+    if secs >= 0 { e.checked_add(d) } else { e.checked_sub(d) }.unwrap_or(e)
 }
 
 fn mode_of(md: &std::fs::Metadata) -> u32 {
@@ -62,10 +80,12 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<Entry>) -> Result<()> {
         let md = std::fs::symlink_metadata(it.path())?;
         let ft = md.file_type();
         if ft.is_dir() {
-            out.push(Entry { rel: rel.clone(), abs: it.path(), is_dir: true, mode: mode_of(&md), size: 0 });
+            let (mode, mtime) = (mode_of(&md), mtime_of(&md));
+            out.push(Entry { rel: rel.clone(), abs: it.path(), is_dir: true, mode, mtime, size: 0 });
             walk(root, &rel, out)?;
         } else if ft.is_file() {
-            out.push(Entry { rel, abs: it.path(), is_dir: false, mode: mode_of(&md), size: md.len() });
+            let (mode, mtime) = (mode_of(&md), mtime_of(&md));
+            out.push(Entry { rel, abs: it.path(), is_dir: false, mode, mtime, size: md.len() });
         } else {
             // Sembolik bağlar ve özel dosyalar: sessizce atlamak veri kaybı olur, izlemek klasör
             // dışına çıkabilir → açıkça reddet.
@@ -108,6 +128,7 @@ impl DirReader {
                 self.buf.extend_from_slice(&(e.rel.len() as u16).to_be_bytes());
                 self.buf.extend_from_slice(e.rel.as_bytes());
                 self.buf.extend_from_slice(&e.mode.to_be_bytes());
+                self.buf.extend_from_slice(&e.mtime.to_be_bytes());
                 if !e.is_dir {
                     self.buf.extend_from_slice(&e.size.to_be_bytes());
                     self.file = Some((File::open(&e.abs)?, e.size, e.rel));
@@ -185,10 +206,14 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
     let bad = |m: &str| Error::Format(format!("Invalid folder archive: {m}"));
     let mut magic = [0u8; 5];
     r.read_exact(&mut magic).map_err(|_| bad("header"))?;
-    if &magic != MAGIC {
-        return Err(bad("header"));
-    }
+    let has_time = match &magic {
+        m if m == MAGIC => true,
+        m if m == MAGIC_V1 => false,
+        _ => return Err(bad("header")),
+    };
     std::fs::create_dir(dest)?;
+    // Klasör zamanları en sonda, içten dışa ayarlanır (içine dosya yazmak zamanı değiştirir).
+    let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let (mut dirs, mut files) = (0u64, 0u64);
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -209,6 +234,13 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         let mut m = [0u8; 4];
         r.read_exact(&mut m).map_err(|_| bad("truncated"))?;
         let mode = u32::from_be_bytes(m) & 0o777;
+        let mtime = if has_time {
+            let mut t = [0u8; 8];
+            r.read_exact(&mut t).map_err(|_| bad("truncated"))?;
+            Some(i64::from_be_bytes(t))
+        } else {
+            None
+        };
         let path = dest.join(&rel);
         // Üst klasör arşivde önceden oluşturulmuş olmalı (dest içinde, bizim oluşturduğumuz;
         // sembolik bağ oluşturulmadığından dışarı çıkılamaz).
@@ -219,6 +251,9 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         if tag[0] == TAG_DIR {
             std::fs::create_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
             set_mode(&path, mode | 0o700)?;
+            if let Some(t) = mtime {
+                dir_times.push((path.clone(), t));
+            }
             dirs += 1;
             continue;
         }
@@ -236,6 +271,10 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
             f.write_all(&buf[..n])?;
             left -= n as u64;
         }
+        if let Some(t) = mtime {
+            // Zaman korunamazsa (ör. dosya sistemi desteklemiyor) veri yine de tamdır.
+            let _ = f.set_modified(system_time(t));
+        }
         drop(f);
         set_mode(&path, mode)?;
         files += 1;
@@ -244,7 +283,20 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
     if r.read(&mut extra)? != 0 {
         return Err(bad("trailing data"));
     }
+    for (p, t) in dir_times.iter().rev() {
+        set_dir_mtime(p, *t);
+    }
     Ok((dirs, files))
+}
+
+fn set_dir_mtime(p: &Path, t: i64) {
+    // Windows'ta std ile klasör açılamaz; orada klasör zamanı korunmaz (dosyalarınki korunur).
+    #[cfg(unix)]
+    if let Ok(f) = File::open(p) {
+        let _ = f.set_modified(system_time(t));
+    }
+    #[cfg(not(unix))]
+    let _ = (p, t);
 }
 
 fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
@@ -275,7 +327,7 @@ mod tests {
     }
 
     fn archive(entries: &[(u8, &str, &[u8])]) -> Vec<u8> {
-        let mut v = MAGIC.to_vec();
+        let mut v = MAGIC_V1.to_vec(); // eski biçim: v1 hâlâ okunmalı
         for (t, p, c) in entries {
             v.push(*t);
             v.extend_from_slice(&(p.len() as u16).to_be_bytes());
@@ -298,6 +350,12 @@ mod tests {
         std::fs::write(src.join("kök.txt"), b"root").unwrap();
         std::fs::write(src.join("a/b/big.bin"), vec![7u8; 200_000]).unwrap();
         std::fs::write(src.join("a/zero"), b"").unwrap();
+        let old = system_time(1_000_000_000); // 2001-09-09
+        let f = std::fs::OpenOptions::new().write(true).open(src.join("kök.txt")).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+        #[cfg(unix)]
+        File::open(src.join("a")).unwrap().set_modified(system_time(-86_400)).unwrap();
         let mut ar = Vec::new();
         DirReader::new(&src).unwrap().read_to_end(&mut ar).unwrap();
         let dst = tmp("dst");
@@ -306,6 +364,10 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("a/b/big.bin")).unwrap(), vec![7u8; 200_000]);
         assert!(std::fs::read(dst.join("a/zero")).unwrap().is_empty());
         assert!(dst.join("empty").is_dir());
+        let mt = |p: &str| mtime_of(&std::fs::metadata(dst.join(p)).unwrap());
+        assert_eq!(mt("kök.txt"), 1_000_000_000);
+        #[cfg(unix)]
+        assert_eq!(mt("a"), -86_400); // klasör, içine dosya yazıldıktan sonra da korunur
         // Hedef zaten varsa üzerine yazılmaz.
         assert!(extract(&ar[..], &dst).is_err());
         let _ = std::fs::remove_dir_all(&src);

@@ -1,5 +1,5 @@
 //! Kaotik CLI: encrypt, decrypt, verify + advanced security modes.
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use kaotik::{
     decrypt_aes, decrypt_kyber, encrypt_aes, encrypt_kaotik, encrypt_kyber,
     verify_file,
@@ -447,8 +447,6 @@ enum Commands {
         #[arg(long = "pub")]
         public: String,
     },
-    /// Dosyanın ne olduğunu gösterir (biçim, sürüm, alıcı sayısı, anahtar kartı, son kullanma…).
-    /// Hiçbir şey çözmez, parola/anahtar istemez.
     /// Zaman kilidi: dosya ancak yaklaşık bu kadar **sıralı** hesaplamadan sonra açılır (ör. 30m, 24h,
     /// 7d). Süre bu bilgisayarın hızıyla ölçülür; daha hızlı donanım (≤ ~10×) daha erken açabilir.
     TimelockLock {
@@ -469,6 +467,24 @@ enum Commands {
         /// İlerleme dosyası (varsayılan: <girdi>.progress).
         #[arg(long)]
         checkpoint: Option<String>,
+    },
+    /// Kabuk tamamlama betiği yazar (stdout). Örn: `kaotik completions bash > /etc/bash_completion.d/kaotik`.
+    Completions {
+        shell: clap_complete::Shell,
+    },
+    /// Man sayfalarını (kaotik.1 ve her alt komut için kaotik-<komut>.1) klasöre yazar.
+    Man {
+        #[arg(long, default_value = ".")]
+        dir: String,
+    },
+    /// Bir açık anahtarın (veya imza anahtarının) parmak izini gösterir: onaltılık, 12 kelime ve
+    /// isteğe bağlı QR. Karşı tarafla telefonda ya da yüz yüze karşılaştırmak için.
+    Fingerprint {
+        /// Açık anahtar kartı (.pub) veya imza açık anahtarı.
+        file: String,
+        /// Terminale QR kodu da çiz (telefon kamerasıyla okunur).
+        #[arg(long)]
+        qr: bool,
     },
     /// Onarım verisi üretir (<dosya>.krep): disk bozulmasında dosyayı geri kurmak için Reed–Solomon.
     RepairCreate {
@@ -499,6 +515,8 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Dosyanın ne olduğunu gösterir (biçim, sürüm, alıcı sayısı, anahtar kartı, son kullanma…).
+    /// Hiçbir şey çözmez, parola/anahtar istemez.
     Info {
         input: String,
     },
@@ -657,7 +675,16 @@ fn write_public_card(km: &kaotik::keyfile::KeyMaterial, pub_path: &str) -> kaoti
     if km.expires_days() != 0 {
         eprintln!("Expires: {}", format_day(km.expires_days()));
     }
-    println!("Fingerprint: {}", kaotik::keyfile::PublicCard::parse(&card)?.fingerprint());
+    print_fingerprint(&kaotik::keyfile::PublicCard::parse(&card)?.fingerprint(), false)
+}
+
+/// Parmak izini onaltılık + 12 kelime (+ istenirse terminal QR) olarak yazar.
+fn print_fingerprint(fp: &str, qr: bool) -> kaotik::Result<()> {
+    println!("Fingerprint: {fp}");
+    println!("Words:       {}", kaotik::paper::fingerprint_words(fp)?);
+    if qr {
+        print!("{}", kaotik::qr::Qr::encode(fp.as_bytes())?.to_terminal());
+    }
     Ok(())
 }
 
@@ -745,6 +772,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             let card = kaotik::keyfile::PublicCard::parse(&std::fs::read(path)?)?;
             say(&format!("public key card v{ver} (X25519 + ML-KEM-1024)"));
             println!("  fingerprint: {}", card.fingerprint());
+            println!("  words: {}", kaotik::paper::fingerprint_words(&card.fingerprint())?);
             match card.expires_days {
                 0 => println!("  expires: never"),
                 d if card.is_expired(kaotik::keyfile::today_days()) => println!("  expires: {} (EXPIRED)", format_day(d)),
@@ -766,6 +794,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             let vk = kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(path)?)?;
             say("signing public key (Ed25519 + ML-DSA-87 + SLH-DSA)");
             println!("  fingerprint: {}", vk.fingerprint());
+            println!("  words: {}", kaotik::paper::fingerprint_words(&vk.fingerprint())?);
         }
         b"KSGS" => say("SECRET signing key — keep private"),
         b"KSIG" => say("detached signature (Ed25519 + ML-DSA-87 + SLH-DSA); check with verify-sig"),
@@ -1124,12 +1153,75 @@ fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
 type Input = (Box<dyn Read + Send>, Option<Vec<u8>>);
 
 /// Girdi: dosya ya da klasör (klasör → şifreli arşiv akışı + üst bilgi).
+/// Büyük dosyalarda (≥ 16 MiB, stderr bir terminalse) stderr'e ilerleme çubuğu çizen okuyucu.
+/// `KAOTIK_NO_PROGRESS` ortam değişkeni kapatır. Konum, okunan/atlanan bayt üzerinden izlenir.
+struct Progress<R> {
+    inner: R,
+    pos: u64,
+    total: u64,
+    start: std::time::Instant,
+    last: std::time::Instant,
+    shown: bool,
+}
+
+impl<R> Progress<R> {
+    fn new(inner: R, total: u64) -> Self {
+        use std::io::IsTerminal;
+        let on = total >= 16 << 20 && io::stderr().is_terminal() && std::env::var_os("KAOTIK_NO_PROGRESS").is_none();
+        let now = std::time::Instant::now();
+        Self { inner, pos: 0, total: if on { total } else { 0 }, start: now, last: now, shown: false }
+    }
+
+    fn draw(&mut self) {
+        if self.total == 0 || self.last.elapsed().as_millis() < 200 {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        let frac = (self.pos as f64 / self.total as f64).min(1.0);
+        let filled = (frac * 30.0) as usize;
+        let mbs = self.pos as f64 / 1048576.0 / self.start.elapsed().as_secs_f64().max(1e-3);
+        eprint!("\r[{}{}] {:5.1}%  {:.0} MiB/s ", "#".repeat(filled), "-".repeat(30 - filled), frac * 100.0, mbs);
+        self.shown = true;
+    }
+}
+
+impl<R> Drop for Progress<R> {
+    fn drop(&mut self) {
+        if self.shown {
+            eprint!("\r{}\r", " ".repeat(60));
+        }
+    }
+}
+
+impl<R: Read> Read for Progress<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos += n as u64;
+        self.draw();
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Progress<R> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.pos = self.inner.seek(to)?;
+        Ok(self.pos)
+    }
+}
+
+/// Dosyayı ilerleme göstergesiyle açar.
+fn open_with_progress(path: &str) -> kaotik::Result<Progress<File>> {
+    let f = File::open(path)?;
+    let len = f.metadata()?.len();
+    Ok(Progress::new(f, len))
+}
+
 fn open_input(path: &str) -> kaotik::Result<Input> {
     if path != "-" && std::path::Path::new(path).is_dir() {
         let r = kaotik::archive::DirReader::new(std::path::Path::new(path))?;
         return Ok((Box::new(io::BufReader::with_capacity(1 << 20, r)), Some(kaotik::archive::DIR_META.to_vec())));
     }
-    let f: Box<dyn Read + Send> = if path == "-" { Box::new(io::stdin()) } else { Box::new(File::open(path)?) };
+    let f: Box<dyn Read + Send> = if path == "-" { Box::new(io::stdin()) } else { Box::new(open_with_progress(path)?) };
     Ok((Box::new(io::BufReader::with_capacity(1 << 20, f)), None))
 }
 
@@ -1459,6 +1551,8 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 // Etiketli KAOS ya da etiketsiz (v12 gizli) dosya: ikisi de akışla çözülür.
                 let is_plain = got && (&magic == kaotik::format::MAGIC || !is_layer_magic(&magic));
                 f.seek(io::SeekFrom::Start(0))?;
+                let len = f.metadata()?.len();
+                let f = Progress::new(f, len);
                 if is_plain {
                     let result = (|| -> kaotik::Result<()> {
                         let reader = io::BufReader::with_capacity(1 << 20, f);
@@ -1854,8 +1948,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let km = load_shares(&shares)?;
             create_new_private(&output)?.write_all(&km.to_bytes())?;
             eprintln!("Secret key: {output}");
-            println!("Fingerprint: {}", kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint());
-            Ok(())
+            print_fingerprint(&kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint(), false)
         }
         Commands::Revoke { key, keyring, shares, output } => {
             let km = select_key_material(key, keyring, &shares)?;
@@ -2014,7 +2107,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 Some(p) => Some(kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)?),
                 None => None,
             };
-            let reader = io::BufReader::new(File::open(&input)?);
+            let reader = io::BufReader::with_capacity(1 << 20, open_with_progress(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
             let info = kaotik::keyfile::open_with(&keys, &part_refs, reader, &mut w)?;
@@ -2053,8 +2146,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let vk = sk.verifying_key();
             std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_path)?.write_all(&vk.to_bytes())?;
             eprintln!("Signing key: {key_path} (keep it private)\nPublic key: {pub_path} (publish this)");
-            println!("Fingerprint: {}", vk.fingerprint());
-            Ok(())
+            print_fingerprint(&vk.fingerprint(), false)
         }
         Commands::Sign { input, key, output } => {
             let raw = kaotik::memlock::Locked::read_file(&key)?;
@@ -2078,6 +2170,24 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
         }
         Commands::Info { input } => print_info(&input),
         Commands::RepairCreate { input, percent, output } => make_repair(&input, percent, output),
+        Commands::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "kaotik", &mut io::stdout());
+            Ok(())
+        }
+        Commands::Man { dir } => {
+            std::fs::create_dir_all(&dir)?;
+            clap_mangen::generate_to(Cli::command(), &dir)?;
+            eprintln!("Man pages written to {dir} (view: man {dir}/kaotik.1)");
+            Ok(())
+        }
+        Commands::Fingerprint { file, qr } => {
+            let raw = std::fs::read(&file)?;
+            let fp = match raw.get(..4) {
+                Some(b"KSGP") => kaotik::signfile::VerifyingKey::from_bytes(&raw)?.fingerprint(),
+                _ => kaotik::keyfile::PublicCard::parse(&raw)?.fingerprint(),
+            };
+            print_fingerprint(&fp, qr)
+        }
         Commands::TimelockLock { input, output, duration } => {
             let secs = parse_duration(&duration)?;
             eprintln!("Measuring this computer's speed...");

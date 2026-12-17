@@ -1,0 +1,382 @@
+//! Küçük QR kodlayıcı (ISO/IEC 18004): bayt modu, hata düzeltme seviyesi **M**, sürüm 1–6
+//! (en çok 106 bayt). Parmak izini telefonla karşılaştırmak için terminale çizilir; bağımlılık yok.
+//!
+//! Adımlar: veri bitleri → Reed–Solomon (GF(2^8), 0x11D) blokları → iç içe dizme → sabit desenler
+//! (bulucu, zamanlama, hizalama) → zikzak yerleşim → 8 maskeden ceza puanı en düşük olanı →
+//! biçim bilgisi (BCH(15,5)).
+use crate::error::{Error, Result};
+
+/// Sürüm 1..=6 için M seviyesinde blok başına RS bayt sayısı ve blok sayısı.
+const ECC_PER_BLOCK: [usize; 6] = [10, 16, 26, 18, 24, 16];
+const BLOCKS: [usize; 6] = [1, 1, 1, 2, 2, 4];
+
+/// Kare QR matrisi; `true` = koyu modül.
+pub struct Qr {
+    pub size: usize,
+    modules: Vec<bool>,
+    function: Vec<bool>,
+}
+
+fn gf_mul(x: u8, y: u8) -> u8 {
+    let mut z: u16 = 0;
+    for i in (0..8).rev() {
+        z = (z << 1) ^ ((z >> 7) * 0x11D);
+        z ^= ((y as u16 >> i) & 1) * x as u16;
+    }
+    z as u8
+}
+
+fn rs_divisor(n: usize) -> Vec<u8> {
+    let mut d = vec![0u8; n];
+    d[n - 1] = 1;
+    let mut root = 1u8;
+    for _ in 0..n {
+        for j in 0..n {
+            d[j] = gf_mul(d[j], root);
+            if j + 1 < n {
+                d[j] ^= d[j + 1];
+            }
+        }
+        root = gf_mul(root, 2);
+    }
+    d
+}
+
+fn rs_remainder(data: &[u8], div: &[u8]) -> Vec<u8> {
+    let mut r = vec![0u8; div.len()];
+    for &b in data {
+        let f = b ^ r[0];
+        r.remove(0);
+        r.push(0);
+        for (ri, &di) in r.iter_mut().zip(div) {
+            *ri ^= gf_mul(di, f);
+        }
+    }
+    r
+}
+
+/// Sürümdeki veri+RS modülü sayısı (bit).
+fn raw_modules(v: usize) -> usize {
+    let mut r = (16 * v + 128) * v + 64;
+    if v >= 2 {
+        let na = v / 7 + 2;
+        r -= (25 * na - 10) * na - 55;
+    }
+    r
+}
+
+fn data_capacity(v: usize) -> usize {
+    raw_modules(v) / 8 - BLOCKS[v - 1] * ECC_PER_BLOCK[v - 1]
+}
+
+/// ISO 18004 Tablo 10 formülleri, standarttaki yazımıyla.
+#[allow(clippy::manual_is_multiple_of)]
+fn mask_bit(m: u8, x: usize, y: usize) -> bool {
+    match m {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (x / 3 + y / 2) % 2 == 0,
+        5 => x * y % 2 + x * y % 3 == 0,
+        6 => (x * y % 2 + x * y % 3) % 2 == 0,
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+    }
+}
+
+impl Qr {
+    /// En küçük uygun sürümle kodlar; maskeyi ceza puanına göre seçer.
+    pub fn encode(data: &[u8]) -> Result<Self> {
+        Self::encode_with(data, None)
+    }
+
+    /// `mask` verilirse o maske kullanılır (test için).
+    pub fn encode_with(data: &[u8], mask: Option<u8>) -> Result<Self> {
+        let v = (1..=6)
+            .find(|&v| 4 + 8 + data.len() * 8 <= data_capacity(v) * 8)
+            .ok_or_else(|| Error::Format("Too much data for the built-in QR encoder".into()))?;
+        let codewords = Self::codewords(data, v);
+        let size = 17 + 4 * v;
+        let mut q = Qr { size, modules: vec![false; size * size], function: vec![false; size * size] };
+        q.draw_function_patterns(v);
+        q.draw_codewords(&codewords);
+        let m = match mask {
+            Some(m) => m & 7,
+            None => (0..8u8)
+                .min_by_key(|&m| {
+                    q.apply_mask(m);
+                    q.draw_format(m);
+                    let p = q.penalty();
+                    q.apply_mask(m);
+                    p
+                })
+                .unwrap_or(0),
+        };
+        q.apply_mask(m);
+        q.draw_format(m);
+        Ok(q)
+    }
+
+    fn codewords(data: &[u8], v: usize) -> Vec<u8> {
+        let cap = data_capacity(v);
+        let mut bits: Vec<bool> = Vec::with_capacity(cap * 8);
+        let push = |val: u32, n: usize, bits: &mut Vec<bool>| {
+            for i in (0..n).rev() {
+                bits.push((val >> i) & 1 == 1);
+            }
+        };
+        push(0b0100, 4, &mut bits);
+        push(data.len() as u32, 8, &mut bits);
+        for &b in data {
+            push(b as u32, 8, &mut bits);
+        }
+        let term = (cap * 8 - bits.len()).min(4);
+        push(0, term, &mut bits);
+        let pad = (8 - bits.len() % 8) % 8;
+        push(0, pad, &mut bits);
+        let mut bytes: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b as u8)).collect();
+        for p in [0xECu8, 0x11].iter().cycle() {
+            if bytes.len() >= cap {
+                break;
+            }
+            bytes.push(*p);
+        }
+        // Bloklara böl, her bloğa RS ekle, iç içe diz.
+        let nb = BLOCKS[v - 1];
+        let ecc = ECC_PER_BLOCK[v - 1];
+        let raw = raw_modules(v) / 8;
+        let short_len = raw / nb - ecc;
+        let n_short = nb - raw % nb;
+        let div = rs_divisor(ecc);
+        let mut blocks: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(nb);
+        let mut off = 0;
+        for i in 0..nb {
+            let len = short_len + usize::from(i >= n_short);
+            let d = &bytes[off..off + len];
+            off += len;
+            blocks.push((d, rs_remainder(d, &div)));
+        }
+        let mut out = Vec::with_capacity(raw);
+        for i in 0..=short_len {
+            for (d, _) in &blocks {
+                if i < d.len() {
+                    out.push(d[i]);
+                }
+            }
+        }
+        for i in 0..ecc {
+            for (_, e) in &blocks {
+                out.push(e[i]);
+            }
+        }
+        out
+    }
+
+    fn set_fn(&mut self, x: usize, y: usize, dark: bool) {
+        let i = y * self.size + x;
+        self.modules[i] = dark;
+        self.function[i] = true;
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        self.modules[y * self.size + x]
+    }
+
+    fn draw_function_patterns(&mut self, v: usize) {
+        let s = self.size;
+        for i in 0..s {
+            self.set_fn(6, i, i % 2 == 0);
+            self.set_fn(i, 6, i % 2 == 0);
+        }
+        for (cx, cy) in [(3, 3), (s - 4, 3), (3, s - 4)] {
+            for dy in -4i32..=4 {
+                for dx in -4i32..=4 {
+                    let (x, y) = (cx as i32 + dx, cy as i32 + dy);
+                    if (0..s as i32).contains(&x) && (0..s as i32).contains(&y) {
+                        let d = dx.abs().max(dy.abs());
+                        self.set_fn(x as usize, y as usize, d != 2 && d != 4);
+                    }
+                }
+            }
+        }
+        if v >= 2 {
+            let c = s - 7;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    self.set_fn((c as i32 + dx) as usize, (c as i32 + dy) as usize, dx.abs().max(dy.abs()) != 1);
+                }
+            }
+        }
+        self.draw_format(0); // alanı ayır; sonra gerçek maskeyle yazılır
+    }
+
+    fn draw_format(&mut self, mask: u8) {
+        let data = mask as u32; // üst iki bit: hata düzeltme seviyesi M = 00
+        let mut rem = data;
+        for _ in 0..10 {
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+        }
+        let bits = ((data << 10) | rem) ^ 0x5412;
+        let b = |i: usize| (bits >> i) & 1 == 1;
+        let s = self.size;
+        for i in 0..=5 {
+            self.set_fn(8, i, b(i));
+        }
+        self.set_fn(8, 7, b(6));
+        self.set_fn(8, 8, b(7));
+        self.set_fn(7, 8, b(8));
+        for i in 9..15 {
+            self.set_fn(14 - i, 8, b(i));
+        }
+        for i in 0..8 {
+            self.set_fn(s - 1 - i, 8, b(i));
+        }
+        for i in 8..15 {
+            self.set_fn(8, s - 15 + i, b(i));
+        }
+        self.set_fn(8, s - 8, true);
+    }
+
+    fn draw_codewords(&mut self, data: &[u8]) {
+        let s = self.size as i32;
+        let total = data.len() * 8;
+        let mut i = 0usize;
+        let mut right = s - 1;
+        while right >= 1 {
+            if right == 6 {
+                right = 5;
+            }
+            let upward = ((right + 1) & 2) == 0;
+            for vert in 0..s {
+                for j in 0..2 {
+                    let x = (right - j) as usize;
+                    let y = if upward { s - 1 - vert } else { vert } as usize;
+                    let idx = y * self.size + x;
+                    if !self.function[idx] && i < total {
+                        self.modules[idx] = (data[i >> 3] >> (7 - (i & 7))) & 1 == 1;
+                        i += 1;
+                    }
+                }
+            }
+            right -= 2;
+        }
+    }
+
+    fn apply_mask(&mut self, m: u8) {
+        for y in 0..self.size {
+            for x in 0..self.size {
+                let i = y * self.size + x;
+                if !self.function[i] && mask_bit(m, x, y) {
+                    self.modules[i] = !self.modules[i];
+                }
+            }
+        }
+    }
+
+    /// ISO 18004 ceza puanı (N1..N4); yalnızca maske seçimi için.
+    fn penalty(&self) -> u32 {
+        let s = self.size;
+        let mut p = 0u32;
+        let line = |get: &dyn Fn(usize) -> bool, p: &mut u32| {
+            let mut run = 1;
+            for i in 1..s {
+                if get(i) == get(i - 1) {
+                    run += 1;
+                    if run == 5 {
+                        *p += 3;
+                    } else if run > 5 {
+                        *p += 1;
+                    }
+                } else {
+                    run = 1;
+                }
+            }
+            const PAT: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
+            for st in 0..s.saturating_sub(10) {
+                let fwd = (0..11).all(|k| get(st + k) == PAT[k]);
+                let rev = (0..11).all(|k| get(st + k) == PAT[10 - k]);
+                *p += 40 * (fwd as u32 + rev as u32);
+            }
+        };
+        for y in 0..s {
+            line(&|x| self.get(x, y), &mut p);
+        }
+        for x in 0..s {
+            line(&|y| self.get(x, y), &mut p);
+        }
+        for y in 0..s - 1 {
+            for x in 0..s - 1 {
+                let c = self.get(x, y);
+                if c == self.get(x + 1, y) && c == self.get(x, y + 1) && c == self.get(x + 1, y + 1) {
+                    p += 3;
+                }
+            }
+        }
+        let dark = self.modules.iter().filter(|&&d| d).count() as i64;
+        let total = (s * s) as i64;
+        p += 10 * ((dark * 20 - total * 10).unsigned_abs() as u32 / total as u32);
+        p
+    }
+
+    /// Terminal çizimi: yarım bloklarla (iki satır bir karakter), 4 modül sessiz bölge.
+    /// Açık modüller dolu çizilir (koyu arka planlı terminalde telefon doğru okur).
+    pub fn to_terminal(&self) -> String {
+        let q = 4i32;
+        let n = self.size as i32 + 2 * q;
+        let light = |x: i32, y: i32| {
+            let (mx, my) = (x - q, y - q);
+            !(0..self.size as i32).contains(&mx)
+                || !(0..self.size as i32).contains(&my)
+                || !self.get(mx as usize, my as usize)
+        };
+        let mut out = String::new();
+        for y in (0..n).step_by(2) {
+            for x in 0..n {
+                let top = light(x, y);
+                let bot = y + 1 >= n || light(x, y + 1);
+                out.push(match (top, bot) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                });
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacities_match_the_standard() {
+        // ISO 18004 Tablo 7, seviye M, veri kod sözcüğü sayısı.
+        let want = [16, 28, 44, 64, 86, 108];
+        for v in 1..=6 {
+            assert_eq!(data_capacity(v), want[v - 1], "v{v}");
+        }
+    }
+
+    #[test]
+    fn rs_matches_known_vector() {
+        // Standardın Ek I örneği ("01234567", 1-M): veri ve beklenen 10 RS baytı.
+        let data = [0x10, 0x20, 0x0C, 0x56, 0x61, 0x80, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11];
+        let ecc = rs_remainder(&data, &rs_divisor(10));
+        assert_eq!(ecc, [0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55]);
+    }
+
+    #[test]
+    fn fingerprint_fits_and_renders() {
+        let fp = b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789";
+        let q = Qr::encode(fp).unwrap();
+        assert_eq!(q.size, 29); // sürüm 3
+        // Bulucu desenin köşesi koyu, ayıracı açık.
+        assert!(q.get(0, 0) && !q.get(7, 0) && q.get(6, 6));
+        assert!(q.to_terminal().lines().count() > 10);
+        assert!(Qr::encode(&[0u8; 107]).is_err());
+    }
+}
+

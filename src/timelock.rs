@@ -421,9 +421,14 @@ impl Solver {
         if t != self.t || done > t || cp[21..21 + nl] != self.n_be[..] {
             return false;
         }
+        let mut x = from_be(&cp[21 + nl..]);
+        x.resize(self.mont.n, 0);
+        // Montgomery çarpımı x < N varsayar; bozuk/kurcalanmış kontrol noktasını reddet.
+        if cmp(&x, &self.mont.m) != std::cmp::Ordering::Less {
+            return false;
+        }
         self.done = done;
-        self.x = from_be(&cp[21 + nl..]);
-        self.x.resize(self.mont.n, 0);
+        self.x = x;
         true
     }
 

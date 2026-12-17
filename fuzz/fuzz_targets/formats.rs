@@ -13,7 +13,7 @@ fn key() -> &'static HybridKemSecretKey {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let sel = data.first().copied().unwrap_or(0) % 7;
+    let sel = data.first().copied().unwrap_or(0) % 8;
     let body = data.get(1..).unwrap_or(&[]);
     match sel {
         // Çerçeve okuyucu: yapı kuralları, imza ayrıştırma, dolgu sınırları.
@@ -54,6 +54,16 @@ fuzz_target!(|data: &[u8]| {
         5 => {
             let _ = kaotik::repair::check(body, std::io::Cursor::new(body));
             let _ = kaotik::repair::repair(std::io::Cursor::new(body), std::io::Cursor::new(body), std::io::sink());
+        }
+        // Zaman kilidi başlığı + kontrol noktası: sahte N, taşan x → reddedilir, panik yok.
+        6 => {
+            let mut r = body;
+            if let Ok((t, n)) = kaotik::timelock::read_header(&mut r) {
+                let mut s = kaotik::timelock::Solver::new(&n, t);
+                let _ = s.resume(r);
+                s.step(2);
+                let _ = s.checkpoint();
+            }
         }
         // Etiketsiz v4 dosya / eşik parçası: rastgele veri asla açılmaz.
         _ => {
