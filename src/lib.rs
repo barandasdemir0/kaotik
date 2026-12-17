@@ -3,6 +3,7 @@
 //! Modlar: **kaotik** (parola + kaotik katman + AES), **aes** (sadece AES-256-GCM, streaming),
 //! **kyber** (NIST ML-KEM Kyber-768 + parola ile korunan anahtar dosyası).
 
+pub mod archive;
 mod cascade;
 pub mod chaotic;
 pub mod crypto;

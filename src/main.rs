@@ -606,6 +606,51 @@ impl AtomicOutput {
     }
 }
 
+impl AtomicOutput {
+    /// Çıktı bir klasör arşiviyse (doğrulanmış üst bilgi) geçici dosyadan klasöre açar; değilse
+    /// normal `commit`. Açma, şifre çözme ve tüm doğrulamalar **bittikten sonra** yapılır.
+    fn commit_maybe_dir(self, f: io::BufWriter<File>, meta: Option<&[u8]>) -> kaotik::Result<()> {
+        if meta != Some(kaotik::archive::DIR_META) {
+            return Ok(self.commit(f)?);
+        }
+        let f = f.into_inner().map_err(|e| e.into_error())?;
+        drop(f);
+        let target = self.target.to_string_lossy().into_owned();
+        extract_dir_to(io::BufReader::new(File::open(&self.tmp)?), &target)
+        // `self` düşerken düz metin arşiv (geçici dosya) silinir.
+    }
+}
+
+/// Arşivi önce gizli bir ara klasöre açar, başarıda hedef ada taşır (yarım klasör bırakmaz).
+fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
+    let t = std::path::Path::new(target);
+    if t.exists() {
+        return Err(kaotik::Error::Format(format!("{target} already exists; refusing to overwrite")));
+    }
+    let dir = t.parent().filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let name = t.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut rnd = [0u8; 8];
+    kaotik::crypto::random_bytes(&mut rnd)?;
+    let staging = dir.join(format!(".{name}.{}.kaotik-dir", u64::from_le_bytes(rnd)));
+    let (dirs, files) = kaotik::archive::extract(r, &staging)?;
+    if let Err(e) = std::fs::rename(&staging, t) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+    eprintln!("Folder restored: {target} ({files} files, {dirs} folders)");
+    Ok(())
+}
+
+/// Girdi: dosya ya da klasör (klasör → şifreli arşiv akışı + üst bilgi).
+fn open_input(path: &str) -> kaotik::Result<(Box<dyn Read + Send>, Option<Vec<u8>>)> {
+    if path != "-" && std::path::Path::new(path).is_dir() {
+        let r = kaotik::archive::DirReader::new(std::path::Path::new(path))?;
+        return Ok((Box::new(io::BufReader::with_capacity(1 << 20, r)), Some(kaotik::archive::DIR_META.to_vec())));
+    }
+    let f: Box<dyn Read + Send> = if path == "-" { Box::new(io::stdin()) } else { Box::new(File::open(path)?) };
+    Ok((Box::new(io::BufReader::with_capacity(1 << 20, f)), None))
+}
+
 impl Drop for AtomicOutput {
     fn drop(&mut self) {
         if !self.done {
@@ -699,7 +744,11 @@ fn run() -> kaotik::Result<()> {
                 Some(p) => Some(load_signing_key(p)?),
                 None => None,
             };
-            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, ..Default::default() };
+            let (mut input_reader, meta) = open_input(&input)?;
+            if meta.is_some() && mode.to_lowercase() != "kaotik" {
+                return Err(kaotik::Error::Format("Folders can be encrypted in kaotik mode (or with seal)".into()));
+            }
+            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, meta: meta.clone(), ctx: Vec::new() };
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
@@ -719,17 +768,12 @@ fn run() -> kaotik::Result<()> {
                 mutation_seed.as_ref(),
             );
 
-            let mut input_reader: Box<dyn Read> = if input == "-" {
-                Box::new(io::stdin())
-            } else {
-                Box::new(File::open(&input)?)
-            };
 
             // Hızlı yol: ek katman yoksa dosyadan dosyaya akış (sabit bellek, atomik çıktı).
             let has_layers = quantum_canary || entropy_poison || polymorphic || not_after_unix.is_some();
             if !has_layers && output != "-" {
                 let result = (|| -> kaotik::Result<()> {
-                    let reader = io::BufReader::with_capacity(1 << 20, input_reader);
+                    let reader = input_reader;
                     let (guard, f) = AtomicOutput::create(&output)?;
                     let mut w = io::BufWriter::with_capacity(1 << 20, f);
                     match mode.to_lowercase().as_str() {
@@ -860,6 +904,8 @@ fn run() -> kaotik::Result<()> {
                             "kaotik" => {
                                 let info = kaotik::decrypt_kaotik_full(reader, &mut w, &ctx_pwd)?;
                                 check_frame_sender(info.as_ref(), expected.as_ref())?;
+                                let meta = info.and_then(|i| i.meta);
+                                return guard.commit_maybe_dir(w, meta.as_deref());
                             }
                             "aes" => decrypt_aes(reader, &mut w, &ctx_pwd)?,
                             "kyber" => {
@@ -884,7 +930,7 @@ fn run() -> kaotik::Result<()> {
                 File::open(&input)?.read_to_end(&mut input_blob)?;
             }
 
-            let result = (|| -> kaotik::Result<Vec<u8>> {
+            let result = (|| -> kaotik::Result<Option<Vec<u8>>> {
                 // Kopya yalnızca honey için gerekir (hata durumunda sahte içerik özgün veriden üretilir).
                 let mut outer = if honey { input_blob.clone() } else { std::mem::take(&mut input_blob) };
                 if polymorphic {
@@ -909,6 +955,13 @@ fn run() -> kaotik::Result<()> {
                     "kaotik" => {
                         let info = kaotik::decrypt_kaotik_full(&mut reader, &mut out_buf, &ctx_pwd)?;
                         check_frame_sender(info.as_ref(), expected.as_ref())?;
+                        if info.and_then(|i| i.meta).as_deref() == Some(kaotik::archive::DIR_META) {
+                            if output == "-" {
+                                return Err(kaotik::Error::Format("This file holds a folder; give -o <folder>".into()));
+                            }
+                            extract_dir_to(&out_buf[..], &output)?;
+                            return Ok(None);
+                        }
                     }
                     "aes" => decrypt_aes(&mut reader, &mut out_buf, &ctx_pwd)?,
                     "kyber" => {
@@ -922,11 +975,16 @@ fn run() -> kaotik::Result<()> {
                         ));
                     }
                 }
-                Ok(out_buf)
+                Ok(Some(out_buf))
             })();
 
             let final_output = Zeroizing::new(match result {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    pwd.zeroize();
+                    ctx_pwd.zeroize();
+                    return Ok(());
+                }
                 Err(_) if honey => cli_ext::generate_honey_decoy(&input_blob, &ctx_pwd, &mode),
                 Err(e) => {
                     pwd.zeroize();
@@ -1210,10 +1268,10 @@ fn run() -> kaotik::Result<()> {
                 Some(p) => Some(load_signing_key(&p)?),
                 None => None,
             };
-            let reader = io::BufReader::new(File::open(&input)?);
+            let (reader, meta) = open_input(&input)?;
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta: None };
+            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta };
             kaotik::keyfile::seal_with(&pks, opts, reader, &mut w)?;
             guard.commit(w)?;
             if let Some(sk) = &signer {
@@ -1232,7 +1290,7 @@ fn run() -> kaotik::Result<()> {
             let mut w = io::BufWriter::new(f);
             let info = kaotik::keyfile::open_full(&sk, reader, &mut w)?;
             check_sender(&info, expected.as_ref())?;
-            guard.commit(w)?;
+            guard.commit_maybe_dir(w, info.meta.as_deref())?;
             Ok(())
         }
         Commands::Rekey { input, output, key, keyring, shares, to } => {

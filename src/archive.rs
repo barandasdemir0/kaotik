@@ -1,0 +1,352 @@
+//! Klasör şifreleme için basit, akışlı arşiv. **Dosya adları, klasör yapısı ve dosya boyutları
+//! şifrenin içindedir**: dışarıdan yalnızca toplam (PADMÉ ile yuvarlanmış) boyut görünür.
+//!
+//! Biçim: `"KDIR" || 1 || kayıt* || 0`. Kayıt: `tür(1: klasör, 2: dosya) || yol_uz(u16 BE) || yol
+//! || izin(u32 BE) || [dosyada: boyut(u64 BE) || içerik]`. Yol `/` ayraçlı, göreli, UTF-8'dir.
+//!
+//! Açarken (bkz. [`extract`]) kötü niyetli arşive karşı: mutlak yol, `..`, `.`, boş bileşen, `\`,
+//! `:`, NUL, aynı yolun iki kez yazılması reddedilir; sembolik bağ hiç oluşturulmaz; izinlerden
+//! setuid/setgid/sticky bitleri atılır. Hedef klasör önceden var olmamalıdır.
+use crate::error::{Error, Result};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Çerçeve katmanındaki üst bilgi: "içerik bir klasör arşividir".
+pub const DIR_META: &[u8] = b"kaotik-dir-v1";
+const MAGIC: &[u8; 5] = b"KDIR\x01";
+const TAG_END: u8 = 0;
+const TAG_DIR: u8 = 1;
+const TAG_FILE: u8 = 2;
+const MAX_PATH: usize = 4096;
+const MAX_COMPONENT: usize = 255;
+
+struct Entry {
+    rel: String,
+    abs: PathBuf,
+    is_dir: bool,
+    mode: u32,
+    size: u64,
+}
+
+fn mode_of(md: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        if md.is_dir() {
+            0o755
+        } else if md.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+fn walk(root: &Path, rel: &str, out: &mut Vec<Entry>) -> Result<()> {
+    let mut items: Vec<_> = std::fs::read_dir(root.join(rel))?.collect::<io::Result<_>>()?;
+    items.sort_by_key(|e| e.file_name());
+    for it in items {
+        let name = it
+            .file_name()
+            .into_string()
+            .map_err(|n| Error::Format(format!("File name is not UTF-8: {}", n.to_string_lossy())))?;
+        let rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        if safe_rel_path(&rel).is_none() {
+            return Err(Error::Format(format!("Unsupported file name: {rel}")));
+        }
+        let md = std::fs::symlink_metadata(it.path())?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            out.push(Entry { rel: rel.clone(), abs: it.path(), is_dir: true, mode: mode_of(&md), size: 0 });
+            walk(root, &rel, out)?;
+        } else if ft.is_file() {
+            out.push(Entry { rel, abs: it.path(), is_dir: false, mode: mode_of(&md), size: md.len() });
+        } else {
+            // Sembolik bağlar ve özel dosyalar: sessizce atlamak veri kaybı olur, izlemek klasör
+            // dışına çıkabilir → açıkça reddet.
+            return Err(Error::Format(format!("Symlinks and special files are not supported: {rel}")));
+        }
+    }
+    Ok(())
+}
+
+/// Klasörü arşiv akışı olarak okuyan `Read` (dosyalar sırayla, sabit bellekle okunur).
+pub struct DirReader {
+    entries: std::vec::IntoIter<Entry>,
+    buf: Vec<u8>,
+    pos: usize,
+    file: Option<(File, u64, String)>,
+    finished: bool,
+}
+
+impl DirReader {
+    pub fn new(root: &Path) -> Result<Self> {
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err(Error::Format("Not a directory".into()));
+        }
+        let mut entries = Vec::new();
+        walk(root, "", &mut entries)?;
+        Ok(Self { entries: entries.into_iter(), buf: MAGIC.to_vec(), pos: 0, file: None, finished: false })
+    }
+
+    /// Sonraki kaydın başlığını `buf`'a koyar.
+    fn next_header(&mut self) -> io::Result<()> {
+        self.buf.clear();
+        self.pos = 0;
+        match self.entries.next() {
+            None => {
+                self.buf.push(TAG_END);
+                self.finished = true;
+            }
+            Some(e) => {
+                self.buf.push(if e.is_dir { TAG_DIR } else { TAG_FILE });
+                self.buf.extend_from_slice(&(e.rel.len() as u16).to_be_bytes());
+                self.buf.extend_from_slice(e.rel.as_bytes());
+                self.buf.extend_from_slice(&e.mode.to_be_bytes());
+                if !e.is_dir {
+                    self.buf.extend_from_slice(&e.size.to_be_bytes());
+                    self.file = Some((File::open(&e.abs)?, e.size, e.rel));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for DirReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.pos < self.buf.len() {
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if let Some((f, left, rel)) = &mut self.file {
+                if *left == 0 {
+                    self.file = None;
+                    continue;
+                }
+                let want = out.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+                let n = f.read(&mut out[..want])?;
+                if n == 0 {
+                    // Dosya okunurken küçüldü: arşiv tutarsız olurdu.
+                    return Err(io::Error::other(format!("File changed while reading: {rel}")));
+                }
+                *left -= n as u64;
+                return Ok(n);
+            }
+            if self.finished {
+                return Ok(0);
+            }
+            self.next_header()?;
+        }
+    }
+}
+
+/// Arşivdeki yolu güvenli bir göreli yola çevirir; tehlikeli her biçimde `None`.
+pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
+    if p.is_empty() || p.len() > MAX_PATH {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in p.split('/') {
+        let bad = c.is_empty()
+            || c == "."
+            || c == ".."
+            || c.len() > MAX_COMPONENT
+            || c.contains(['\\', ':', '\0'])
+            || c.chars().any(|ch| ch.is_control());
+        if bad {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Arşivi `dest` klasörüne açar (`dest` var olmamalı). Dönen değer: (klasör, dosya) sayısı.
+/// Hata olursa yarım açılmış `dest` silinir.
+pub fn extract<R: Read>(r: R, dest: &Path) -> Result<(u64, u64)> {
+    let existed = dest.exists();
+    let res = extract_inner(r, dest);
+    if res.is_err() && !existed {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    res
+}
+
+fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
+    let bad = |m: &str| Error::Format(format!("Invalid folder archive: {m}"));
+    let mut magic = [0u8; 5];
+    r.read_exact(&mut magic).map_err(|_| bad("header"))?;
+    if &magic != MAGIC {
+        return Err(bad("header"));
+    }
+    std::fs::create_dir(dest)?;
+    let (mut dirs, mut files) = (0u64, 0u64);
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let mut tag = [0u8; 1];
+        r.read_exact(&mut tag).map_err(|_| bad("truncated"))?;
+        if tag[0] == TAG_END {
+            break;
+        }
+        if tag[0] != TAG_DIR && tag[0] != TAG_FILE {
+            return Err(bad("unknown entry"));
+        }
+        let mut l = [0u8; 2];
+        r.read_exact(&mut l).map_err(|_| bad("truncated"))?;
+        let mut name = vec![0u8; u16::from_be_bytes(l) as usize];
+        r.read_exact(&mut name).map_err(|_| bad("truncated"))?;
+        let name = String::from_utf8(name).map_err(|_| bad("path is not UTF-8"))?;
+        let rel = safe_rel_path(&name).ok_or_else(|| bad(&format!("unsafe path {name:?}")))?;
+        let mut m = [0u8; 4];
+        r.read_exact(&mut m).map_err(|_| bad("truncated"))?;
+        let mode = u32::from_be_bytes(m) & 0o777;
+        let path = dest.join(&rel);
+        // Üst klasör arşivde önceden oluşturulmuş olmalı (dest içinde, bizim oluşturduğumuz;
+        // sembolik bağ oluşturulmadığından dışarı çıkılamaz).
+        let parent_ok = rel.parent().is_none_or(|p| p.as_os_str().is_empty() || dest.join(p).is_dir());
+        if !parent_ok {
+            return Err(bad(&format!("missing parent folder for {name:?}")));
+        }
+        if tag[0] == TAG_DIR {
+            std::fs::create_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
+            set_mode(&path, mode | 0o700)?;
+            dirs += 1;
+            continue;
+        }
+        let mut s = [0u8; 8];
+        r.read_exact(&mut s).map_err(|_| bad("truncated"))?;
+        let mut left = u64::from_be_bytes(s);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|_| bad(&format!("duplicate or invalid file {name:?}")))?;
+        while left > 0 {
+            let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            r.read_exact(&mut buf[..n]).map_err(|_| bad("truncated"))?;
+            f.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        drop(f);
+        set_mode(&path, mode)?;
+        files += 1;
+    }
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)? != 0 {
+        return Err(bad("trailing data"));
+    }
+    Ok((dirs, files))
+}
+
+fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        if mode & 0o200 == 0 {
+            let mut perm = std::fs::metadata(p)?.permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(p, perm)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let mut r = [0u8; 8];
+        crate::crypto::random_bytes(&mut r).unwrap();
+        std::env::temp_dir().join(format!("kaotik-{name}-{}", u64::from_le_bytes(r)))
+    }
+
+    fn archive(entries: &[(u8, &str, &[u8])]) -> Vec<u8> {
+        let mut v = MAGIC.to_vec();
+        for (t, p, c) in entries {
+            v.push(*t);
+            v.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            v.extend_from_slice(p.as_bytes());
+            v.extend_from_slice(&0o644u32.to_be_bytes());
+            if *t == TAG_FILE {
+                v.extend_from_slice(&(c.len() as u64).to_be_bytes());
+                v.extend_from_slice(c);
+            }
+        }
+        v.push(TAG_END);
+        v
+    }
+
+    #[test]
+    fn roundtrip_tree() {
+        let src = tmp("src");
+        std::fs::create_dir_all(src.join("a/b")).unwrap();
+        std::fs::create_dir(src.join("empty")).unwrap();
+        std::fs::write(src.join("kök.txt"), b"root").unwrap();
+        std::fs::write(src.join("a/b/big.bin"), vec![7u8; 200_000]).unwrap();
+        std::fs::write(src.join("a/zero"), b"").unwrap();
+        let mut ar = Vec::new();
+        DirReader::new(&src).unwrap().read_to_end(&mut ar).unwrap();
+        let dst = tmp("dst");
+        assert_eq!(extract(&ar[..], &dst).unwrap(), (3, 3));
+        assert_eq!(std::fs::read(dst.join("kök.txt")).unwrap(), b"root");
+        assert_eq!(std::fs::read(dst.join("a/b/big.bin")).unwrap(), vec![7u8; 200_000]);
+        assert!(std::fs::read(dst.join("a/zero")).unwrap().is_empty());
+        assert!(dst.join("empty").is_dir());
+        // Hedef zaten varsa üzerine yazılmaz.
+        assert!(extract(&ar[..], &dst).is_err());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn rejects_malicious_archives() {
+        let evil: &[&[(u8, &str, &[u8])]] = &[
+            &[(TAG_FILE, "../escape", b"x")],
+            &[(TAG_FILE, "/etc/passwd", b"x")],
+            &[(TAG_DIR, "a", b""), (TAG_FILE, "a/../../x", b"x")],
+            &[(TAG_FILE, "a\\..\\x", b"x")],
+            &[(TAG_FILE, "C:x", b"x")],
+            &[(TAG_FILE, "./x", b"x")],
+            &[(TAG_FILE, "x//y", b"x")],
+            &[(TAG_FILE, "x", b"1"), (TAG_FILE, "x", b"2")],
+            &[(TAG_FILE, "nodir/x", b"x")],
+            &[(TAG_FILE, "", b"x")],
+        ];
+        for (i, e) in evil.iter().enumerate() {
+            let dst = tmp("evil");
+            assert!(extract(&archive(e)[..], &dst).is_err(), "case {i}");
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+        // Kesik ve fazlalıklı arşiv.
+        let good = archive(&[(TAG_FILE, "ok", b"data")]);
+        for bad in [&good[..good.len() - 1], &[&good[..], b"z"].concat()[..]] {
+            let dst = tmp("trunc");
+            assert!(extract(bad, &dst).is_err());
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused_when_packing() {
+        let src = tmp("link");
+        std::fs::create_dir(&src).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("l")).unwrap();
+        assert!(DirReader::new(&src).is_err());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
