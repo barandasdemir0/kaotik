@@ -88,6 +88,10 @@ enum Commands {
         /// Bozulmaya karşı onarım verisi de yaz (<çıktı>.krep; yüzde, ör. 5). `kaotik repair-fix` ile onarılır.
         #[arg(long)]
         repair: Option<u8>,
+        /// Boyut sınıfı: `pow2` (sonraki ikinin kuvveti, en az 64 KiB) ya da sabit boyut (ör. 16M):
+        /// aynı sınıftaki dosyalar aynı boyda görünür. PADMÉ'nin (~%12) yerine geçer.
+        #[arg(long)]
+        size_class: Option<String>,
     },
     /// Çöz: --input, --output, --password, --mode; kyber için --key-file
     Decrypt {
@@ -323,6 +327,10 @@ enum Commands {
         /// Bozulmaya karşı onarım verisi de yaz (<çıktı>.krep; yüzde, ör. 5). `kaotik repair-fix` ile onarılır.
         #[arg(long)]
         repair: Option<u8>,
+        /// Boyut sınıfı: `pow2` (sonraki ikinin kuvveti, en az 64 KiB) ya da sabit boyut (ör. 16M):
+        /// aynı sınıftaki dosyalar aynı boyda görünür. PADMÉ'nin (~%12) yerine geçer.
+        #[arg(long)]
+        size_class: Option<String>,
     },
     /// Eşikli dosyadan kendi payınızı çıkarır (dosyayı açmaz). Payı birleştirecek kişiye `--to` ile
     /// şifreleyin; o kişi `open --part` ile toplar.
@@ -584,6 +592,14 @@ fn select_key_material(
 /// Çözmeden önce soyulması gereken dış katman etiketleri (dead-man sarmalayıcı).
 fn is_layer_magic(m: &[u8; 4]) -> bool {
     m == b"DMS1" || m == b"DMS2"
+}
+
+fn parse_size_class(s: Option<&str>) -> kaotik::Result<Option<kaotik::frame::SizeClass>> {
+    s.map(|v| {
+        kaotik::frame::SizeClass::parse(v)
+            .ok_or_else(|| kaotik::Error::Format(format!("Invalid --size-class: {v} (use pow2 or a size like 16M)")))
+    })
+    .transpose()
 }
 
 /// "90s", "30m", "24h", "7d" → saniye.
@@ -1390,7 +1406,12 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             quantum_canary,
             sign_with,
             repair: _,
+            size_class,
         } => {
+            let size_class = parse_size_class(size_class.as_deref())?;
+            if size_class.is_some() && mode.to_lowercase() != "kaotik" {
+                return Err(kaotik::Error::Format("--size-class works with kaotik mode (or seal)".into()));
+            }
             let signer = match &sign_with {
                 Some(_) if mode.to_lowercase() != "kaotik" => {
                     return Err(kaotik::Error::Format("--sign-with works with kaotik mode only".into()))
@@ -1402,7 +1423,14 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             if meta.is_some() && mode.to_lowercase() != "kaotik" {
                 return Err(kaotik::Error::Format("Folders can be encrypted in kaotik mode (or with seal)".into()));
             }
-            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, meta: meta.clone(), ctx: Vec::new(), pad_to: None };
+            let frame_opts = || kaotik::frame::FrameOptions {
+                signer: signer.as_ref(),
+                pad: true,
+                meta: meta.clone(),
+                ctx: Vec::new(),
+                pad_to: None,
+                size_class,
+            };
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
@@ -2038,7 +2066,8 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Secret key: {key_path}");
             write_public_card(&km, &pub_path)
         }
-        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled, repair: _ } => {
+        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled, repair: _, size_class } => {
+            let size_class = parse_size_class(size_class.as_deref())?;
             let pks = load_public_keys(&to, &revoked)?;
             let signer = match sign_with {
                 Some(p) => Some(load_signing_key(&p)?),
@@ -2047,7 +2076,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let (reader, meta) = open_input(&input)?;
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta, threshold, labeled };
+            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta, threshold, labeled, size_class };
             kaotik::keyfile::seal_with(&pks, opts, reader, &mut w)?;
             guard.commit(w)?;
             if let Some(k) = threshold {

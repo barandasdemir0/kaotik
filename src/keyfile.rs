@@ -428,6 +428,8 @@ pub struct SealOptions<'a> {
     pub threshold: Option<u8>,
     /// Eski etiketli v3 biçimini yaz (yalnızca uyumluluk için).
     pub labeled: bool,
+    /// PADMÉ yerine boyut sınıfı.
+    pub size_class: Option<crate::frame::SizeClass>,
 }
 
 /// Şifre çözme sonucu bilgisi.
@@ -751,7 +753,14 @@ pub fn seal_with<R: Read, W: Write>(
     crate::crypto::random_bytes(&mut *dek)?;
     let framed = crate::frame::FrameReader::new(
         r,
-        crate::frame::FrameOptions { meta: opts.meta, signer: opts.signer, ctx: recipients_ctx(recipients), pad: opts.pad, pad_to: None },
+        crate::frame::FrameOptions {
+            meta: opts.meta,
+            signer: opts.signer,
+            ctx: recipients_ctx(recipients),
+            pad: opts.pad,
+            pad_to: None,
+            size_class: opts.size_class,
+        },
     );
     if opts.labeled {
         if opts.threshold.is_some() {

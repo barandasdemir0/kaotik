@@ -105,6 +105,46 @@ pub struct FrameOptions<'a> {
     /// Dolguyu PADMÉ yerine **tam** bu toplam çerçeve boyuna getirir (inkâr edilebilir dosyada iki
     /// yarı eşit boyda olsun diye). Çerçeveler zaten daha uzunsa okuma hata verir.
     pub pad_to: Option<u64>,
+    /// Boyut sınıfı: PADMÉ'den daha kaba, bilinçli seçilen boyut kovaları.
+    pub size_class: Option<SizeClass>,
+}
+
+/// Çıktının görünen boyutu için kova.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeClass {
+    /// Sonraki ikinin kuvveti, en az [`POW2_MIN`]: boyut yalnızca "hangi 2'nin kuvveti" olarak görünür.
+    Pow2,
+    /// Hep tam bu çerçeve boyu (içerik daha büyükse hata): aynı sınıftaki her dosya aynı boyda.
+    Exact(u64),
+}
+
+/// `Pow2` sınıfının en küçük kovası.
+pub const POW2_MIN: u64 = 64 * 1024;
+
+impl SizeClass {
+    /// "pow2" ya da bir boyut ("50M", "1G", "4096").
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("pow2") {
+            return Some(Self::Pow2);
+        }
+        let t = s.trim();
+        let (num, mul) = match t.chars().last()?.to_ascii_uppercase() {
+            'K' => (&t[..t.len() - 1], 1u64 << 10),
+            'M' => (&t[..t.len() - 1], 1 << 20),
+            'G' => (&t[..t.len() - 1], 1 << 30),
+            'T' => (&t[..t.len() - 1], 1 << 40),
+            _ => (t, 1),
+        };
+        num.parse::<u64>().ok()?.checked_mul(mul).filter(|&v| v > 0).map(Self::Exact)
+    }
+
+    /// Dolgu öncesi `total` çerçeve boyu için hedef; sığmıyorsa `None`.
+    pub fn target(self, total: u64) -> Option<u64> {
+        match self {
+            Self::Pow2 => total.max(POW2_MIN).checked_next_power_of_two(),
+            Self::Exact(t) => (t >= total).then_some(t),
+        }
+    }
 }
 
 /// İmzasız, üst bilgisiz `len` baytlık düz metnin dolgu öncesi çerçeveli boyu (DATA başlıkları +
@@ -190,14 +230,16 @@ impl<'a, R: Read> FrameReader<'a, R> {
                     self.stage = Stage::Pad;
                 }
                 Stage::Pad => {
-                    if self.opts.pad || self.opts.pad_to.is_some() {
+                    if self.opts.pad || self.opts.pad_to.is_some() || self.opts.size_class.is_some() {
                         let total = self.emitted + 2 * FRAME_HDR as u64;
-                        let target = match self.opts.pad_to {
-                            Some(t) if t < total => {
-                                return Err(io::Error::other("frame: content larger than the padding target"))
-                            }
-                            Some(t) => t,
-                            None => pad_target(total),
+                        let too_big = || io::Error::other("frame: content larger than the padding target");
+                        let target = match (self.opts.pad_to, self.opts.size_class) {
+                            (Some(t), _) if t < total => return Err(too_big()),
+                            (Some(t), _) => t,
+                            (None, Some(c)) => c.target(total).ok_or_else(|| {
+                                io::Error::other("frame: content larger than the size class (choose a bigger one)")
+                            })?,
+                            (None, None) => pad_target(total),
                         };
                         self.pad_left = target - total;
                         self.buf.extend_from_slice(&hdr(KIND_PAD, self.pad_left));
@@ -448,6 +490,29 @@ mod tests {
     }
 
     #[test]
+    fn size_classes() {
+        assert_eq!(SizeClass::parse("pow2"), Some(SizeClass::Pow2));
+        assert_eq!(SizeClass::parse("16M"), Some(SizeClass::Exact(16 << 20)));
+        assert_eq!(SizeClass::parse("4096"), Some(SizeClass::Exact(4096)));
+        assert_eq!(SizeClass::parse("0"), None);
+        assert_eq!(SizeClass::parse("x"), None);
+        assert_eq!(SizeClass::Pow2.target(1), Some(POW2_MIN));
+        assert_eq!(SizeClass::Pow2.target(POW2_MIN + 1), Some(2 * POW2_MIN));
+        assert_eq!(SizeClass::Exact(100).target(101), None);
+        // Uçtan uca: farklı boyutlu içerikler aynı çerçeve boyunda.
+        let mut sizes = Vec::new();
+        for len in [0usize, 1, 5000, 60_000] {
+            let opts = FrameOptions { size_class: Some(SizeClass::Pow2), ..Default::default() };
+            let mut out = Vec::new();
+            FrameReader::new(&vec![9u8; len][..], opts).read_to_end(&mut out).unwrap();
+            sizes.push(out.len());
+        }
+        assert!(sizes.iter().all(|&s| s as u64 == POW2_MIN), "{sizes:?}");
+        let opts = FrameOptions { size_class: Some(SizeClass::Exact(1000)), ..Default::default() };
+        assert!(FrameReader::new(&vec![0u8; 2000][..], opts).read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
     fn padme_properties() {
         assert_eq!(padme(0), 0);
         assert_eq!(padme(1), 1);
@@ -469,7 +534,7 @@ mod tests {
         let sk = SigningKey::generate().unwrap();
         for len in [0usize, 1, DATA_FRAME - 1, DATA_FRAME, 3 * DATA_FRAME + 17] {
             let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
-            let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true, pad_to: None };
+            let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true, pad_to: None, size_class: None };
             let framed = frame(&data, opts);
             assert_eq!(framed.len() as u64, pad_target(framed.len() as u64), "padded to PADMÉ size");
             assert!(framed.len() as u64 >= MIN_PADDED);
