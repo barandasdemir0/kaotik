@@ -23,6 +23,7 @@ pub mod paper;
 pub mod passhash;
 pub mod ratchet;
 pub mod selftest;
+pub mod cert;
 pub mod qr;
 pub mod repair;
 pub mod timelock;

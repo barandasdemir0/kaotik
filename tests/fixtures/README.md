@@ -20,6 +20,7 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `test4.key/.pub/.words` | v2 (tohumlu) anahtar, kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
 | `test4.revoke.cert` | `test4` için iptal sertifikası (yanına konmaz; `--revoked` ile denenir) | bu sürüm |
 | `test3.share1/2` | 2/3 Shamir payları (3. pay bilerek yok) | bu sürüm |
+| `test.pub.cert` | `test.pub` kartının `test.sigkey` (ana anahtar) ile onayı | bu sürüm |
 
 `scripts/compat_check.sh <kaotik ikilisi>` hepsini açar ve `msg.bin` / `empty.bin` ile karşılaştırır;
 CI her çalıştırmada bunu yapar. Biçim değişikliği eski dosyaları bozarsa CI kırılır.

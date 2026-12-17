@@ -13,7 +13,7 @@ fn key() -> &'static HybridKemSecretKey {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let sel = data.first().copied().unwrap_or(0) % 8;
+    let sel = data.first().copied().unwrap_or(0) % 9;
     let body = data.get(1..).unwrap_or(&[]);
     match sel {
         // Çerçeve okuyucu: yapı kuralları, imza ayrıştırma, dolgu sınırları.
@@ -63,6 +63,12 @@ fuzz_target!(|data: &[u8]| {
                 let _ = s.resume(r);
                 s.step(2);
                 let _ = s.checkpoint();
+            }
+        }
+        // Kart sertifikası: kesik/taşan uzunluk alanları → panik yok; rastgele veri asla doğrulanmaz.
+        7 => {
+            if let Ok(c) = kaotik::cert::Certificate::parse(body) {
+                assert!(c.verify(body).is_err());
             }
         }
         // Etiketsiz v4 dosya / eşik parçası: rastgele veri asla açılmaz.

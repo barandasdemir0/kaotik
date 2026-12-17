@@ -317,6 +317,10 @@ enum Commands {
         /// İptal sertifikaları (tekrarlanabilir). Kartın yanındaki <ad>.revoke da otomatik denetlenir.
         #[arg(long)]
         revoked: Vec<String>,
+        /// Yalnızca bu ana anahtarın (<ad>.sigpub) onayladığı kartlara şifrele (tekrarlanabilir).
+        /// Her kartın yanında `certify` ile üretilmiş <kart>.cert olmalı; yoksa ya da geçersizse RED.
+        #[arg(long)]
+        trust: Vec<String>,
         /// Eşik: dosyayı ancak K alıcı **birlikte** açabilir (ör. --threshold 2 ile 3 alıcıdan 2'si).
         /// Her alıcı yalnızca bir pay alır; tek başına hiçbiri açamaz.
         #[arg(long)]
@@ -393,6 +397,10 @@ enum Commands {
         to: Vec<String>,
         #[arg(long)]
         revoked: Vec<String>,
+        /// Yalnızca bu ana anahtarın (<ad>.sigpub) onayladığı kartlara şifrele (tekrarlanabilir).
+        /// Her kartın yanında `certify` ile üretilmiş <kart>.cert olmalı; yoksa ya da geçersizse RED.
+        #[arg(long)]
+        trust: Vec<String>,
     },
     /// İptal sertifikası üretir (<ad>.revoke). Yayınlandığında bu anahtara şifreleme durur.
     /// Önceden üretip güvenli yerde saklayın: anahtar çalınır ya da kaybolursa yayınlarsınız.
@@ -485,6 +493,22 @@ enum Commands {
         #[arg(long, default_value = ".")]
         dir: String,
     },
+    /// Şifreleme kartını ana imza anahtarıyla onaylar (ana anahtar → alt anahtar). Çıktı: <kart>.cert.
+    /// Ana anahtar çevrimdışı kalabilir; yeni kart çıkardığınızda yalnızca onu da onaylarsınız.
+    Certify {
+        /// Onaylanacak kart (<ad>.pub).
+        #[arg(long)]
+        card: String,
+        /// Ana imza anahtarı (<ad>.sigkey; kilitliyse KAOTIK_PASSWORD).
+        #[arg(long = "with")]
+        with: String,
+        /// Kartın sahibi (ör. "Ali Yılmaz <ali@ornek>"); sertifikaya imzayla bağlanır.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Varsayılan: <kart>.cert
+        #[arg(short, long)]
+        output: Option<String>,
+    },
     /// Bir açık anahtarın (veya imza anahtarının) parmak izini gösterir: onaltılık, 12 kelime ve
     /// isteğe bağlı QR. Karşı tarafla telefonda ya da yüz yüze karşılaştırmak için.
     Fingerprint {
@@ -540,13 +564,40 @@ enum Commands {
 
 /// Alıcı kartlarını yükler; süresi dolmuş ya da iptal edilmiş kartı reddeder. İptal sertifikaları:
 /// `--revoked` ile verilenler + kartın yanındaki `<ad>.revoke` dosyası (varsa).
-fn load_public_keys(paths: &[String], revoked: &[String]) -> kaotik::Result<Vec<kaotik::hybrid::HybridKemPublicKey>> {
+fn load_trusted(paths: &[String]) -> kaotik::Result<Vec<kaotik::signfile::VerifyingKey>> {
+    paths.iter().map(|p| kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)).collect()
+}
+
+/// Kartın yanındaki sertifika (`<kart>.cert`).
+fn cert_path(card: &str) -> String {
+    format!("{card}.cert")
+}
+
+/// Alıcı kartlarını yükler: süre, iptal ve (`trusted` boş değilse) ana anahtar onayı denetlenir.
+fn load_public_keys(
+    paths: &[String],
+    revoked: &[String],
+    trusted: &[kaotik::signfile::VerifyingKey],
+) -> kaotik::Result<Vec<kaotik::hybrid::HybridKemPublicKey>> {
     let mut certs = revoked.iter().map(std::fs::read).collect::<io::Result<Vec<_>>>()?;
     let today = kaotik::keyfile::today_days();
     paths
         .iter()
         .map(|p| {
-            let card = kaotik::keyfile::PublicCard::parse(&std::fs::read(p)?)?;
+            let raw = std::fs::read(p)?;
+            let card = kaotik::keyfile::PublicCard::parse(&raw)?;
+            if !trusted.is_empty() {
+                let cp = cert_path(p);
+                let c = std::fs::read(&cp).map_err(|_| {
+                    kaotik::Error::Crypto(format!("{p}: no certificate ({cp}); refusing an uncertified card"))
+                })?;
+                let cert = kaotik::cert::Certificate::parse(&c)?;
+                cert.verify_trusted(&raw, trusted).map_err(|e| match e {
+                    kaotik::Error::Crypto(m) | kaotik::Error::Format(m) => kaotik::Error::Crypto(format!("{p}: {m}")),
+                    other => other,
+                })?;
+                eprintln!("{p}: certified by {}{}", cert.signer.fingerprint(), label_suffix(&cert.label));
+            }
             let sibling = std::path::Path::new(p).with_extension("revoke");
             if let Ok(c) = std::fs::read(&sibling) {
                 certs.push(c);
@@ -694,6 +745,27 @@ fn write_public_card(km: &kaotik::keyfile::KeyMaterial, pub_path: &str) -> kaoti
     print_fingerprint(&kaotik::keyfile::PublicCard::parse(&card)?.fingerprint(), false)
 }
 
+fn label_suffix(label: &str) -> String {
+    if label.is_empty() { String::new() } else { format!(" ({label})") }
+}
+
+/// Kartın yanında sertifika varsa kim onaylamış, geçerli mi.
+fn print_cert_status(card_path: &str, raw: &[u8]) {
+    let Ok(c) = std::fs::read(cert_path(card_path)) else { return };
+    match kaotik::cert::Certificate::parse(&c) {
+        Ok(cert) => {
+            let ok = if cert.verify(raw).is_ok() { "valid" } else { "INVALID" };
+            println!(
+                "Certified:   by {}{} on {} ({ok})",
+                cert.signer.fingerprint(),
+                label_suffix(&cert.label),
+                format_day(cert.issued_days)
+            );
+        }
+        Err(_) => println!("Certified:   {} is not a valid certificate", cert_path(card_path)),
+    }
+}
+
 /// Parmak izini onaltılık + 12 kelime (+ istenirse terminal QR) olarak yazar.
 fn print_fingerprint(fp: &str, qr: bool) -> kaotik::Result<()> {
     println!("Fingerprint: {fp}");
@@ -785,8 +857,10 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             println!("  recipients are not identified in the file (no key IDs)");
         }
         b"KPQP" => {
-            let card = kaotik::keyfile::PublicCard::parse(&std::fs::read(path)?)?;
+            let card_raw = std::fs::read(path)?;
+            let card = kaotik::keyfile::PublicCard::parse(&card_raw)?;
             say(&format!("public key card v{ver} (X25519 + ML-KEM-1024)"));
+            print_cert_status(path, &card_raw);
             println!("  fingerprint: {}", card.fingerprint());
             println!("  words: {}", kaotik::paper::fingerprint_words(&card.fingerprint())?);
             match card.expires_days {
@@ -813,6 +887,12 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             println!("  words: {}", kaotik::paper::fingerprint_words(&vk.fingerprint())?);
         }
         b"KSGS" => say("SECRET signing key — keep private"),
+        b"KCRT" => {
+            let cert = kaotik::cert::Certificate::parse(&std::fs::read(path)?)?;
+            say("card certificate (master key → encryption card)");
+            println!("  signed by: {}{}", cert.signer.fingerprint(), label_suffix(&cert.label));
+            println!("  issued: {}", format_day(cert.issued_days));
+        }
         b"KSIG" => say("detached signature (Ed25519 + ML-DSA-87 + SLH-DSA); check with verify-sig"),
         b"KREV" => say("revocation certificate; place it next to the public key as <name>.revoke"),
         _ => say(&format!(
@@ -2066,9 +2146,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Secret key: {key_path}");
             write_public_card(&km, &pub_path)
         }
-        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled, repair: _, size_class } => {
+        Commands::Seal { input, output, to, sign_with, no_pad, revoked, trust, threshold, labeled, repair: _, size_class } => {
             let size_class = parse_size_class(size_class.as_deref())?;
-            let pks = load_public_keys(&to, &revoked)?;
+            let pks = load_public_keys(&to, &revoked, &load_trusted(&trust)?)?;
             let signer = match sign_with {
                 Some(p) => Some(load_signing_key(&p)?),
                 None => None,
@@ -2094,7 +2174,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let mut w = io::BufWriter::new(f);
             match to {
                 Some(p) => {
-                    let pks = load_public_keys(std::slice::from_ref(&p), &[])?;
+                    let pks = load_public_keys(std::slice::from_ref(&p), &[], &[])?;
                     kaotik::keyfile::seal_with(&pks, Default::default(), &part[..], &mut w)?;
                     guard.commit(w)?;
                     eprintln!("Your part is in {output}, encrypted to {p}. Send it to that person.");
@@ -2144,9 +2224,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             guard.commit_maybe_dir(w, info.meta.as_deref())?;
             Ok(())
         }
-        Commands::Rekey { input, output, key, keyring, shares, to, revoked } => {
+        Commands::Rekey { input, output, key, keyring, shares, to, revoked, trust } => {
             let sk = select_secret_key(key, keyring, &shares)?;
-            let pks = load_public_keys(&to, &revoked)?;
+            let pks = load_public_keys(&to, &revoked, &load_trusted(&trust)?)?;
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
@@ -2214,13 +2294,28 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Man pages written to {dir} (view: man {dir}/kaotik.1)");
             Ok(())
         }
+        Commands::Certify { card, with, label, output } => {
+            let raw = std::fs::read(&card)?;
+            let sk = load_signing_key(&with)?;
+            let cert = kaotik::cert::certify(&sk, &raw, &label, kaotik::keyfile::today_days())?;
+            let out = output.unwrap_or_else(|| cert_path(&card));
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&out)?.write_all(&cert)?;
+            eprintln!(
+                "Certificate: {out} (publish it next to {card})\nCard {} certified by {}",
+                kaotik::keyfile::PublicCard::parse(&raw)?.fingerprint(),
+                sk.verifying_key().fingerprint()
+            );
+            Ok(())
+        }
         Commands::Fingerprint { file, qr } => {
             let raw = std::fs::read(&file)?;
             let fp = match raw.get(..4) {
                 Some(b"KSGP") => kaotik::signfile::VerifyingKey::from_bytes(&raw)?.fingerprint(),
                 _ => kaotik::keyfile::PublicCard::parse(&raw)?.fingerprint(),
             };
-            print_fingerprint(&fp, qr)
+            print_fingerprint(&fp, qr)?;
+            print_cert_status(&file, &raw);
+            Ok(())
         }
         Commands::TimelockLock { input, output, duration } => {
             let secs = parse_duration(&duration)?;

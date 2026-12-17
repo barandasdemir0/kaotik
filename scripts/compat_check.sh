@@ -45,4 +45,7 @@ if "$BIN" paper-restore -o "$OUT/p" < "$FX/test4.words" >/dev/null 2>&1 && cmp -
 if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/r.kpq" --to "$FX/test4.pub" --revoked "$FX/test4.revoke.cert" >/dev/null 2>&1; then echo "FAIL revoked key accepted"; fail=1; else echo "OK   revoked key refused"; fi
 if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/r.kpq" --to "$FX/test4.pub" >/dev/null 2>&1; then echo "OK   v2 card accepted"; else echo "FAIL v2 card"; fail=1; fi
 if "$BIN" decrypt -i "$FX/empty.v11.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub" >/dev/null 2>&1; then echo "FAIL unsigned accepted with --from"; fail=1; else echo "OK   unsigned rejected with --from"; fi
+# Ana anahtar onayı: test.pub.cert (test.sigkey ile) geçerli; onaysız kart reddedilir.
+if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/c.kpq" --to "$FX/test.pub" --trust "$FX/test.sigpub" >/dev/null 2>&1; then echo "OK   certified card accepted"; else echo "FAIL certified card"; fail=1; fi
+if "$BIN" seal -i "$FX/msg.bin" -o "$OUT/c.kpq" --to "$FX/test2.pub" --trust "$FX/test.sigpub" >/dev/null 2>&1; then echo "FAIL uncertified card accepted"; fail=1; else echo "OK   uncertified card refused"; fi
 exit $fail

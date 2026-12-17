@@ -13,9 +13,9 @@ pub const VERSION_KAOTIK_STEALTH: u16 = 12;
 /// Kaotik'in bilinen tüm dosya etiketleri. Gizli biçimler rastgele başlangıçları bunlardan biriyle
 /// başlarsa yeniden üretilir (olasılık ~2⁻²⁸; dağılıma etkisi ölçülemez), böylece okuyucu hiçbir
 /// zaman bir gizli dosyayı eski bir biçimle karıştırmaz.
-pub const KNOWN_MAGICS: [&[u8; 4]; 16] = [
-    b"KAOS", b"KAOT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KREV", b"KSGP", b"KSGS", b"KSHR",
-    b"KSIG", b"KSPW", b"KSTR", b"KTPM", b"KYBK",
+pub const KNOWN_MAGICS: [&[u8; 4]; 20] = [
+    b"KAOS", b"KAOT", b"KCRT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KPRT", b"KREP", b"KREV",
+    b"KSGP", b"KSGS", b"KSHR", b"KSIG", b"KSPW", b"KSTR", b"KTLK", b"KTPM", b"KYBK",
 ];
 
 /// `b` bilinen bir Kaotik etiketiyle mi başlıyor?

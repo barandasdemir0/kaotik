@@ -1,0 +1,158 @@
+//! Kart sertifikası: **ana anahtar → alt anahtar** düzeni.
+//!
+//! Ana kimlik bir imza anahtarıdır (`sign-keygen`, Ed25519 + ML-DSA-87 + SLH-DSA); çevrimdışı
+//! (kasada, kâğıtta) durur. Günlük kullanılan şifreleme kartlarını (`keygen`) o onaylar:
+//! `certify` bir kartın tamamına (son kullanma ve iptal özeti dahil) bağlı bir sertifika üretir.
+//! Gönderen `seal --trust ana.sigpub` derse yalnızca bu ana anahtarın onayladığı kartlara şifreler:
+//! günlük anahtar değişse ya da çalınıp yenilense bile kimlik (ana anahtarın parmak izi) aynı kalır,
+//! sahte bir kart da onaysız olduğu için reddedilir.
+//!
+//! Biçim: `"KCRT" || 1 || kart_özeti(32) || verilme_günü(u32 BE) || ad_uz(u16 BE) || ad(UTF-8)
+//! || imzacı_açık_anahtar_uz(u32 BE) || imzacı_açık_anahtar || imza_uz(u32 BE) || imza`.
+//! İmzalanan: `"kaotik-card-cert-v1" || kart_özeti || verilme_günü || ad_uz || ad`.
+use crate::error::{Error, Result};
+use crate::signfile::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+const MAGIC: &[u8; 4] = b"KCRT";
+const VERSION: u8 = 1;
+const DOMAIN: &[u8] = b"kaotik-card-cert-v1";
+/// Ad (ör. "Ali Yılmaz <ali@ornek>") için üst sınır.
+pub const MAX_LABEL: usize = 256;
+
+/// Ayrıştırılmış sertifika. `verify` geçmeden hiçbir alanına güvenilmemelidir.
+pub struct Certificate {
+    pub card_hash: [u8; 32],
+    pub issued_days: u32,
+    pub label: String,
+    pub signer: VerifyingKey,
+    sig: Vec<u8>,
+}
+
+/// Kartın tamamının özeti (son kullanma ve iptal özeti dahil: kart değişirse sertifika tutmaz).
+pub fn card_hash(card_raw: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(DOMAIN).chain_update(card_raw).finalize().into()
+}
+
+fn signed_message(card_hash: &[u8; 32], issued: u32, label: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(DOMAIN.len() + 38 + label.len());
+    m.extend_from_slice(DOMAIN);
+    m.extend_from_slice(card_hash);
+    m.extend_from_slice(&issued.to_be_bytes());
+    m.extend_from_slice(&(label.len() as u16).to_be_bytes());
+    m.extend_from_slice(label.as_bytes());
+    m
+}
+
+/// `card_raw` kartını ana anahtar `sk` ile onaylar.
+pub fn certify(sk: &SigningKey, card_raw: &[u8], label: &str, issued_days: u32) -> Result<Vec<u8>> {
+    crate::keyfile::PublicCard::parse(card_raw)?;
+    if label.len() > MAX_LABEL || label.chars().any(char::is_control) {
+        return Err(Error::Format(format!("Label must be at most {MAX_LABEL} bytes without control characters")));
+    }
+    let h = card_hash(card_raw);
+    let sig = sk.sign(&signed_message(&h, issued_days, label)[..])?;
+    let vk = sk.verifying_key().to_bytes();
+    let mut out = Vec::with_capacity(64 + label.len() + vk.len() + sig.len());
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&issued_days.to_be_bytes());
+    out.extend_from_slice(&(label.len() as u16).to_be_bytes());
+    out.extend_from_slice(label.as_bytes());
+    out.extend_from_slice(&(vk.len() as u32).to_be_bytes());
+    out.extend_from_slice(&vk);
+    out.extend_from_slice(&(sig.len() as u32).to_be_bytes());
+    out.extend_from_slice(&sig);
+    Ok(out)
+}
+
+impl Certificate {
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        let bad = || Error::Format("Not a valid Kaotik card certificate".into());
+        let mut r = b;
+        let mut take = |n: usize| -> Result<&[u8]> {
+            if r.len() < n {
+                return Err(bad());
+            }
+            let (h, t) = r.split_at(n);
+            r = t;
+            Ok(h)
+        };
+        if take(4)? != MAGIC || take(1)? != [VERSION] {
+            return Err(bad());
+        }
+        let card_hash: [u8; 32] = take(32)?.try_into().map_err(|_| bad())?;
+        let issued_days = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?);
+        let ll = u16::from_be_bytes(take(2)?.try_into().map_err(|_| bad())?) as usize;
+        if ll > MAX_LABEL {
+            return Err(bad());
+        }
+        let label = String::from_utf8(take(ll)?.to_vec()).map_err(|_| bad())?;
+        let vl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
+        let signer = VerifyingKey::from_bytes(take(vl)?)?;
+        let sl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
+        let sig = take(sl)?.to_vec();
+        if !r.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self { card_hash, issued_days, label, signer, sig })
+    }
+
+    /// İmza geçerli mi ve sertifika **bu** kart için mi?
+    pub fn verify(&self, card_raw: &[u8]) -> Result<()> {
+        if card_hash(card_raw) != self.card_hash {
+            return Err(Error::Crypto("Certificate is for a different card".into()));
+        }
+        self.signer.verify(&signed_message(&self.card_hash, self.issued_days, &self.label)[..], &self.sig)
+    }
+
+    /// `verify` + imzacı güvenilenlerden biri mi (açık anahtarı bayt bayt aynı)?
+    pub fn verify_trusted(&self, card_raw: &[u8], trusted: &[VerifyingKey]) -> Result<()> {
+        self.verify(card_raw)?;
+        let me = self.signer.to_bytes();
+        if trusted.iter().any(|t| t.to_bytes() == me) {
+            Ok(())
+        } else {
+            Err(Error::Crypto(format!("Certificate is signed by {}, which is not trusted", self.signer.fingerprint())))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card() -> Vec<u8> {
+        crate::keyfile::KeyMaterial::generate(0).unwrap().public_card()
+    }
+
+    #[test]
+    fn certify_verify_and_reject_forgeries() {
+        let master = SigningKey::generate().unwrap();
+        let other = SigningKey::generate().unwrap();
+        let c = card();
+        let cert = certify(&master, &c, "Ali <ali@ornek>", 20_000).unwrap();
+        let parsed = Certificate::parse(&cert).unwrap();
+        assert_eq!(parsed.label, "Ali <ali@ornek>");
+        parsed.verify_trusted(&c, &[master.verifying_key()]).unwrap();
+        // Başka bir ana anahtara güvenen reddeder.
+        assert!(parsed.verify_trusted(&c, &[other.verifying_key()]).is_err());
+        // Başka kart (ör. saldırganın kartı) için geçmez.
+        assert!(parsed.verify(&card()).is_err());
+        // Ad ya da tarih değiştirilirse imza tutmaz.
+        let mut t = cert.clone();
+        t[37 + 4 + 2] ^= 1; // adın ilk baytı
+        assert!(Certificate::parse(&t).map(|x| x.verify(&c)).map_or(true, |r| r.is_err()));
+        let mut t = cert.clone();
+        t[37] ^= 1; // verilme günü
+        assert!(Certificate::parse(&t).unwrap().verify(&c).is_err());
+        // Kesik/uzatılmış dosya.
+        assert!(Certificate::parse(&cert[..cert.len() - 1]).is_err());
+        let mut long = cert.clone();
+        long.push(0);
+        assert!(Certificate::parse(&long).is_err());
+        assert!(certify(&master, &c, "a\nb", 1).is_err());
+        assert!(certify(&master, b"not a card", "x", 1).is_err());
+    }
+}
