@@ -143,7 +143,11 @@ mod tests {
             fill(&mut b).unwrap();
         }
         let per = t.elapsed() / 200;
-        eprintln!("entropy::fill(32) ≈ {per:?}; rdseed={}", cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("rdseed"));
+        #[cfg(target_arch = "x86_64")]
+        let rdseed = std::is_x86_feature_detected!("rdseed");
+        #[cfg(not(target_arch = "x86_64"))]
+        let rdseed = false;
+        eprintln!("entropy::fill(32) ≈ {per:?}; rdseed={rdseed}");
         assert!(per < std::time::Duration::from_millis(5));
     }
 

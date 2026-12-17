@@ -250,6 +250,62 @@ impl ChaosGen {
     }
 }
 
+/// `K` bağımsız üreteci aynı döngüde ilerletir: her biri seri bir zincirdir (gecikmeye bağlı),
+/// iç içe koşunca çekirdeğin boş çarpma birimleri kullanılır. Çıktı tek tek `fill` ile aynıdır.
+#[inline(never)]
+#[allow(clippy::needless_range_loop)] // `i` aynı anda K çıktı dizisinin dizini
+fn fill_multi<const K: usize>(gens: [&mut ChaosGen; K], outs: [&mut [u64]; K]) {
+    let len = outs[0].len();
+    debug_assert!(outs.iter().all(|o| o.len() == len));
+    let mut p = [[0u64; 12]; K];
+    let mut st = [[0u64; 12]; K];
+    let mut rot = [0u32; K];
+    for k in 0..K {
+        p[k] = gens[k].p;
+        st[k] = gens[k].s;
+        rot[k] = (p[k][0] as u32 & 31) + 1;
+    }
+    for i in 0..len {
+        for _ in 0..INNER_ROUNDS {
+            for k in 0..K {
+                let p = &p[k];
+                let [x_log, hx, hy, lx, ly, lz, rx, ry, rz, x_tent, x_cubic, seed] = &mut st[k];
+                *x_log = logistic_step(*x_log ^ *seed, p[1]);
+                (*hx, *hy) = henon_step(*hx ^ *x_log, *hy ^ *seed, p[2], p[3]);
+                (*lx, *ly, *lz) = lorenz_mix(*lx ^ *hy, *ly ^ *hx, *lz ^ *x_log, p[4], p[5], p[6]);
+                (*rx, *ry, *rz) = rossler_mix(*rx ^ *ly, *ry ^ *lz, *rz ^ *lx, p[7], p[8], p[9]);
+                *x_tent = tent_step(*x_tent ^ *rz, p[10]);
+                *x_cubic = cubic_step(*x_cubic ^ *rx, p[11]);
+                *seed ^= x_log
+                    .wrapping_add(*hx)
+                    .wrapping_add(*hy)
+                    .wrapping_add(*lx)
+                    .wrapping_add(*ly)
+                    .wrapping_add(*lz)
+                    .wrapping_add(*rx)
+                    .wrapping_add(*ry)
+                    .wrapping_add(*rz)
+                    .wrapping_add(*x_tent)
+                    .wrapping_add(*x_cubic);
+                let _ = splitmix64(seed);
+            }
+        }
+        for k in 0..K {
+            let [x_log, hx, hy, lx, ly, lz, rx, ry, rz, x_tent, x_cubic, seed] = &mut st[k];
+            let mut mixed = *x_log ^ *hx ^ *hy ^ *lx ^ *ly ^ *lz ^ *rx ^ *ry ^ *rz ^ *x_tent ^ *x_cubic ^ *seed;
+            mixed ^= mixed.rotate_left(rot[k]);
+            mixed = splitmix64(&mut mixed);
+            outs[k][i] = mixed;
+            *seed ^= mixed;
+        }
+    }
+    for k in 0..K {
+        gens[k].s = st[k];
+    }
+    st.zeroize();
+    p.zeroize();
+}
+
 /// S-box (256 byte) kaotik orbit ile türetilir: sbox[i] = permütasyon(i).
 /// `head` = dizinin ilk min(n, 256) elemanı (yalnızca bunlar kullanılır).
 fn chaos_sbox(head: &[u64], p: &[u64; 12], layer: u32) -> [u8; 256] {
@@ -443,29 +499,12 @@ fn regenerate_fy(checkpoints: &[ChaosGen], n: usize, parallel: bool) -> Result<Z
 }
 
 /// Sabit zamanlı S-box: `data[i] = table[data[i]]`, ama tablo hiçbir zaman gizli bir dizinle
-/// okunmaz. 256 bayt 32 kelime olarak **her bayt için tamamen** taranır; doğru kelime yalnızca
-/// maskeyle seçilir (`subtle`: derleyici dallanmaya çeviremez). Önbellek-zamanlama saldırısı
-/// (aynı makinedeki başka bir süreç/VM) hangi baytın okunduğunu göremez.
+/// bellekten okunmaz (önbellek-zamanlama saldırısı hangi baytın okunduğunu göremez).
+/// - x86-64 (SSSE3/AVX2) ve ARM64 (NEON): tablo yazmaçlarda durur; her bayt için 16 alt tablonun
+///   hepsine `pshufb`/`tbl` ile bakılır, doğru sonuç maskeyle seçilir. Bayt başına ~1 döngü.
+/// - Diğer hedefler: 256 bayt 32 kelime olarak her bayt için tamamen taranır (`subtle`).
 pub(crate) fn ct_substitute(data: &mut [u8], table: &[u8; 256], parallel: bool) {
-    use subtle::{ConditionallySelectable, ConstantTimeEq};
-    let mut words = Zeroizing::new([0u64; 32]);
-    for (w, c) in words.iter_mut().zip(table.chunks_exact(8)) {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(c);
-        *w = u64::from_le_bytes(a);
-    }
-    let words = &*words;
-    let run = |part: &mut [u8]| {
-        for b in part.iter_mut() {
-            let hi = *b >> 3;
-            let mut acc = 0u64;
-            for (i, &w) in words.iter().enumerate() {
-                acc.conditional_assign(&w, (i as u8).ct_eq(&hi));
-            }
-            // Değişken kaydırma x86-64/ARM64'te sabit sürelidir.
-            *b = (acc >> ((*b & 7) * 8)) as u8;
-        }
-    };
+    let run = |part: &mut [u8]| substitute_best(part, table);
     if parallel && data.len() >= PIPELINE_MIN {
         let mut parts: Vec<&mut [u8]> = data.chunks_mut(64 * 1024).collect();
         let _ = crate::par::for_each_mut(&mut parts, |p| {
@@ -474,6 +513,188 @@ pub(crate) fn ct_substitute(data: &mut [u8], table: &[u8; 256], parallel: bool) 
         });
     } else {
         run(data);
+    }
+}
+
+fn substitute_best(data: &mut [u8], table: &[u8; 256]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 çalışma anında doğrulandı.
+            return unsafe { simd::substitute_avx2(data, table) };
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 çalışma anında doğrulandı.
+            return unsafe { simd::substitute_ssse3(data, table) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON, aarch64'te her zaman vardır.
+        return unsafe { simd::substitute_neon(data, table) };
+    }
+    #[allow(unreachable_code)]
+    substitute_portable(data, table)
+}
+
+fn substitute_portable(data: &mut [u8], table: &[u8; 256]) {
+    use subtle::{ConditionallySelectable, ConstantTimeEq};
+    let mut words = Zeroizing::new([0u64; 32]);
+    for (w, c) in words.iter_mut().zip(table.chunks_exact(8)) {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(c);
+        *w = u64::from_le_bytes(a);
+    }
+    for b in data.iter_mut() {
+        let hi = *b >> 3;
+        let mut acc = 0u64;
+        for (i, &w) in words.iter().enumerate() {
+            acc.conditional_assign(&w, (i as u8).ct_eq(&hi));
+        }
+        // Değişken kaydırma x86-64/ARM64'te sabit sürelidir.
+        *b = (acc >> ((*b & 7) * 8)) as u8;
+    }
+}
+
+/// SIMD sabit zamanlı tablo araması. Her fonksiyon tamamı işler; artık (< vektör boyu) baytlar
+/// sıfırlanmış yerel bir tampona kopyalanıp aynı yoldan geçer (dallanma uzunluğa bağlıdır, veriye
+/// değil). Yerel tampon iş bitince silinir.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod simd {
+    use zeroize::Zeroize;
+
+    /// `f`'yi `W` baytlık bloklara uygular; artığı sıfır dolgulu tamponla işler.
+    #[inline(always)]
+    fn blocks<const W: usize>(data: &mut [u8], mut f: impl FnMut(&mut [u8; W])) {
+        let mut it = data.chunks_exact_mut(W);
+        for c in &mut it {
+            f(c.try_into().expect("W"));
+        }
+        let rest = it.into_remainder();
+        if !rest.is_empty() {
+            let mut buf = [0u8; W];
+            buf[..rest.len()].copy_from_slice(rest);
+            f(&mut buf);
+            rest.copy_from_slice(&buf[..rest.len()]);
+            buf.zeroize();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn substitute_ssse3(data: &mut [u8], table: &[u8; 256]) {
+        use std::arch::x86_64::*;
+        let t: [__m128i; 16] = core::array::from_fn(|k| _mm_loadu_si128(table[16 * k..].as_ptr().cast()));
+        let low = _mm_set1_epi8(0x0f);
+        blocks::<16>(data, |c| {
+            let v = _mm_loadu_si128(c.as_ptr().cast());
+            let lo = _mm_and_si128(v, low);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(v), low);
+            let mut acc = _mm_setzero_si128();
+            for (k, tk) in t.iter().enumerate() {
+                let m = _mm_cmpeq_epi8(hi, _mm_set1_epi8(k as i8));
+                acc = _mm_or_si128(acc, _mm_and_si128(m, _mm_shuffle_epi8(*tk, lo)));
+            }
+            _mm_storeu_si128(c.as_mut_ptr().cast(), acc);
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn substitute_avx2(data: &mut [u8], table: &[u8; 256]) {
+        use std::arch::x86_64::*;
+        // `vpshufb` her 128 bitlik yarıda ayrı çalışır: alt tablo iki yarıya da yayılır.
+        let t: [__m256i; 16] = core::array::from_fn(|k| {
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(table[16 * k..].as_ptr().cast()))
+        });
+        let low = _mm256_set1_epi8(0x0f);
+        blocks::<32>(data, |c| {
+            let v = _mm256_loadu_si256(c.as_ptr().cast());
+            let lo = _mm256_and_si256(v, low);
+            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), low);
+            let mut acc = _mm256_setzero_si256();
+            for (k, tk) in t.iter().enumerate() {
+                let m = _mm256_cmpeq_epi8(hi, _mm256_set1_epi8(k as i8));
+                acc = _mm256_or_si256(acc, _mm256_and_si256(m, _mm256_shuffle_epi8(*tk, lo)));
+            }
+            _mm256_storeu_si256(c.as_mut_ptr().cast(), acc);
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) unsafe fn substitute_neon(data: &mut [u8], table: &[u8; 256]) {
+        use std::arch::aarch64::*;
+        // `tbl` 64 baytlık tabloda aralık dışı dizine 0 döndürür: dört çeyreğe bakıp OR'la.
+        let q = |i: usize| vld1q_u8_x4(table[64 * i..].as_ptr());
+        let (t0, t1, t2, t3) = (q(0), q(1), q(2), q(3));
+        blocks::<16>(data, |c| {
+            let v = vld1q_u8(c.as_ptr());
+            let r = vorrq_u8(
+                vorrq_u8(vqtbl4q_u8(t0, v), vqtbl4q_u8(t1, vsubq_u8(v, vdupq_n_u8(64)))),
+                vorrq_u8(vqtbl4q_u8(t2, vsubq_u8(v, vdupq_n_u8(128))), vqtbl4q_u8(t3, vsubq_u8(v, vdupq_n_u8(192)))),
+            );
+            vst1q_u8(c.as_mut_ptr(), r);
+        });
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn grouped_layers_match_single_records() {
+        // CHUNK'tan uzun (kontrol noktası sınırı) ve kısa uzunluklar.
+        for n in [1usize, 300, CHUNK + 17] {
+            let salts: [Vec<u8>; 3] = core::array::from_fn(|k| vec![k as u8 + 1; 41]);
+            let src: [Vec<u8>; 3] = core::array::from_fn(|k| (0..n).map(|i| (i * 31 + k) as u8).collect());
+            let mut want = src.clone();
+            for k in 0..3 {
+                apply_layers(&mut want[k], b"secret", &salts[k], false).unwrap();
+            }
+            let mut got = src.clone();
+            let [a, b, c] = &mut got;
+            apply_layers_group::<3>([a, b, c], b"secret", [&salts[0], &salts[1], &salts[2]]).unwrap();
+            assert_eq!(got, want, "forward n={n}");
+            // Geri: hem tam bellekle hem kontrol noktalarından yeniden üreterek.
+            for budget in [usize::MAX / 2, 0] {
+                let mut back = got.clone();
+                let [a, b, c] = &mut back;
+                reverse_layers_group::<3>([a, b, c], b"secret", [&salts[0], &salts[1], &salts[2]], budget).unwrap();
+                assert_eq!(back, src, "reverse n={n} budget={budget}");
+            }
+        }
+        let (mut x, mut y) = (vec![0u8; 3], vec![0u8; 4]);
+        assert!(apply_layers_group::<2>([&mut x, &mut y], b"s", [b"a", b"b"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod substitute_tests {
+    use super::*;
+
+    #[test]
+    fn simd_substitution_matches_table_lookup() {
+        let mut table = [0u8; 256];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = (i as u8).wrapping_mul(167).wrapping_add(13).rotate_left(3);
+        }
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 1000, 65_537] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 7 + i / 256) as u8).collect();
+            let want: Vec<u8> = src.iter().map(|&b| table[b as usize]).collect();
+            let mut a = src.clone();
+            substitute_best(&mut a, &table);
+            assert_eq!(a, want, "best len {len}");
+            let mut b = src.clone();
+            substitute_portable(&mut b, &table);
+            assert_eq!(b, want, "portable len {len}");
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                let mut c = src.clone();
+                unsafe { simd::substitute_ssse3(&mut c, &table) };
+                assert_eq!(c, want, "ssse3 len {len}");
+            }
+        }
     }
 }
 
@@ -509,6 +730,113 @@ pub(crate) fn apply_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel
         match next? {
             Some(l) => cur = l,
             None => break,
+        }
+    }
+    Ok(())
+}
+
+/// `K` kaydın (hepsi `n` uzunlukta) aynı katmanını birlikte üretir: üreteçler [`fill_multi`] ile
+/// iç içe koşar. Her kayıt için sonuç `produce_layer(.., parallel = false)` ile bayt bayt aynıdır.
+fn produce_group<const K: usize>(
+    secret: &[u8],
+    salts: [&[u8]; K],
+    layer: u32,
+    n: usize,
+    prevs: [Option<[u8; 32]>; K],
+    keep_fy: bool,
+) -> Result<[Layer; K]> {
+    let ps: [Zeroizing<[u64; 12]>; K] =
+        core::array::from_fn(|k| Zeroizing::new(derive_extended_params(secret, salts[k], layer, prevs[k].as_ref())));
+    let mut gens: [ChaosGen; K] = core::array::from_fn(|k| ChaosGen::new(&ps[k]));
+    let mut fys: [Zeroizing<Vec<u32>>; K] =
+        core::array::from_fn(|_| Zeroizing::new(if keep_fy { vec![0u32; n] } else { Vec::new() }));
+    let mut cps: [Option<Vec<ChaosGen>>; K] =
+        core::array::from_fn(|_| (!keep_fy).then(|| Vec::with_capacity(n.div_ceil(CHUNK))));
+    let mut digests: [SeqDigest; K] = core::array::from_fn(|_| SeqDigest::new());
+    let mut heads: [Zeroizing<[u64; 256]>; K] = core::array::from_fn(|_| Zeroizing::new([0u64; 256]));
+    let head_len = n.min(256);
+    let mut bufs: [Zeroizing<Vec<u64>>; K] = core::array::from_fn(|_| Zeroizing::new(vec![0u64; CHUNK.min(n)]));
+    for start in (0..n).step_by(CHUNK) {
+        let len = CHUNK.min(n - start);
+        for (c, g) in cps.iter_mut().zip(&gens) {
+            if let Some(c) = c {
+                c.push(g.clone());
+            }
+        }
+        fill_multi::<K>(gens.each_mut(), bufs.each_mut().map(|b| &mut b[..len]));
+        for k in 0..K {
+            let chunk = &bufs[k][..len];
+            digests[k].update(chunk);
+            if start == 0 {
+                heads[k][..head_len].copy_from_slice(&chunk[..head_len]);
+            }
+            if keep_fy {
+                fill_fy(&mut fys[k][start..start + len], start, chunk);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(K);
+    for (k, ((d, fy), cp)) in digests.into_iter().zip(fys).zip(cps).enumerate() {
+        let (hash, prk) = d.finish(secret, salts[k]);
+        let sbox = chaos_sbox(&heads[k][..head_len], &ps[k], layer);
+        out.push(Layer { hash, prk, sbox, fy, checkpoints: cp });
+    }
+    Ok(out.try_into().unwrap_or_else(|_| unreachable!("K layers")))
+}
+
+/// [`apply_layers`]'ın `K` eşit uzunluklu kayıt için gruplu hâli (tek iş parçacığında).
+/// Bağımsız kayıtların üreteçleri iç içe koşar; her kaydın çıktısı tek başına işlemeyle aynıdır.
+pub(crate) fn apply_layers_group<const K: usize>(datas: [&mut [u8]; K], secret: &[u8], salts: [&[u8]; K]) -> Result<()> {
+    let n = datas[0].len();
+    check_len(n)?;
+    if datas.iter().any(|d| d.len() != n) {
+        return Err(crate::error::Error::Format("Grouped chaotic layers need equal lengths".into()));
+    }
+    let mut prevs = [None; K];
+    for layer in 1..=LAYERS {
+        let ls = produce_group::<K>(secret, salts, layer, n, prevs, true)?;
+        for k in 0..K {
+            forward_layer(datas[k], &ls[k], salts[k], false)?;
+            prevs[k] = Some(ls[k].hash);
+        }
+    }
+    Ok(())
+}
+
+/// [`reverse_layers`]'ın gruplu hâli. `budget` (bayt) Fisher–Yates seçimleri içindir; sığmayan
+/// katmanlar kontrol noktalarından yeniden üretilir.
+pub(crate) fn reverse_layers_group<const K: usize>(
+    datas: [&mut [u8]; K],
+    secret: &[u8],
+    salts: [&[u8]; K],
+    budget: usize,
+) -> Result<()> {
+    let n = datas[0].len();
+    check_len(n)?;
+    if datas.iter().any(|d| d.len() != n) {
+        return Err(crate::error::Error::Format("Grouped chaotic layers need equal lengths".into()));
+    }
+    let keep = if n == 0 { LAYERS as usize } else { (budget / (4 * n * K)).min(LAYERS as usize) };
+    let mut all: Vec<[Layer; K]> = Vec::with_capacity(LAYERS as usize);
+    let mut prevs = [None; K];
+    for layer in 1..=LAYERS {
+        let keep_fy = layer as usize > LAYERS as usize - keep;
+        let ls = produce_group::<K>(secret, salts, layer, n, prevs, keep_fy)?;
+        prevs = core::array::from_fn(|k| Some(ls[k].hash));
+        all.push(ls);
+    }
+    for ls in all.iter_mut().rev() {
+        for (k, l) in ls.iter_mut().enumerate() {
+            let data = &mut *datas[k];
+            let inv = Zeroizing::new(inv_sbox(&l.sbox));
+            ct_substitute(data, &inv, false);
+            let fy = match l.checkpoints.take() {
+                Some(cps) => regenerate_fy(&cps, n, false)?,
+                None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
+            };
+            unpermute(data, &fy);
+            drop(fy);
+            xor_keystream(data, &l.prk, salts[k])?;
         }
     }
     Ok(())
@@ -711,3 +1039,4 @@ mod tests {
         }
     }
 }
+

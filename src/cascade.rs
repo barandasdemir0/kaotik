@@ -276,12 +276,17 @@ impl KChunk {
 }
 
 fn seal_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
+    chaotic::apply_layers(&mut c.buf[..c.len], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)?;
+    seal_aead(ctx, c)
+}
+
+/// Kaotik katmanlardan sonraki iki AEAD katmanı.
+fn seal_aead(ctx: &Ctx, c: &mut KChunk) -> Result<()> {
     use aes_gcm::aead::AeadInPlace;
     use chacha20poly1305::aead::AeadInOut;
     let fail = || Error::Crypto("Encryption failed".into());
     let aad = ctx.aad(c.index, c.last);
     let n = c.len;
-    chaotic::apply_layers(&mut c.buf[..n], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)?;
     let tag = ctx
         .xchacha
         .encrypt_inout_detached(&xnonce(c.index, c.last), &aad, (&mut c.buf[..n]).into())
@@ -298,6 +303,12 @@ fn seal_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
 }
 
 fn open_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
+    open_aead(ctx, c)?;
+    chaotic::reverse_layers(&mut c.buf[..c.len], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)
+}
+
+/// İki AEAD katmanını doğrulayıp çözer (`c.len` kaotik katmanlı içeriğin boyu olur).
+fn open_aead(ctx: &Ctx, c: &mut KChunk) -> Result<()> {
     use aes_gcm::aead::AeadInPlace;
     use chacha20poly1305::aead::AeadInOut;
     let bad = || Error::Crypto("Decryption failed".into());
@@ -313,9 +324,65 @@ fn open_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
     ctx.xchacha
         .decrypt_inout_detached(&xnonce(c.index, c.last), &aad, body.into(), tag)
         .map_err(|_| bad())?;
-    chaotic::reverse_layers(&mut c.buf[..n], &*ctx.chaos, &ctx.chaos_salt(c.index, c.last), parallel)?;
     c.len = n;
     Ok(())
+}
+
+/// Şifrelemede bir iş parçacığının birlikte işlediği en çok kayıt (üreteçleri iç içe koşar).
+const SEAL_GROUP: usize = 4;
+/// Çözmede: her kayıt 8 katmanın seçimlerini saklar (1 MiB kayıtta 32 MiB), bu yüzden daha az.
+const OPEN_GROUP: usize = 2;
+/// Gruplu çözmede Fisher–Yates seçimleri için grup başına bellek bütçesi.
+const OPEN_GROUP_BUDGET: usize = OPEN_GROUP * 8 * 4 * KCHUNK;
+
+/// Parçaları çekirdeklere dağıtır; çekirdek başına yeterince parça varsa her çekirdek en çok
+/// `max_group` eşit uzunluklu parçayı birlikte işler. Sonuç tek tek işlemeyle bayt bayt aynıdır.
+fn run_batch(ctx: &Ctx, chunks: &mut [KChunk], seal: bool) -> Result<()> {
+    if chunks.len() == 1 {
+        return if seal { seal_chunk(ctx, &mut chunks[0], true) } else { open_chunk(ctx, &mut chunks[0], true) };
+    }
+    let max_group = if seal { SEAL_GROUP } else { OPEN_GROUP };
+    let k = (chunks.len() / crate::par::workers().max(1)).clamp(1, max_group);
+    let mut groups: Vec<&mut [KChunk]> = chunks.chunks_mut(k).collect();
+    crate::par::for_each_mut(&mut groups, |g| {
+        if seal {
+            chaos_group(ctx, g, true)?;
+            g.iter_mut().try_for_each(|c| seal_aead(ctx, c))
+        } else {
+            g.iter_mut().try_for_each(|c| open_aead(ctx, c))?;
+            chaos_group(ctx, g, false)
+        }
+    })
+}
+
+/// Bir gruptaki parçaların kaotik katmanları: uzunluklar eşitse birlikte, değilse tek tek.
+fn chaos_group(ctx: &Ctx, g: &mut [KChunk], forward: bool) -> Result<()> {
+    let key = &*ctx.chaos;
+    let salts: Vec<[u8; SALT_LEN + 9]> = g.iter().map(|c| ctx.chaos_salt(c.index, c.last)).collect();
+    let equal = g.iter().all(|c| c.len == g[0].len);
+    macro_rules! group {
+        ($k:literal, [$($c:ident),+]) => {{
+            let datas = [$(&mut $c.buf[..$c.len]),+];
+            let s: [&[u8]; $k] = core::array::from_fn(|i| &salts[i][..]);
+            if forward {
+                chaotic::apply_layers_group::<$k>(datas, key, s)
+            } else {
+                chaotic::reverse_layers_group::<$k>(datas, key, s, OPEN_GROUP_BUDGET)
+            }
+        }};
+    }
+    match g {
+        [a, b] if equal => group!(2, [a, b]),
+        [a, b, c] if equal => group!(3, [a, b, c]),
+        [a, b, c, d] if equal => group!(4, [a, b, c, d]),
+        _ => g.iter_mut().zip(&salts).try_for_each(|(c, s)| {
+            if forward {
+                chaotic::apply_layers(&mut c.buf[..c.len], key, s, false)
+            } else {
+                chaotic::reverse_layers(&mut c.buf[..c.len], key, s, false)
+            }
+        }),
+    }
 }
 
 /// Son parçaya dolgu: rastgele baytlar + 4 bayt dolgu uzunluğu (hepsi şifrelenir ve doğrulanır).
@@ -365,9 +432,9 @@ fn read_len<R: Read>(r: &mut R) -> Result<Option<usize>> {
     }
 }
 
-/// Aynı anda işlenecek parça sayısı (her biri yaklaşık bir çekirdek-saniye iş).
-fn batch_len() -> usize {
-    crate::par::workers().max(1)
+/// Aynı anda okunacak parça sayısı: her çekirdeğe bir grup.
+fn batch_len(group: usize) -> usize {
+    crate::par::workers().max(1) * group
 }
 
 /// Yazılacak kaotik biçim.
@@ -420,7 +487,7 @@ fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, layout:
     } else {
         w.write_all(&ctx.header)?;
     }
-    let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+    let mut batch: Vec<KChunk> = (0..batch_len(SEAL_GROUP)).map(|_| KChunk::new()).collect();
     let mut index = 0u64;
     let mut done = false;
     while !done {
@@ -440,9 +507,8 @@ fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, layout:
             index = index.checked_add(1).ok_or_else(|| Error::Format("Too many chunks".into()))?;
             n += 1;
         }
-        // Tek parça varsa çekirdekler parçanın içinde paylaşılır; çok parçada parça başına bir çekirdek.
-        let inner = n == 1;
-        crate::par::for_each_mut(&mut batch[..n], |c| seal_chunk(&ctx, c, inner))?;
+        // Tek parça varsa çekirdekler parçanın içinde paylaşılır; çok parçada parça grupları.
+        run_batch(&ctx, &mut batch[..n], true)?;
         for c in &batch[..n] {
             if !stealth {
                 w.write_all(&(c.len as u32).to_le_bytes())?;
@@ -506,7 +572,7 @@ impl StealthProbe {
         let bad = || Error::Crypto("Decryption failed".into());
         let ctx = &self.ctx;
         let mut fw = crate::frame::FrameWriter::new(w);
-        let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+        let mut batch: Vec<KChunk> = (0..batch_len(OPEN_GROUP)).map(|_| KChunk::new()).collect();
         let mut index = 0u64;
         loop {
             let mut n = 0;
@@ -526,8 +592,7 @@ impl StealthProbe {
                 index = index.checked_add(1).ok_or_else(bad)?;
                 n += 1;
             }
-            let inner = n == 1;
-            crate::par::for_each_mut(&mut batch[..n], |c| open_chunk(ctx, c, inner))?;
+            run_batch(ctx, &mut batch[..n], false)?;
             for c in &batch[..n] {
                 fw.write_all(&c.buf[..c.len])?;
             }
@@ -567,7 +632,7 @@ fn decrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, version
     }
     let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
     let ctx = Ctx::new(password, salt, version)?;
-    let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+    let mut batch: Vec<KChunk> = (0..batch_len(OPEN_GROUP)).map(|_| KChunk::new()).collect();
     let mut index = 0u64;
     loop {
         let mut n = 0;
@@ -598,8 +663,7 @@ fn decrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, version
             }
             n += 1;
         }
-        let inner = n == 1;
-        crate::par::for_each_mut(&mut batch[..n], |c| open_chunk(&ctx, c, inner))?;
+        run_batch(&ctx, &mut batch[..n], false)?;
         for c in &batch[..n] {
             let mut end = c.len;
             if c.last && !framed {

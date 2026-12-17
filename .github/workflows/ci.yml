@@ -103,6 +103,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
 
+  # ARM64 (NEON S-kutusu yolu ve kaotik altın vektörler) qemu altında.
+  arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
+      - run: cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+
   # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
   # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
   kani:
