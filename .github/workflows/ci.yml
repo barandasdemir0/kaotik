@@ -19,6 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Software TPM for the TPM-sealing test
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y swtpm tpm2-tools
       - name: Test (offline, vendored)
         run: cargo test --release --offline --features ffi
       - name: Build C library
@@ -30,6 +33,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cargo build --release --offline --bin kaotik
+          target/release/kaotik selftest
           scripts/compat_check.sh target/release/kaotik
 
   lint:
@@ -89,3 +93,13 @@ jobs:
         run: |
           cd fuzz
           for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done
+
+  # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
+  # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: model-checking/kani-github-action@v1
+        with:
+          args: --output-format terse
