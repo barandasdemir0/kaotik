@@ -193,12 +193,15 @@ fn is_low(a: &Fe) -> bool {
 pub(crate) fn elligator_decode(rep: &[u8; 32]) -> [u8; 32] {
     let mut b = *rep;
     b[31] &= 0x3f;
-    let r = fe_from_bytes(&b);
-    let d = add(&ONE, &mul(&[2, 0, 0, 0], &mul(&r, &r)));
+    fe_to_bytes(&elligator_map(&fe_from_bytes(&b)))
+}
+
+/// RFC 9380 §6.7.1 `map_to_curve_elligator2` (curve25519, Z = 2): alan elemanı → u-koordinatı.
+fn elligator_map(r: &Fe) -> Fe {
+    let d = add(&ONE, &mul(&[2, 0, 0, 0], &mul(r, r)));
     let x1 = if d == ZERO { neg(&A) } else { mul(&neg(&A), &inv(&d)) };
     let gx1 = add(&mul(&mul(&x1, &x1), &add(&x1, &A)), &x1);
-    let u = if is_square(&gx1) { x1 } else { sub(&neg(&x1), &A) };
-    fe_to_bytes(&u)
+    if is_square(&gx1) { x1 } else { sub(&neg(&x1), &A) }
 }
 
 /// u-koordinatının temsilcisi (varsa). `tweak`: bit 0 iki temsilciden hangisinin seçileceği,
@@ -512,5 +515,61 @@ mod tests {
         assert!(chi(&raw64, 40 * 1024) > 3000.0, "raw ML-KEM ciphertext should be visibly biased");
         // 255 sd için %0.1 eşiği ≈ 330.
         assert!(chi(&enc_hist, total) < 330.0, "kemeleon output must look uniform");
+    }
+
+    /// RFC 9380 Ek J.7 (curve25519_XMD:SHA-512_ELL2_NU_ ve _RO_) test vektörleri: u → Q.x.
+    /// Kaynak: CFRG hash-to-curve deposu, poc/vectors. Değerler büyük-endian onaltılık.
+    #[test]
+    fn elligator_map_matches_rfc9380_vectors() {
+        const V: &[(&str, &str)] = &[
+        ("608d892b641f0328523802a6603427c26e55e6f27e71a91a478148d45b5093cd", "51125222da5e763d97f3c10fcc92ea6860b9ccbbd2eb1285728f566721c1e65b"),
+        ("46f5b22494bfeaa7f232cc8d054be68561af50230234d7d1d63d1d9abeca8da5", "7d56d1e08cb0ccb92baf069c18c49bb5a0dcd927eff8dcf75ca921ef7f3e6eeb"),
+        ("235fe40c443766ce7e18111c33862d66c3b33267efa50d50f9e8e5d252a40aaa", "3fbe66b9c9883d79e8407150e7c2a1c8680bee496c62fabe4619a72b3cabe90f"),
+        ("001e92a544463bda9bd04ddbe3d6eed248f82de32f522669efc5ddce95f46f5b", "227e0bb89de700385d19ec40e857db6e6a3e634b1c32962f370d26f84ff19683"),
+        ("1a68a1af9f663592291af987203393f707305c7bac9c8d63d6a729bdc553dc19", "3bcd651ee54d5f7b6013898aab251ee8ecc0688166fce6e9548d38472f6bd196"),
+        ("005fe8a7b8fef0a16c105e6cadf5a6740b3365e18692a9c05bfbb4d97f645a6a", "36b4df0c864c64707cbf6cf36e9ee2c09a6cb93b28313c169be29561bb904f98"),
+        ("1347edbec6a2b5d8c02e058819819bee177077c9d10a4ce165aab0fd0252261a", "3fa114783a505c0b2b2fbeef0102853c0b494e7757f2a089d0daae7ed9a0db2b"),
+        ("49bed021c7a3748f09fa8cdfcac044089f7829d3531066ac9e74e0994e05bc7d", "16b3d86e056b7970fa00165f6f48d90b619ad618791661b7b5e1ec78be10eac1"),
+        ("5c36525b663e63389d886105cee7ed712325d5a97e60e140aba7e2ce5ae851b6", "7ec29ddbf34539c40adfa98fcb39ec36368f47f30e8f888cc7e86f4d46e0c264"),
+        ("6412b7485ba26d3d1b6c290a8e1435b2959f03721874939b21782df17323d160", "71de3dadfe268872326c35ac512164850860567aea0e7325e6b91a98f86533ad"),
+        ("24c7b46c1c6d9a21d32f5707be1380ab82db1054fde82865d5c9e3d968f287b2", "5704069021f61e41779e2ba6b932268316d6d2a6f064f997a22fef16d1eaeaca"),
+        ("5e123990f11bbb5586613ffabdb58d47f64bb5f2fa115f8ea8df0188e0c9e1b5", "7a94d45a198fb5daa381f45f2619ab279744efdd8bd8ed587fc5b65d6cea1df0"),
+        ("5e8553eb00438a0bb1e7faa59dec6d8087f9c8011e5fb8ed9df31cb6c0d4ac19", "30506fb7a32136694abd61b6113770270debe593027a968a01f271e146e60c18"),
+        ("20f481e85da7a3bf60ac0fb11ed1d0558fc6f941b3ac5469aa8b56ec883d6d7d", "02d606e2699b918ee36f2818f2bc5013e437e673c9f9b9cdc15fd0c5ee913970"),
+        ("017d57fd257e9a78913999a23b52ca988157a81b09c5442501d07fed20869465", "38920e9b988d1ab7449c0fa9a6058192c0c797bb3d42ac345724341a1aa98745"),
+        ];
+        let le = |h: &str| -> [u8; 32] {
+            let mut b: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect();
+            b.reverse();
+            b.try_into().unwrap()
+        };
+        for (u, qx) in V {
+            assert_eq!(fe_to_bytes(&elligator_map(&fe_from_bytes(&le(u)))), le(qx), "u = {u}");
+        }
+        assert_eq!(V.len(), 15);
+    }
+
+    /// FIPS 203 §4.2.1 ile birebir: Compress_d(x) = ⌈(2^d / q)·x⌋ mod 2^d (yarım yukarı yuvarlanır),
+    /// Decompress_d(y) = ⌈(q / 2^d)·y⌋. Kemeleon'un dayandığı özellikler tüm girdilerde:
+    /// her sıkıştırılmış değerin en az bir ön görüntüsü var, ön görüntüler Z_q'yu bölüyor ve
+    /// Compress(Decompress(y)) = y (gerçek ML-KEM şifreli metni bu değerlerden oluşur).
+    #[test]
+    fn compression_matches_fips203_exhaustively() {
+        for d in [DU, DV] {
+            let two_d = 1u64 << d;
+            for x in 0..Q as u64 {
+                let want = ((2 * two_d * x + Q as u64) / (2 * Q as u64)) % two_d; // ⌊(2^d·x)/q + 1/2⌋
+                assert_eq!(compress(x as u32, d) as u64, want, "d={d} x={x}");
+            }
+            let t = preimages(d);
+            assert_eq!(t.len(), two_d as usize);
+            assert_eq!(t.iter().map(Vec::len).sum::<usize>(), Q as usize);
+            for (y, pre) in t.iter().enumerate() {
+                assert!(!pre.is_empty(), "d={d} y={y} has no preimage");
+                let dec = ((2 * Q as u64 * y as u64 + two_d) / (2 * two_d)) as u32;
+                assert!(pre.contains(&(dec as u16)), "Decompress({y}) not a preimage (d={d})");
+                assert!(pre.iter().all(|&x| compress(x as u32, d) == y as u32));
+            }
+        }
     }
 }
