@@ -44,6 +44,14 @@ pub fn padme(l: u64) -> u64 {
     l.checked_add(mask).map_or(!mask, |v| v & !mask)
 }
 
+/// Küçük dosyalar için taban: 256 bayta kadar her şey aynı boyutta görünür.
+pub const MIN_PADDED: u64 = 256;
+
+/// Çerçeveli düz metnin dolgulu toplam boyutu.
+pub fn pad_target(total: u64) -> u64 {
+    padme(total.max(MIN_PADDED))
+}
+
 /// Bir alıcının imza bağlamındaki kimliği (açık anahtarın özeti).
 pub fn recipient_id(pk_bytes: &[u8]) -> [u8; 32] {
     Sha256::new().chain_update(b"kaotik-recipient-v1").chain_update(pk_bytes).finalize().into()
@@ -175,7 +183,7 @@ impl<'a, R: Read> FrameReader<'a, R> {
                 Stage::Pad => {
                     if self.opts.pad {
                         let total = self.emitted + 2 * FRAME_HDR as u64;
-                        self.pad_left = padme(total) - total;
+                        self.pad_left = pad_target(total) - total;
                         self.buf.extend_from_slice(&hdr(KIND_PAD, self.pad_left));
                         self.stage = Stage::PadBody;
                     } else {
@@ -421,7 +429,8 @@ mod tests {
             let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
             let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true };
             let framed = frame(&data, opts);
-            assert_eq!(framed.len() as u64, padme(framed.len() as u64), "padded to PADMÉ size");
+            assert_eq!(framed.len() as u64, pad_target(framed.len() as u64), "padded to PADMÉ size");
+            assert!(framed.len() as u64 >= MIN_PADDED);
             let (out, info) = parse(&framed).unwrap();
             assert_eq!(out, data);
             assert_eq!(info.meta.as_deref(), Some(&b"m"[..]));

@@ -8,8 +8,11 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `*.v5.kao` | kaotik v5 (parola anahtarlı kaotik + AES-GCM) | önceki sürüm |
 | `*.v8.aes` | AES v8 akış | önceki sürüm |
 | `*.v10.kao` | kaotik v10 (parçalı kaskad) | bu sürüm |
+| `*.v11.kao` | kaotik v11 (çerçeveli, PADMÉ; `msg` `test.sigkey` ile imzalı) | bu sürüm |
 | `msg.v1.kpq` | `seal`, tek alıcı (`test.key`) | önceki sürüm |
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |
+| `msg.v3.kpq` | `seal` v3, iki alıcı (`test2.key`, `test.key`), `test.sigkey` ile imzalı | bu sürüm |
+| `test.sigkey/.sigpub` | üçlü imza test anahtarı | bu sürüm |
 | `test3.share1/2` | 2/3 Shamir payları (3. pay bilerek yok) | bu sürüm |
 
 `scripts/compat_check.sh <kaotik ikilisi>` hepsini açar ve `msg.bin` / `empty.bin` ile karşılaştırır;

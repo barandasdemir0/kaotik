@@ -51,6 +51,12 @@ const V10_LABELS: [&[u8]; 3] = [
     b"kaotik v10 cascade: aes-256-gcm",
 ];
 
+const V11_LABELS: [&[u8]; 3] = [
+    b"kaotik v11 cascade: chaos layers",
+    b"kaotik v11 cascade: xchacha20-poly1305",
+    b"kaotik v11 cascade: aes-256-gcm",
+];
+
 fn derive_keys(password: &str, salt: &[u8; SALT_LEN], labels: [&[u8]; 3]) -> Result<Keys> {
     let master = Zeroizing::new(crypto::derive_key(password, salt, crypto::KDF_ARGON2)?);
     let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(salt), &*master);
@@ -174,10 +180,13 @@ const PAD_EXTRA_MAX: usize = 8;
 const MAX_LAST_PLAIN: usize = KCHUNK - 1 + 4 + (PAD_BLOCK - 1) + PAD_EXTRA_MAX * PAD_BLOCK;
 pub(crate) const MAX_RECORD: usize = MAX_LAST_PLAIN + OVERHEAD;
 
-fn v10_header(salt: &[u8; SALT_LEN]) -> [u8; V10_HEADER_LEN] {
+/// v11'de son parçada dolgu alanı yoktur (dolgu çerçeve katmanındadır).
+const MAX_RECORD_V11: usize = KCHUNK + OVERHEAD;
+
+fn v10_header(salt: &[u8; SALT_LEN], version: u16) -> [u8; V10_HEADER_LEN] {
     let mut h = [0u8; V10_HEADER_LEN];
     h[..4].copy_from_slice(format::MAGIC);
-    h[4..6].copy_from_slice(&format::VERSION_KAOTIK_STREAM.to_le_bytes());
+    h[4..6].copy_from_slice(&version.to_le_bytes());
     h[6] = format::FORMAT_KAOTIK;
     h[7..39].copy_from_slice(salt);
     h[39] = crypto::KDF_ARGON2;
@@ -193,16 +202,17 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn new(password: &str, salt: [u8; SALT_LEN]) -> Result<Self> {
+    fn new(password: &str, salt: [u8; SALT_LEN], version: u16) -> Result<Self> {
         use aes_gcm::aead::KeyInit as _;
         use chacha20poly1305::aead::KeyInit;
-        let keys = derive_keys(password, &salt, V10_LABELS)?;
+        let labels = if version == format::VERSION_KAOTIK_FRAMED { V11_LABELS } else { V10_LABELS };
+        let keys = derive_keys(password, &salt, labels)?;
         Ok(Self {
             xchacha: chacha20poly1305::XChaCha20Poly1305::new((&*keys.xchacha).into()),
             aes: aes_gcm::Aes256Gcm::new((&*keys.aes).into()),
             chaos: keys.chaos,
             salt,
-            header: v10_header(&salt),
+            header: v10_header(&salt, version),
         })
     }
 
@@ -322,6 +332,15 @@ fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
+/// Kayıt uzunluğu sınırları (sürüme göre).
+fn record_range(framed: bool) -> std::ops::RangeInclusive<usize> {
+    if framed {
+        OVERHEAD..=MAX_RECORD_V11
+    } else {
+        OVERHEAD + 4..=MAX_RECORD
+    }
+}
+
 /// Kayıt uzunluğu; temiz EOF → None, yarım alan → hata.
 fn read_len<R: Read>(r: &mut R) -> Result<Option<usize>> {
     let mut b = [0u8; 4];
@@ -337,8 +356,22 @@ fn batch_len() -> usize {
     crate::par::workers().max(1)
 }
 
-pub(crate) fn encrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &str) -> Result<()> {
-    let ctx = Ctx::new(password, crypto::gen_salt()?)?;
+/// v11 (varsayılan): `opts` ile çerçevelenmiş düz metin. `None` → eski v10 (yalnızca testlerde).
+pub(crate) fn encrypt_stream<R: Read, W: Write>(
+    r: R,
+    w: W,
+    password: &str,
+    opts: Option<crate::frame::FrameOptions>,
+) -> Result<()> {
+    match opts {
+        Some(o) => encrypt_chunks(crate::frame::FrameReader::new(r, o), w, password, true),
+        None => encrypt_chunks(r, w, password, false),
+    }
+}
+
+fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, framed: bool) -> Result<()> {
+    let version = if framed { format::VERSION_KAOTIK_FRAMED } else { format::VERSION_KAOTIK_STREAM };
+    let ctx = Ctx::new(password, crypto::gen_salt()?, version)?;
     w.write_all(&ctx.header)?;
     let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
     let mut index = 0u64;
@@ -349,10 +382,12 @@ pub(crate) fn encrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &s
             let c = &mut batch[n];
             c.len = fill(&mut r, &mut c.buf[..KCHUNK])?;
             c.index = index;
-            // Tam dolmayan parça sondur (dosya KCHUNK'ın katıysa son parça boş veri + dolgu).
+            // Tam dolmayan parça sondur (veri KCHUNK'ın katıysa son parça boştur).
             c.last = c.len < KCHUNK;
             if c.last {
-                add_padding(c)?;
+                if !framed {
+                    add_padding(c)?;
+                }
                 done = true;
             }
             index = index.checked_add(1).ok_or_else(|| Error::Format("Too many chunks".into()))?;
@@ -369,18 +404,35 @@ pub(crate) fn encrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &s
     Ok(())
 }
 
-/// Başlığın ilk 7 baytı (magic/sürüm/format) okunduktan sonra çağrılır.
-pub(crate) fn decrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &str) -> Result<()> {
+/// Başlığın ilk 7 baytı (magic/sürüm/format) okunduktan sonra çağrılır. v11'de çerçeve bilgisi döner.
+pub(crate) fn decrypt_stream<R: Read, W: Write>(
+    r: R,
+    w: W,
+    password: &str,
+    version: u16,
+) -> Result<Option<crate::frame::FrameInfo>> {
+    if version == format::VERSION_KAOTIK_FRAMED {
+        let mut fw = crate::frame::FrameWriter::new(w);
+        decrypt_chunks(r, &mut fw, password, version)?;
+        Ok(Some(fw.finish()?.1))
+    } else {
+        decrypt_chunks(r, w, password, version).map(|_| None)
+    }
+}
+
+fn decrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, version: u16) -> Result<()> {
     let bad = || Error::Crypto("Decryption failed".into());
+    let framed = version == format::VERSION_KAOTIK_FRAMED;
+    let range = record_range(framed);
     let mut salt = [0u8; SALT_LEN];
     let mut kdf = [0u8; 1];
     r.read_exact(&mut salt)?;
     r.read_exact(&mut kdf)?;
     if kdf[0] != crypto::KDF_ARGON2 {
-        return Err(Error::Format("Unsupported KDF for kaotik v10".into()));
+        return Err(Error::Format("Unsupported KDF for kaotik v10/v11".into()));
     }
     let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
-    let ctx = Ctx::new(password, salt)?;
+    let ctx = Ctx::new(password, salt, version)?;
     let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
     let mut index = 0u64;
     loop {
@@ -388,7 +440,7 @@ pub(crate) fn decrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &s
         let mut done = false;
         while n < batch.len() && !done {
             let len = pending;
-            if !(OVERHEAD + 4..=MAX_RECORD).contains(&len) {
+            if !range.contains(&len) {
                 return Err(bad());
             }
             let c = &mut batch[n];
@@ -416,7 +468,7 @@ pub(crate) fn decrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &s
         crate::par::for_each_mut(&mut batch[..n], |c| open_chunk(&ctx, c, inner))?;
         for c in &batch[..n] {
             let mut end = c.len;
-            if c.last {
+            if c.last && !framed {
                 let mut p = [0u8; 4];
                 p.copy_from_slice(&c.buf[end - 4..end]);
                 let pad = u32::from_le_bytes(p) as usize;
@@ -425,14 +477,16 @@ pub(crate) fn decrypt_stream<R: Read, W: Write>(mut r: R, mut w: W, password: &s
             w.write_all(&c.buf[..end])?;
         }
         if done {
+            w.flush()?;
             return Ok(());
         }
     }
 }
 
-/// v10 dosya yapısını denetler (parola gerekmez).
-pub(crate) fn verify_stream<R: Read>(mut r: R) -> Result<()> {
-    let bad = || Error::Format("Invalid kaotik v10 structure".into());
+/// v10/v11 dosya yapısını denetler (parola gerekmez).
+pub(crate) fn verify_stream<R: Read>(mut r: R, version: u16) -> Result<()> {
+    let bad = || Error::Format("Invalid kaotik v10/v11 structure".into());
+    let range = record_range(version == format::VERSION_KAOTIK_FRAMED);
     let mut rest = [0u8; SALT_LEN + 1];
     r.read_exact(&mut rest)?;
     if rest[SALT_LEN] != crypto::KDF_ARGON2 {
@@ -440,7 +494,7 @@ pub(crate) fn verify_stream<R: Read>(mut r: R) -> Result<()> {
     }
     let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
     loop {
-        if !(OVERHEAD + 4..=MAX_RECORD).contains(&pending) {
+        if !range.contains(&pending) {
             return Err(bad());
         }
         let skipped = std::io::copy(&mut (&mut r).take(pending as u64), &mut std::io::sink())?;

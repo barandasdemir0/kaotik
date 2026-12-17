@@ -20,6 +20,9 @@ pub const VERSION_AES_STREAM: u16 = 8;
 pub const VERSION_KAOTIK_CASCADE: u16 = 9;
 /// Kaotik v10: v9 kaskadı 1 MiB'lık bağımsız parçalarda (akışlı, paralel, boyut sınırı yok).
 pub const VERSION_KAOTIK_STREAM: u16 = 10;
+/// Kaotik v11: v10 parçaları; düz metin çerçevelidir (PADMÉ dolgusu, isteğe bağlı gönderen imzası,
+/// üst bilgi, açık bitiş işareti — bkz. `frame`).
+pub const VERSION_KAOTIK_FRAMED: u16 = 11;
 
 pub const FORMAT_KAOTIK: u8 = 0x01;
 pub const FORMAT_KYBER: u8 = 0x02;

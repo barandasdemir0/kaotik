@@ -82,6 +82,9 @@ enum Commands {
         polymorphic: bool,
         #[arg(long)]
         quantum_canary: bool,
+        /// Gönderen olarak imzala (yalnızca kaotik mod; <ad>.sigkey). İmza şifrenin içindedir.
+        #[arg(long)]
+        sign_with: Option<String>,
     },
     /// Çöz: --input, --output, --password, --mode; kyber için --key-file
     Decrypt {
@@ -111,6 +114,9 @@ enum Commands {
         polymorphic: bool,
         #[arg(long)]
         quantum_canary: bool,
+        /// Yalnızca bu göndericinin (<ad>.sigpub) geçerli imzasını taşıyan dosyayı kabul et (kaotik mod).
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Dosya yapısını doğrula (header + format); parola gerekmez.
     Verify {
@@ -385,6 +391,23 @@ fn select_secret_key(
         (None, None, false) => load_shares(shares),
         _ => Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
     }
+}
+
+/// Parolalı (kaotik v11) dosyada imza bilgisi; imzasız dosyada yalnızca `--from` varsa konuşur.
+fn check_frame_sender(
+    info: Option<&kaotik::frame::FrameInfo>,
+    expected: Option<&kaotik::signfile::VerifyingKey>,
+) -> kaotik::Result<()> {
+    let signer = info.and_then(|i| i.signer.as_ref());
+    if let Some(s) = signer {
+        eprintln!("Signed by: {} (Ed25519 + ML-DSA-87 + SLH-DSA, valid)", s.fingerprint());
+    }
+    if let Some(exp) = expected {
+        if !signer.is_some_and(|s| s.to_bytes() == exp.to_bytes()) {
+            return Err(kaotik::Error::Crypto(format!("File is not signed by {}", exp.fingerprint())));
+        }
+    }
+    Ok(())
 }
 
 /// Gönderen bilgisini yazar; `--from` verildiyse eşleşmeyi zorunlu kılar.
@@ -667,7 +690,16 @@ fn run() -> kaotik::Result<()> {
             entropy_poison,
             polymorphic,
             quantum_canary,
+            sign_with,
         } => {
+            let signer = match &sign_with {
+                Some(_) if mode.to_lowercase() != "kaotik" => {
+                    return Err(kaotik::Error::Format("--sign-with works with kaotik mode only".into()))
+                }
+                Some(p) => Some(load_signing_key(p)?),
+                None => None,
+            };
+            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, ..Default::default() };
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
@@ -701,7 +733,7 @@ fn run() -> kaotik::Result<()> {
                     let (guard, f) = AtomicOutput::create(&output)?;
                     let mut w = io::BufWriter::with_capacity(1 << 20, f);
                     match mode.to_lowercase().as_str() {
-                        "kaotik" => encrypt_kaotik(reader, &mut w, &ctx_pwd)?,
+                        "kaotik" => kaotik::encrypt_kaotik_with(reader, &mut w, &ctx_pwd, frame_opts())?,
                         "aes" => encrypt_aes(reader, &mut w, &ctx_pwd)?,
                         "kyber" => {
                             let path = key_out.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-out".into()))?;
@@ -724,7 +756,7 @@ fn run() -> kaotik::Result<()> {
             let result = (|| -> kaotik::Result<()> {
                 let mut tmp_out = Vec::new();
                 match mode.to_lowercase().as_str() {
-                    "kaotik" => encrypt_kaotik(&mut input_reader, &mut tmp_out, &ctx_pwd)?,
+                    "kaotik" => kaotik::encrypt_kaotik_with(&mut input_reader, &mut tmp_out, &ctx_pwd, frame_opts())?,
                     "aes" => encrypt_aes(&mut input_reader, &mut tmp_out, &ctx_pwd)?,
                     "kyber" => {
                         let path = key_out.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-out".into()))?;
@@ -790,7 +822,15 @@ fn run() -> kaotik::Result<()> {
             entropy_poison,
             polymorphic,
             quantum_canary,
+            from,
         } => {
+            let expected = match &from {
+                Some(_) if mode.to_lowercase() != "kaotik" => {
+                    return Err(kaotik::Error::Format("--from works with kaotik mode only".into()))
+                }
+                Some(p) => Some(kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)?),
+                None => None,
+            };
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
             let mutation_seed = if mutating {
@@ -817,7 +857,10 @@ fn run() -> kaotik::Result<()> {
                         let (guard, out) = AtomicOutput::create(&output)?;
                         let mut w = io::BufWriter::with_capacity(1 << 20, out);
                         match mode.to_lowercase().as_str() {
-                            "kaotik" => decrypt_kaotik(reader, &mut w, &ctx_pwd)?,
+                            "kaotik" => {
+                                let info = kaotik::decrypt_kaotik_full(reader, &mut w, &ctx_pwd)?;
+                                check_frame_sender(info.as_ref(), expected.as_ref())?;
+                            }
                             "aes" => decrypt_aes(reader, &mut w, &ctx_pwd)?,
                             "kyber" => {
                                 let path = key_file.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-file".into()))?;
@@ -863,7 +906,10 @@ fn run() -> kaotik::Result<()> {
                 let mut out_buf = Vec::new();
 
                 match mode.to_lowercase().as_str() {
-                    "kaotik" => decrypt_kaotik(&mut reader, &mut out_buf, &ctx_pwd)?,
+                    "kaotik" => {
+                        let info = kaotik::decrypt_kaotik_full(&mut reader, &mut out_buf, &ctx_pwd)?;
+                        check_frame_sender(info.as_ref(), expected.as_ref())?;
+                    }
                     "aes" => decrypt_aes(&mut reader, &mut out_buf, &ctx_pwd)?,
                     "kyber" => {
                         let path = key_file.ok_or_else(|| kaotik::Error::Format("Kyber requires --key-file".into()))?;
