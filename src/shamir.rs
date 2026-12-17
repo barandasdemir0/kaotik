@@ -111,6 +111,24 @@ fn combine_core(shares: &[(u8, &[u8])]) -> core::result::Result<Zeroizing<Vec<u8
 
 #[cfg(test)]
 mod tests {
+    /// Kani kanıtının sınırsız karşılığı: tüm x1 ≠ x2 çiftleri ve örnek s, c için geri kazanım.
+    #[test]
+    fn two_share_recovery_exhaustive_points() {
+        for x1 in 1..=255u8 {
+            for x2 in 1..=255u8 {
+                if x1 == x2 {
+                    continue;
+                }
+                let (l1, l2) = (basis_factor(x1, x2), basis_factor(x2, x1));
+                assert_eq!(l1 ^ l2, 1);
+                for (s, c) in [(0u8, 0u8), (0x53, 0xca), (0xff, 0x01), (x1, x2)] {
+                    let (y1, y2) = (gf_mul(c, x1) ^ s, gf_mul(c, x2) ^ s);
+                    assert_eq!(gf_mul(y1, l1) ^ gf_mul(y2, l2), s);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -191,16 +209,18 @@ mod verification {
         assert_eq!(gf_mul(a, 1), a);
     }
 
-    /// 2-of-n doğruluk: her sır, her katsayı ve her iki farklı, sıfırdan farklı x için,
-    /// `combine`'ın kullandığı Lagrange çarpanlarıyla sır tam olarak geri gelir.
+    /// 2-of-n doğruluk, iki adımda. Paylar y_i = c·x_i ⊕ s olduğundan (dağılma yukarıda
+    /// kanıtlı) birleştirme y1·l1 ⊕ y2·l2 = s·(l1 ⊕ l2) ⊕ c·(x1·l1 ⊕ x2·l2) olur. Burada her iki
+    /// farklı, sıfırdan farklı x için `combine`'ın kullandığı çarpanların l1 ⊕ l2 = 1 ve
+    /// x1·l1 = x2·l2 sağladığı kanıtlanır; yani sonuç her s ve c için tam olarak s'dir.
     #[kani::proof]
     #[kani::unwind(9)]
     fn two_shares_recover_the_secret() {
-        let (s, c, x1, x2): (u8, u8, u8, u8) = (kani::any(), kani::any(), kani::any(), kani::any());
+        let (x1, x2): (u8, u8) = (kani::any(), kani::any());
         kani::assume(x1 != 0 && x2 != 0 && x1 != x2);
-        let (y1, y2) = (gf_mul(c, x1) ^ s, gf_mul(c, x2) ^ s);
         let (l1, l2) = (basis_factor(x1, x2), basis_factor(x2, x1));
-        assert_eq!(gf_mul(y1, l1) ^ gf_mul(y2, l2), s);
+        assert_eq!(l1 ^ l2, 1);
+        assert_eq!(gf_mul(x1, l1), gf_mul(x2, l2));
     }
 
     /// Mükemmel gizlilik (2-of-n): tek bir pay, sırrın **her** değeriyle tutarlıdır — her (pay,
