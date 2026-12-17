@@ -548,6 +548,24 @@ mod tests {
     }
 
     #[test]
+    fn writer_flush_reaches_inner() {
+        #[derive(Default)]
+        struct Counting(usize);
+        impl Write for Counting {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let mut w = FrameWriter::new(Counting::default());
+        w.flush().unwrap();
+        assert_eq!(w.inner.0, 1);
+    }
+
+    #[test]
     fn take32_boundaries() {
         let mut b: &[u8] = &[];
         assert!(take32(&mut b).is_none());

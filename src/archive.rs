@@ -343,6 +343,48 @@ mod tests {
     }
 
     #[test]
+    fn path_limits_and_time_conversion() {
+        assert!(safe_rel_path("").is_none());
+        let comp = "a".repeat(MAX_COMPONENT);
+        assert!(safe_rel_path(&comp).is_some());
+        assert!(safe_rel_path(&format!("{comp}a")).is_none());
+        // Toplam uzunluk sınırı: tam MAX_PATH kabul, bir fazlası ret.
+        let mut p = String::new();
+        while p.len() + 101 <= MAX_PATH {
+            p.push_str(&"b".repeat(100));
+            p.push('/');
+        }
+        p.push_str(&"c".repeat(MAX_PATH - p.len()));
+        assert_eq!(p.len(), MAX_PATH);
+        assert!(safe_rel_path(&p).is_some());
+        assert!(safe_rel_path(&format!("{p}c")).is_none());
+        let e = std::time::UNIX_EPOCH;
+        let s = std::time::Duration::from_secs(5);
+        assert_eq!(system_time(5), e + s);
+        assert_eq!(system_time(-5), e - s);
+        assert_eq!(system_time(0), e);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_modes_survive_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tmp("mode");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x"), b"x").unwrap();
+        std::fs::set_permissions(src.join("x"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(mode_of(&std::fs::metadata(src.join("x")).unwrap()), 0o640);
+        let mut ar = Vec::new();
+        DirReader::new(&src).unwrap().read_to_end(&mut ar).unwrap();
+        let dst = tmp("mode-dst");
+        extract(&ar[..], &dst).unwrap();
+        let m = std::fs::metadata(dst.join("x")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(m, 0o640);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
     fn roundtrip_tree() {
         let src = tmp("src");
         std::fs::create_dir_all(src.join("a/b")).unwrap();
@@ -398,6 +440,51 @@ mod tests {
         for bad in [&good[..good.len() - 1], &[&good[..], b"z"].concat()[..]] {
             let dst = tmp("trunc");
             assert!(extract(bad, &dst).is_err());
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+
+    #[test]
+    fn headers_cleanup_and_mode_bits() {
+        // v1 (zamansız) okunur; bilinmeyen sürüm reddedilir.
+        let good = archive(&[(TAG_DIR, "d", b""), (TAG_FILE, "d/ok", b"data")]);
+        let dst = tmp("v1");
+        assert_eq!(extract(&good[..], &dst).unwrap(), (1, 1));
+        assert_eq!(std::fs::read(dst.join("d/ok")).unwrap(), b"data");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = |p: &str| std::fs::metadata(dst.join(p)).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(m("d/ok"), 0o644);
+            assert_eq!(m("d"), 0o744); // klasöre sahibi her zaman girebilir
+        }
+        // Var olan hedef: hata verir ama içine dokunulmaz.
+        assert!(extract(&good[..], &dst).is_err());
+        assert_eq!(std::fs::read(dst.join("d/ok")).unwrap(), b"data");
+        let _ = std::fs::remove_dir_all(&dst);
+        let mut wrong = good.clone();
+        wrong[4] = 3;
+        let dst = tmp("v3");
+        assert!(extract(&wrong[..], &dst).is_err());
+        assert!(!dst.exists());
+        // Yarıda kalan açma: yeni oluşturulan hedef silinir.
+        let dst = tmp("half");
+        assert!(extract(&good[..good.len() - 1], &dst).is_err());
+        assert!(!dst.exists());
+        // Mod alanındaki fazladan bitler yok sayılır.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut v = MAGIC_V1.to_vec();
+            v.push(TAG_FILE);
+            v.extend_from_slice(&1u16.to_be_bytes());
+            v.push(b'f');
+            v.extend_from_slice(&0o104_600u32.to_be_bytes());
+            v.extend_from_slice(&0u64.to_be_bytes());
+            v.push(TAG_END);
+            let dst = tmp("modebits");
+            extract(&v[..], &dst).unwrap();
+            assert_eq!(std::fs::metadata(dst.join("f")).unwrap().permissions().mode() & 0o7777, 0o600);
             let _ = std::fs::remove_dir_all(&dst);
         }
     }

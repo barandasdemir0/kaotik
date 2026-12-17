@@ -132,6 +132,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_parameter_bounds() {
+        for (k, n, ok) in [(0u8, 3u8, false), (1, 3, false), (2, 1, false), (3, 2, false), (2, 2, true), (2, 3, true), (5, 5, true), (255, 255, true)] {
+            let r = split(b"secret", k, n);
+            assert_eq!(r.is_ok(), ok, "k={k} n={n}");
+            if let Ok(sh) = r {
+                assert_eq!(sh.len(), n as usize);
+                let pick: Vec<(u8, &[u8])> = sh.iter().take(k as usize).map(|(x, y)| (*x, &y[..])).collect();
+                assert_eq!(&combine(&pick).unwrap()[..], b"secret", "k={k} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn combine_rejects_each_malformed_share_alone() {
+        let sh = split(b"abc", 2, 3).unwrap();
+        let (a, b) = ((sh[0].0, &sh[0].1[..]), (sh[1].0, &sh[1].1[..]));
+        assert!(combine(&[a, b]).is_ok());
+        assert!(combine(&[a, (0, b.1)]).is_err(), "x = 0 with the right length");
+        assert!(combine(&[a, (b.0, &b.1[..2])]).is_err(), "wrong length with a valid x");
+        assert!(combine(&[a, a]).is_err(), "duplicate");
+        assert!(combine(&[]).is_err());
+    }
+
+    #[test]
     fn field_axioms() {
         for a in 1..=255u8 {
             assert_eq!(gf_mul(a, gf_inv(a)), 1, "inverse of {a}");

@@ -195,5 +195,40 @@ mod tests {
         assert!(restore(&[s[1].clone(), s[1].clone()]).is_err());
         let other = split(&p, 2, 3).unwrap();
         assert!(restore(&[s[0].clone(), other[1].clone()]).is_err());
+        // Her ret kendi nedeniyle (son savunma olan sağlamaya kalmadan) yakalanmalı.
+        let msg = |l: &[String]| restore(l).unwrap_err().to_string();
+        assert!(msg(&[s[1].clone()]).contains("need 2"));
+        assert!(msg(&[s[1].clone(), s[1].clone()]).contains("need 2"));
+        let mut o = decode(&other[1]).unwrap();
+        let set = decode(&s[0]).unwrap();
+        o[2..4].copy_from_slice(&set[2..4]);
+        o[3] ^= 1; // aynı k, farklı set
+        let o = encode(&o).unwrap().join(" ");
+        assert!(msg(&[s[0].clone(), o]).contains("different backups"));
+        assert!(msg(&[]).contains("no words"));
+        assert!(msg(&["  ".into(), String::new()]).contains("no words"));
+        assert_eq!(share_check(b"abc"), [0x91, 0xc5, 0x43, 0xd7]);
+    }
+
+    #[test]
+    fn fingerprint_words_and_lengths() {
+        let zero = "0000-0000-0000-0000-0000-0000-0000-0000";
+        let w = fingerprint_words(zero).unwrap();
+        assert_eq!(w, "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about");
+        assert_eq!(
+            fingerprint_words(&"7f".repeat(16)).unwrap(),
+            "legal winner thank year wave sausage worth useful legal winner thank yellow"
+        );
+        let fp: String = (0..16).map(|i| format!("{:02x}", i * 17)).collect();
+        assert_eq!(&decode(&fingerprint_words(&fp).unwrap()).unwrap()[..], &(0..16).map(|i| i * 17).collect::<Vec<u8>>()[..]);
+        for bad in ["", &"0".repeat(30), &"0".repeat(34), &"g".repeat(32), &format!("{}é", "0".repeat(30))] {
+            assert!(fingerprint_words(bad).is_err(), "{bad:?}");
+        }
+        for n in [4usize, 8, 60, 64] {
+            assert_eq!(encode(&vec![1; n]).unwrap().len(), (n * 8 + n / 4).div_ceil(11));
+        }
+        for n in [0usize, 3, 5, 65, 68] {
+            assert!(encode(&vec![1; n]).is_err(), "{n}");
+        }
     }
 }
