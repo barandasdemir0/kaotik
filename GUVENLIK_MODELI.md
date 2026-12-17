@@ -168,6 +168,28 @@ Risk, gizli anahtar dosyasının korunmasına (yedek, disk şifreleme, OS anahta
 Yapay zekâ, 2^128 / 2^256 boyutundaki anahtar uzayını aramayı hızlandıramaz; tehlike neredeyse
 her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
 
+### Etiketsiz biçimler (dosyanın türü bile gizli)
+
+| Biçim | Dışarıdan görünen |
+|---|---|
+| Parolalı v12 (`encrypt`) | yalnızca boyut. Tuz rastgele, kayıtlar sabit uzunlukta, uzunluk alanı yok |
+| Anahtarlı v4 (`seal`) | yalnızca boyut. Elligator 2 (X25519) + Kemeleon (ML-KEM-1024), alıcı/eşik sayısı yok |
+| İnkâr edilebilir | yalnızca boyut. İki yarı aynı boyda; ikinci yarı gizli içerik ya da rastgele |
+| `.krep`, `.ktl`, imza, anahtar dosyaları | etiketli (bilinçli: biçimleri gereği açık bilgi taşırlar) |
+
+Testler: ki-kare (bayt dağılımı), Elligator temsilcilerinin ve Kemeleon kodlamasının bit dağılımı,
+ve 16 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
+Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantısı, dosyanın ne zaman ve
+nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
+anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
+
+### Ölçülen zamanlama (dudect)
+`src/timing.rs`: sabit ve rastgele girdi sınıfları arasında Welch t-testi, üç koşunun en küçüğü,
+eşik |t| < 10. Kaotik S-kutusu, GF(2⁸) çarpma, Shamir birleştirme ve etiket karşılaştırma geçer.
+GF(2⁸) çarpmada t bazen ~7'ye çıkar; ölçülen fark işlem başına ~0,002 ns'dir ve derlenmiş kodda
+dal yoktur (`cmov`), yani gürültüdür. Bu bir istatistik testidir, kanıt değil; amaç bir gerilemeyi
+CI'da yakalamaktır.
+
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
 - `ml-kem`, `ml-dsa`, `slh-dsa` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` sürüm adayı (rc).

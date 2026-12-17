@@ -172,6 +172,9 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 * **İmzalı, tekrarlanabilir sürümler** (`.github/workflows/release.yml`, `scripts/reproducible_build.sh`).
 * **Gönderen imzası** (`seal/encrypt --sign-with`, `open/decrypt --from`), **PADMÉ boyut gizleme**, **rekey**.
 * **Klasör şifreleme** (adlar ve yapı gizli), **son kullanma / iptal**, **kâğıt yedek** (27 kelime), **TPM 2.0**.
+* **Etiketsiz dosyalar**: yeni `encrypt` (v12) ve `seal` (v4) çıktıları rastgele veriden ayırt edilemez (Elligator 2 + Kemeleon); yalnızca boyut görünür.
+* **İnkâr edilebilir dosya** (iki parola), **eşikli şifreleme** (`seal --threshold 2`), **Reed–Solomon onarım verisi** (`--repair 5`), **zaman kilidi** (`timelock-lock --duration 24h`).
+* Parmak izi **12 kelime / QR**, klasör tarihleri korunur, ilerleme çubuğu, `completions` ve `man`.
 * **Öz test** her açılışta; **Kani** biçimsel kanıtları; Windows/macOS/Linux imzalı sürümler + SBOM + SLSA kökeni.
 * Ayrıntılar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md), güvenlik: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
 

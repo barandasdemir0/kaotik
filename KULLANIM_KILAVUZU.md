@@ -249,19 +249,19 @@ kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmu
 
 Not: mutation state dosyasi calisma dizininde `.kaotik_mutation_state` olarak tutulur.
 
-### 8.7 Plausible Deniability Katmanlari
-
-Decoy ve hidden katmanli kapsayici olusturma:
+### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 
 ```bash
-kaotik plausible-create --decoy-input normal.txt --hidden-input gizli.txt --output vault.pdn --decoy-password "DecoyParola16!" --hidden-password "AsilParola16!"
+kaotik plausible-create --decoy-input normal.txt --hidden-input gizli.txt -o kasa.kao --reserve 50M
+#   parolalar: --decoy-password / --hidden-password ya da KAOTIK_DECOY_PASSWORD / KAOTIK_HIDDEN_PASSWORD
+kaotik decrypt -i kasa.kao -o cikti      # hangi parola verilirse o içerik açılır
 ```
 
-Kapsayiciyi parola ile acma (hangi parola dogruysa o katman acilir):
-
-```bash
-kaotik plausible-open --input vault.pdn --output cikti.txt --password "DecoyParola16!"
-```
+Dosya iki eşit yarıdır ve hiçbir etiket taşımaz. Gizli içerik verilmezse ikinci yarı rastgele
+doldurulur. Bu yüzden ikinci yarının var olması, gizli bir içerik olduğunu **kanıtlamaz**; yalnızca
+bu modun kullanıldığını gösterir. `--reserve` her yarının en küçük boyudur: her seferinde aynı
+değeri (ör. hep 50M) kullanırsanız, küçük bir görünen içeriğin büyük dolgusu dikkat çekmez. Eski
+`PDN1` kapları `plausible-open` ile açılmaya devam eder.
 
 ### 8.8 Entropy Poisoning + Polymorphic + Quantum Canary
 
@@ -320,6 +320,9 @@ Kullanıcı tarafında: `sha256sum -c SHA256SUMS` ve
 | Fuzzing (libFuzzer) | `cd fuzz && cargo +nightly fuzz run keyfiles` (hedefler: `cargo fuzz list`) |
 | Kaotik üreteç istatistiği | `cargo test --release chaotic::tests::stat`, `cargo run --release --example chaos_stream \| dieharder -a -g 200` |
 | Tekrarlanabilir derleme | `scripts/reproducible_build.sh` |
+| Zamanlama sızıntısı (dudect, Welch t-testi) | `cargo test --release --lib timing -- --ignored --test-threads=1` (CI'da `timing` işi) |
+| Yeni ayrıştırıcıların fuzz'ı | `cd fuzz && cargo +nightly fuzz run formats` (arşiv, kâğıt, kart, gizli KEM, onarım, zaman kilidi, v4) |
+| Sürüm iş akışının kuru koşusu | PR açınca ya da Actions → release → *Run workflow*: derler, SBOM üretir, yayınlamaz |
 
 Son tam dieharder koşusu (`dieharder -a`, 114 test): **110 PASSED, 4 WEAK, 0 FAILED**; 4 WEAK sonuç
 `-Y 1` (belirsizliği çöz) ile yeniden çalıştırıldı, dördü de PASSED. (WEAK = p değeri %0,5'lik uçta;
@@ -382,3 +385,71 @@ anahtarlarını içeride tutar (X25519/ML-KEM'i değil); macOS'ta `--keyring` (A
 kaotik info dosya.kpq     # biçim, sürüm, alıcı sayısı — hiçbir şey çözmeden
 kaotik selftest           # bilinen-cevap testleri (zaten her açılışta otomatik çalışır)
 ```
+
+## 12. Etiketsiz biçimler, eşikli açma, onarım, zaman kilidi
+
+### Dosyalar artık hiçbir etiket taşımıyor
+Yeni parolalı dosyalar (`encrypt`, kaotik v12) ve anahtarlı dosyalar (`seal`, v4) **ilk bayttan son
+bayta kadar rastgele veriden ayırt edilemez**: sihirli sözcük, sürüm, alıcı sayısı, uzunluk alanı
+yoktur. Sürüm yalnızca şifrenin içine (anahtar türetme etiketleri ve doğrulanan ek veri) bağlıdır.
+- Anahtarlı dosyada geçici X25519 anahtarı **Elligator 2** ile, ML-KEM-1024 şifreli metni
+  **Kemeleon** kodlamasıyla rastgele görünen baytlara çevrilir (ikisi de geri çevrilip standart
+  çözme yapılır).
+- Görünen tek şey **boyuttur** (PADMÉ ile yuvarlanmış). `.kao` / `.kpq` uzantısı da bir ipucudur:
+  istediğiniz adı verebilirsiniz, açarken uzantıya bakılmaz.
+- Eski dosyalar her zaman açılır. Etiketli eski biçim gerekiyorsa: `seal --labeled`.
+- `kaotik info` etiketsiz dosya için yalnızca "tanınabilir etiket yok" der; bu kasıtlıdır.
+
+### Eşikli şifreleme (K kişi birlikte açar)
+```bash
+kaotik seal -i plan.pdf -o plan.kpq --to ali.pub --to ayse.pub --to can.pub --threshold 2
+kaotik open -i plan.kpq -o plan.pdf --key ali.key --also-key ayse.key   # iki anahtar aynı yerde
+# ya da herkes kendi bilgisayarında:
+kaotik share-open -i plan.kpq -o ayse.part --key ayse.key --to ali.pub  # Ayşe payını Ali'ye şifreler
+kaotik open -i plan.kpq -o plan.pdf --key ali.key --part ayse.part
+```
+Her alıcı yalnızca bir Shamir payı alır; eşikten azı hiçbir şey öğrenemez. Pay yalnızca o dosyaya
+bağlıdır (başka dosyada işe yaramaz). Eşikli dosyalarda `rekey` desteklenmez.
+
+### Onarım verisi (disk bozulmasına karşı)
+```bash
+kaotik seal -i arsiv.tar -o arsiv.kpq --to ali.pub --repair 5     # arsiv.kpq.krep de yazılır
+kaotik repair-create -i eski.kao --percent 10                      # sonradan da üretilebilir
+kaotik repair-check -i arsiv.kpq                                   # kaç parça bozuk, onarılabilir mi
+kaotik repair-fix -i arsiv.kpq -o arsiv-onarilmis.kpq
+```
+Reed–Solomon (GF(2⁸), Cauchy) parçaları dosyaya serpiştirilir: art arda bozulan bir bölge de
+onarılır. `--percent 5` yaklaşık %5 ek yer tutar ve dosyanın en fazla ~%5'i kadar bozulmayı
+düzeltir. Onarılan dosyanın tamamı SHA-256 ile doğrulanır. Not: `.krep` dosyası **etiketlidir**
+(şifreli verinin sağlamasını taşır, içeriği değil); gizlilik gerekiyorsa onu ayrı bir yerde tutun.
+
+### Zaman kilidi
+```bash
+kaotik timelock-lock -i mektup.txt -o mektup.ktl --duration 24h
+kaotik timelock-open -i mektup.ktl -o mektup.txt     # kesilirse aynı komut kaldığı yerden sürer
+```
+Dosya, sırayla yapılması gereken T kare alma işleminden sonra açılır (RSW bulmacası). Paralel
+çalıştırmak hızlandırmaz. Süre **bu bilgisayarın** hızıyla ölçülür; çok daha hızlı bir işlemci
+(tipik olarak en çok ~10×) daha erken açabilir. Bu bir "en az bu kadar hesap" garantisidir, saat
+değildir. Kilitleyen kişi anahtarı bildiği için dosyayı anında açabilecek bir kopyayı kendisi
+tutmamalıdır. `.ktl` dosyası etiketlidir (açmak için N ve T gerekir).
+
+### Parmak izini karşılaştırmak
+```bash
+kaotik fingerprint ali.pub          # onaltılık + 12 kelime
+kaotik fingerprint ali.pub --qr     # terminale QR kodu: karşı taraf telefonuyla okur
+```
+Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağlama ile.
+
+### Diğer kolaylıklar
+- **Klasör tarihleri**: klasör şifrelemede dosya ve klasörlerin değişiklik zamanı korunur
+  (Windows'ta yalnızca dosyalarınki). Eski arşivler açılmaya devam eder.
+- **İlerleme çubuğu**: 16 MiB'den büyük dosyalarda, çıktı bir terminalse. Kapatmak için
+  `KAOTIK_NO_PROGRESS=1`.
+- **Kabuk tamamlama ve man**: `kaotik completions bash|zsh|fish|powershell|elvish`,
+  `kaotik man --dir /usr/local/share/man/man1`.
+- **Eski dosyayı yeni biçime taşımak**: `kaotik migrate -i eski.kao -o yeni.kao --to kaotik`
+  (isteğe bağlı `--new-password`). Argon2id maliyeti (64 MiB) biçimin parçasıdır: etiketsiz
+  dosyada maliyeti saklayacak bir alan yoktur, bu yüzden açan taraf ayrıca hiçbir şey bilmek zorunda
+  kalmaz. Kaba kuvvete karşı asıl koruma parolanın kendisidir; otomatik üretilen parolalar
+  (~100 bit) için Argon2 maliyetini artırmanın pratik bir katkısı yoktur.

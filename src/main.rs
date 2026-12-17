@@ -2171,8 +2171,13 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
         Commands::Info { input } => print_info(&input),
         Commands::RepairCreate { input, percent, output } => make_repair(&input, percent, output),
         Commands::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "kaotik", &mut io::stdout());
-            Ok(())
+            // Önce belleğe: clap_complete yazma hatasında (ör. kapanan boru) panikler.
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "kaotik", &mut buf);
+            match io::stdout().write_all(&buf) {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                r => Ok(r?),
+            }
         }
         Commands::Man { dir } => {
             std::fs::create_dir_all(&dir)?;
