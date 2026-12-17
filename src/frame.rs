@@ -649,6 +649,22 @@ mod tests {
     }
 
     #[test]
+    fn every_truncation_rejected_and_small_frame_limit() {
+        let full = frame(&[3u8; 300], FrameOptions { meta: Some(b"mm".to_vec()), pad: true, ..Default::default() });
+        assert!(parse(&full).is_ok());
+        // Başlık ortasında, çerçeve ortasında ya da END'den önce: her kesim reddedilir.
+        for cut in 0..full.len() {
+            assert!(parse(&full[..cut]).is_err(), "cut {cut}");
+        }
+        // META/SIG yükü en çok tam 64 KiB.
+        let max = MAX_SMALL_FRAME as usize;
+        let at = frame(b"x", FrameOptions { meta: Some(vec![0; max]), ..Default::default() });
+        assert_eq!(parse(&at).unwrap().1.meta.map(|m| m.len()), Some(max));
+        let over = frame(b"x", FrameOptions { meta: Some(vec![0; max + 1]), ..Default::default() });
+        assert!(parse(&over).is_err());
+    }
+
+    #[test]
     fn rejects_bad_structure_and_forged_signature() {
         let sk = SigningKey::generate().unwrap();
         let data = vec![5u8; 1000];

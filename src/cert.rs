@@ -153,6 +153,14 @@ mod tests {
         long.push(0);
         assert!(Certificate::parse(&long).is_err());
         assert!(certify(&master, &c, "a\nb", 1).is_err());
+        // Ad sınırı: tam MAX_LABEL bayt kabul, bir fazlası (yazarken de okurken de) red.
+        let at = certify(&master, &c, &"a".repeat(MAX_LABEL), 1).unwrap();
+        Certificate::parse(&at).unwrap().verify(&c).unwrap();
+        assert!(certify(&master, &c, &"a".repeat(MAX_LABEL + 1), 1).is_err());
+        let mut over = at.clone();
+        over[41..43].copy_from_slice(&((MAX_LABEL + 1) as u16).to_be_bytes());
+        over.insert(43, b'a');
+        assert!(Certificate::parse(&over).is_err());
         assert!(certify(&master, b"not a card", "x", 1).is_err());
     }
 }
