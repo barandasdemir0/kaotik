@@ -446,7 +446,7 @@ fn regenerate_fy(checkpoints: &[ChaosGen], n: usize, parallel: bool) -> Result<Z
 /// okunmaz. 256 bayt 32 kelime olarak **her bayt için tamamen** taranır; doğru kelime yalnızca
 /// maskeyle seçilir (`subtle`: derleyici dallanmaya çeviremez). Önbellek-zamanlama saldırısı
 /// (aynı makinedeki başka bir süreç/VM) hangi baytın okunduğunu göremez.
-fn ct_substitute(data: &mut [u8], table: &[u8; 256], parallel: bool) {
+pub(crate) fn ct_substitute(data: &mut [u8], table: &[u8; 256], parallel: bool) {
     use subtle::{ConditionallySelectable, ConstantTimeEq};
     let mut words = Zeroizing::new([0u64; 32]);
     for (w, c) in words.iter_mut().zip(table.chunks_exact(8)) {

@@ -94,6 +94,15 @@ jobs:
           cd fuzz
           for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done
 
+  # Zamanlama sızıntısı (dudect): S-kutusu, GF(2⁸), Shamir birleştirme, AEAD etiket denetimi.
+  # Sabit / rastgele girdi sınıfları arasında Welch t-testi; |t| > 10 üç ölçümde birden → başarısız.
+  timing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
+
   # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
   # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
   kani:

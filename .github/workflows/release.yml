@@ -13,12 +13,22 @@ name: Release
 #   keys/release.sigpub dosyasını depoya ekleyin;
 #   gizli anahtarı base64 olarak KAOTIK_RELEASE_SIGNING_KEY, parolasını KAOTIK_RELEASE_KEY_PASSWORD
 #   adıyla depo "Secrets"ına ekleyin.
+#
+# Kuru çalıştırma: PR'larda ve elle ("Run workflow") aynı derleme matrisi + öz testler + SBOM +
+# SHA256SUMS üretilir, ama imzalanmaz ve yayımlanmaz. Böylece ilk gerçek etiketten önce tüm
+# platformların derlendiği görülür.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # Dosya adlarındaki sürüm: etikette etiket adı, kuru çalıştırmada "dryrun".
+  REL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dryrun' }}
 
 jobs:
   build:
@@ -51,7 +61,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           scripts/reproducible_build.sh dist
-          mv dist/kaotik "dist/kaotik-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mv dist/kaotik "dist/kaotik-${REL}-${{ matrix.name }}"
       - name: Build (Windows / macOS)
         if: runner.os != 'Linux'
         shell: bash
@@ -61,7 +71,7 @@ jobs:
         run: |
           cargo build --release --locked --offline --bin kaotik --target ${{ matrix.target }}
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/kaotik${{ matrix.exe }}" "dist/kaotik-${GITHUB_REF_NAME}-${{ matrix.name }}${{ matrix.exe }}"
+          cp "target/${{ matrix.target }}/release/kaotik${{ matrix.exe }}" "dist/kaotik-${REL}-${{ matrix.name }}${{ matrix.exe }}"
       - name: Self-test on the target machine
         if: ${{ !matrix.cross }}
         shell: bash
@@ -72,8 +82,31 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  dry-run:
+    needs: build
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
+          python3 -c "import json;d=json.load(open('kaotik-sbom.json'));assert d['bomFormat']=='CycloneDX';print(len(d['components']),'components')"
+      - name: Checksums (not signed, not published)
+        run: |
+          cd dist
+          sha256sum kaotik-* | tee SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+
   release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write # sürüm oluşturma
@@ -90,7 +123,7 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --locked
           cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
-          mv kaotik-sbom.json "dist/kaotik-${GITHUB_REF_NAME}-sbom.cdx.json"
+          mv kaotik-sbom.json "dist/kaotik-${REL}-sbom.cdx.json"
       - name: Checksums
         run: |
           cd dist
@@ -109,7 +142,7 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/release.sigkey"
           printf '%s' "$KAOTIK_RELEASE_SIGNING_KEY" | base64 -d > "$key"
-          bin="dist/kaotik-${GITHUB_REF_NAME}-x86_64-linux"
+          bin="dist/kaotik-${REL}-x86_64-linux"
           "$bin" sign -i dist/SHA256SUMS --key "$key" -o dist/SHA256SUMS.sig
           shred -u "$key" 2>/dev/null || rm -f "$key"
           # Yayımlamadan önce depodaki açık anahtarla doğrula.
@@ -122,13 +155,13 @@ jobs:
       - name: SBOM attestation
         uses: actions/attest-sbom@v2
         with:
-          subject-path: "dist/kaotik-${{ github.ref_name }}-x86_64-linux"
-          sbom-path: "dist/kaotik-${{ github.ref_name }}-sbom.cdx.json"
+          subject-path: "dist/kaotik-${{ env.REL }}-x86_64-linux"
+          sbom-path: "dist/kaotik-${{ env.REL }}-sbom.cdx.json"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Doğrulama:
+          gh release create "$REL" dist/* --title "$REL" --notes "Doğrulama:
           sha256sum -c SHA256SUMS --ignore-missing
           kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub
           gh attestation verify <ikili> --repo ${GITHUB_REPOSITORY}   # SLSA kökeni

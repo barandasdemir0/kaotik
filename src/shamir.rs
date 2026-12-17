@@ -24,7 +24,7 @@ pub(crate) fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 }
 
 /// Ters: a²⁵⁴ (a ≠ 0). Sabit üs, sabit süre.
-fn gf_inv(a: u8) -> u8 {
+pub(crate) fn gf_inv(a: u8) -> u8 {
     let mut r = 1u8;
     let mut base = a;
     let mut e = 254u8;

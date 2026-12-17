@@ -37,3 +37,8 @@ name = "keyfiles"
 path = "fuzz_targets/keyfiles.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
