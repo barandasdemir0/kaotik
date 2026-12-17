@@ -85,6 +85,9 @@ enum Commands {
         /// Gönderen olarak imzala (yalnızca kaotik mod; <ad>.sigkey). İmza şifrenin içindedir.
         #[arg(long)]
         sign_with: Option<String>,
+        /// Bozulmaya karşı onarım verisi de yaz (<çıktı>.krep; yüzde, ör. 5). `kaotik repair-fix` ile onarılır.
+        #[arg(long)]
+        repair: Option<u8>,
     },
     /// Çöz: --input, --output, --password, --mode; kyber için --key-file
     Decrypt {
@@ -317,6 +320,9 @@ enum Commands {
         /// Eski etiketli v3 biçimini yaz (varsayılan v4: dosyanın tamamı rastgele bayttan ayırt edilemez).
         #[arg(long)]
         labeled: bool,
+        /// Bozulmaya karşı onarım verisi de yaz (<çıktı>.krep; yüzde, ör. 5). `kaotik repair-fix` ile onarılır.
+        #[arg(long)]
+        repair: Option<u8>,
     },
     /// Eşikli dosyadan kendi payınızı çıkarır (dosyayı açmaz). Payı birleştirecek kişiye `--to` ile
     /// şifreleyin; o kişi `open --part` ile toplar.
@@ -443,6 +449,35 @@ enum Commands {
     },
     /// Dosyanın ne olduğunu gösterir (biçim, sürüm, alıcı sayısı, anahtar kartı, son kullanma…).
     /// Hiçbir şey çözmez, parola/anahtar istemez.
+    /// Onarım verisi üretir (<dosya>.krep): disk bozulmasında dosyayı geri kurmak için Reed–Solomon.
+    RepairCreate {
+        #[arg(short, long)]
+        input: String,
+        /// Onarım verisinin dosyaya oranı (yüzde). %5 → ~%5 ek yer; aynı oranda bozulma onarılır.
+        #[arg(long, default_value_t = 5)]
+        percent: u8,
+        /// Varsayılan: <girdi>.krep
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Dosyayı onarım verisiyle denetler (değiştirmez).
+    RepairCheck {
+        #[arg(short, long)]
+        input: String,
+        /// Varsayılan: <girdi>.krep
+        #[arg(long)]
+        with: Option<String>,
+    },
+    /// Bozuk dosyayı onarım verisiyle onarır.
+    RepairFix {
+        #[arg(short, long)]
+        input: String,
+        #[arg(long)]
+        with: Option<String>,
+        /// Onarılmış dosya (varsayılan: girdinin yerine, güvenli biçimde).
+        #[arg(short, long)]
+        output: Option<String>,
+    },
     Info {
         input: String,
     },
@@ -1168,7 +1203,36 @@ fn run() -> kaotik::Result<()> {
     // Bilinen-cevap testleri (~ms): bozuk ikili / donanım hatası şifrelemeyi sessizce bozamaz.
     kaotik::selftest::run()?;
     let state_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let post_repair = match &cli.command {
+        Commands::Encrypt { output, repair: Some(p), .. } | Commands::Seal { output, repair: Some(p), .. } => {
+            Some((output.clone(), *p))
+        }
+        _ => None,
+    };
+    let result = dispatch(cli, &state_dir);
+    if let (Ok(()), Some((out, pct))) = (&result, post_repair) {
+        if out == "-" {
+            return Err(kaotik::Error::Format("--repair needs a file output".into()));
+        }
+        make_repair(&out, pct, None)?;
+    }
+    result
+}
 
+fn make_repair(input: &str, pct: u8, output: Option<String>) -> kaotik::Result<()> {
+    let f = File::open(input)?;
+    let len = f.metadata()?.len();
+    let out = output.unwrap_or_else(|| format!("{input}.krep"));
+    let (guard, o) = AtomicOutput::create(&out)?;
+    let mut w = io::BufWriter::new(o);
+    kaotik::repair::create(io::BufReader::new(f), len, pct, &mut w)?;
+    guard.commit(w)?;
+    eprintln!("Repair data: {out} ({pct}%; keep it next to the file)");
+    Ok(())
+}
+
+fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
+    let state_dir = state_dir.to_path_buf();
     match cli.command {
         Commands::Encrypt {
             input,
@@ -1185,6 +1249,7 @@ fn run() -> kaotik::Result<()> {
             polymorphic,
             quantum_canary,
             sign_with,
+            repair: _,
         } => {
             let signer = match &sign_with {
                 Some(_) if mode.to_lowercase() != "kaotik" => {
@@ -1832,7 +1897,7 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Secret key: {key_path}");
             write_public_card(&km, &pub_path)
         }
-        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled } => {
+        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled, repair: _ } => {
             let pks = load_public_keys(&to, &revoked)?;
             let signer = match sign_with {
                 Some(p) => Some(load_signing_key(&p)?),
@@ -1964,6 +2029,42 @@ fn run() -> kaotik::Result<()> {
             Ok(())
         }
         Commands::Info { input } => print_info(&input),
+        Commands::RepairCreate { input, percent, output } => make_repair(&input, percent, output),
+        Commands::RepairCheck { input, with } => {
+            let sc = with.unwrap_or_else(|| format!("{input}.krep"));
+            let rep = kaotik::repair::check(io::BufReader::new(File::open(&input)?), File::open(&sc)?)?;
+            if rep.intact {
+                println!("OK: {input} is intact ({} shards checked)", rep.shards);
+                return Ok(());
+            }
+            println!(
+                "{input}: DAMAGED — {} of {} shards bad{}, {} repair shard(s) bad",
+                rep.bad_data,
+                rep.shards,
+                if rep.size_mismatch { ", size differs" } else { "" },
+                rep.bad_parity
+            );
+            if rep.unrepairable_groups == 0 {
+                println!("Repairable: run `kaotik repair-fix -i {input}`");
+                Ok(())
+            } else {
+                Err(kaotik::Error::Format(format!("Not repairable: {} group(s) lost too much", rep.unrepairable_groups)))
+            }
+        }
+        Commands::RepairFix { input, with, output } => {
+            let sc = with.unwrap_or_else(|| format!("{input}.krep"));
+            let target = output.unwrap_or_else(|| input.clone());
+            let (guard, o) = AtomicOutput::create(&target)?;
+            let mut w = io::BufWriter::new(o);
+            let n = kaotik::repair::repair(File::open(&input)?, File::open(&sc)?, &mut w)?;
+            guard.commit(w)?;
+            if n == 0 {
+                eprintln!("{input} was intact; nothing to repair");
+            } else {
+                eprintln!("Repaired {n} shard(s); result verified against the recorded checksum: {target}");
+            }
+            Ok(())
+        }
         Commands::Selftest => {
             let t = std::time::Instant::now();
             kaotik::selftest::run()?;

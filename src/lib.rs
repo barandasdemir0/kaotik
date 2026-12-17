@@ -23,6 +23,7 @@ pub mod paper;
 pub mod passhash;
 pub mod ratchet;
 pub mod selftest;
+pub mod repair;
 pub(crate) mod stealth;
 mod timing;
 pub mod shamir;
