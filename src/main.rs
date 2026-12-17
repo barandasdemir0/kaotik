@@ -255,6 +255,10 @@ enum Commands {
         /// `ykman` gerekir (KAOTIK_YKMAN ile başka yol verilebilir).
         #[arg(long)]
         yubikey: Option<u8>,
+        /// Gizli anahtarı bu makinenin TPM 2.0 yongasına mühürle (tpm2-tools gerekir). Dosya başka
+        /// makinede açılamaz; önce `paper-backup` ile kâğıt yedek alın.
+        #[arg(long)]
+        tpm: bool,
         /// Son kullanma: YYYY-MM-DD, <n>d, <n>y (örn. 2y) ya da never. Süresi dolan karta şifreleme
         /// reddedilir (eski dosyalar açılmaya devam eder). Varsayılan: süresiz.
         #[arg(long)]
@@ -439,7 +443,7 @@ fn load_public_keys(paths: &[String], revoked: &[String]) -> kaotik::Result<Vec<
 }
 
 fn load_signing_key(path: &str) -> kaotik::Result<kaotik::signfile::SigningKey> {
-    let raw = Zeroizing::new(std::fs::read(path)?);
+    let raw = kaotik::memlock::Locked::read_file(path)?;
     let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
     kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))
 }
@@ -459,7 +463,7 @@ fn select_key_material(
     shares: &[String],
 ) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
     match (key, keyring, shares.is_empty()) {
-        (Some(path), None, true) => load_key_material(&Zeroizing::new(std::fs::read(&path)?)),
+        (Some(path), None, true) => load_key_material(&kaotik::memlock::Locked::read_file(&path)?),
         (None, Some(name), true) => load_key_material(&keyring_load(&name)?),
         (None, None, false) => load_shares(shares),
         _ => Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
@@ -486,19 +490,13 @@ fn parse_expiry(s: &str) -> kaotik::Result<u32> {
     }
     let p: Vec<&str> = s.split('-').collect();
     let [y, m, d] = p.as_slice() else { return Err(bad()) };
-    let (y, m, d): (i64, i64, i64) =
-        (y.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?);
-    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let y: i32 = y.parse().map_err(|_| bad())?;
+    if !(1970..=9999).contains(&y) {
         return Err(bad());
     }
-    // Howard Hinnant, days_from_civil.
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let days = u32::try_from(days).map_err(|_| bad())?;
+    let days = kaotik::date::days_from_civil(y, m.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?)
+        .and_then(|d| u32::try_from(d).ok())
+        .ok_or_else(bad)?;
     if days <= today {
         return Err(kaotik::Error::Format("--expires must be in the future".into()));
     }
@@ -507,15 +505,7 @@ fn parse_expiry(s: &str) -> kaotik::Result<u32> {
 
 /// UNIX gün numarası → `YYYY-MM-DD`.
 fn format_day(days: u32) -> String {
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let (y, m, d) = kaotik::date::civil_from_days(i64::from(days));
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -630,6 +620,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
         b"KPQS" => say(&format!("SECRET key v{ver}{} — keep private", if ver == 2 { " (seed; paper backup possible)" } else { "" })),
         b"KKEY" => say("SECRET key, password-locked (Argon2id)"),
         b"KYBK" => say("SECRET key, bound to a YubiKey"),
+        b"KTPM" => say("SECRET key, sealed to a TPM 2.0 chip (opens only on that machine)"),
         b"KSHR" if head.len() > 6 => say(&format!("key share #{} (any {} shares recover the key)", head[6], head[5])),
         b"KSGP" => {
             let vk = kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(path)?)?;
@@ -646,6 +637,9 @@ fn print_info(path: &str) -> kaotik::Result<()> {
 
 /// Gizli anahtar dosyası: düz (KPQS), parolalı (KKEY) ya da YubiKey'e bağlı (KYBK).
 fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
+    if tpm::is_sealed(raw) {
+        return kaotik::keyfile::KeyMaterial::from_bytes(&tpm::unseal(raw)?, None);
+    }
     if yubikey::is_locked(raw) {
         return kaotik::keyfile::KeyMaterial::from_bytes(&yubikey::unlock(raw)?, None);
     }
@@ -659,6 +653,139 @@ fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial>
 /// (160 bit) YubiKey içindeki ve **dışarı hiç çıkmayan** HMAC anahtarıyla hesaplanır; KKEY kilidinin
 /// parolası bu yanıttan (ve istenirse ayrıca kullanıcı parolasından) oluşur. Fiziksel anahtar
 /// olmadan dosya açılamaz; çalınan dosya 2^160 yanıt uzayında kaba kuvvete açık değildir.
+/// TPM 2.0 (Linux/Windows `tpm2-tools`): gizli anahtar bu makinenin TPM yongasına **mühürlenir**.
+/// Anahtar dosyası (`KTPM`) TPM'in dışında açılamaz: dosya kopyalansa bile başka makinede ya da
+/// TPM sıfırlandıktan sonra işe yaramaz (önce `paper-backup` alın!). Sır yalnızca boru üzerinden
+/// geçer; diske ya da komut satırına yazılmaz. Mühürlü nesne `fixedtpm|fixedparent`'tır (TPM'den
+/// dışarı kopyalanamaz). `TPM2TOOLS_TCTI` ile başka TPM (ör. swtpm) seçilebilir.
+mod tpm {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use zeroize::Zeroizing;
+
+    const MAGIC: &[u8; 4] = b"KTPM";
+
+    pub fn is_sealed(b: &[u8]) -> bool {
+        b.len() > 13 && &b[..4] == MAGIC && b[4] == 1
+    }
+
+    fn err(m: String) -> kaotik::Error {
+        kaotik::Error::Format(format!("TPM: {m}"))
+    }
+
+    /// Geçici çalışma dizini (yalnızca TPM bağlam dosyaları; sır içermez). Düşerken silinir.
+    struct Work(PathBuf);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn work() -> kaotik::Result<Work> {
+        let mut r = [0u8; 8];
+        kaotik::crypto::random_bytes(&mut r)?;
+        let d = std::env::temp_dir().join(format!("kaotik-tpm-{}", u64::from_le_bytes(r)));
+        std::fs::create_dir(&d)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Work(d))
+    }
+
+    fn run(args: &[&str], stdin: Option<&[u8]>) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+        let tool = args[0];
+        let mut child = Command::new(tool)
+            .args(&args[1..])
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| err(format!("cannot run {tool}: {e} (install tpm2-tools)")))?;
+        if let Some(data) = stdin {
+            let mut si = child.stdin.take().expect("piped");
+            si.write_all(data)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            let last = msg.lines().rfind(|l| l.contains("ERROR")).unwrap_or("failed");
+            return Err(err(format!("{tool}: {}", last.trim())));
+        }
+        Ok(Zeroizing::new(out.stdout))
+    }
+
+    fn p(w: &Work, name: &str) -> String {
+        w.0.join(name).to_string_lossy().into_owned()
+    }
+
+    /// Kaynak yöneticisi olmayan TPM'lerde (swtpm) geçici nesneler birikmesin; çekirdek RM'li
+    /// sistemlerde (`/dev/tpmrm0`) zararsızdır.
+    fn flush() {
+        let _ = run(&["tpm2_flushcontext", "-t"], None);
+    }
+
+    /// Sahip hiyerarşisinde birincil anahtar: aynı şablonla her zaman aynı anahtar türetilir.
+    fn primary(w: &Work) -> kaotik::Result<()> {
+        flush();
+        run(&["tpm2_createprimary", "-C", "o", "-g", "sha256", "-G", "ecc", "-c", &p(w, "primary.ctx"), "-Q"], None)?;
+        Ok(())
+    }
+
+    fn put(v: &mut Vec<u8>, f: &[u8]) {
+        v.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        v.extend_from_slice(f);
+    }
+
+    pub fn seal(secret: &[u8]) -> kaotik::Result<Vec<u8>> {
+        let w = work()?;
+        primary(&w)?;
+        let (pubf, privf) = (p(&w, "seal.pub"), p(&w, "seal.priv"));
+        let res = run(&["tpm2_create", "-C", &p(&w, "primary.ctx"), "-i", "-", "-u", &pubf, "-r", &privf, "-Q"], Some(secret));
+        flush();
+        res?;
+        let mut blob = Vec::new();
+        blob.extend_from_slice(MAGIC);
+        blob.push(1);
+        put(&mut blob, &std::fs::read(&pubf)?);
+        put(&mut blob, &std::fs::read(&privf)?);
+        // Hemen geri açarak dene: çalışmayan bir anahtar dosyası yazılmasın.
+        if &unseal(&blob)?[..] != secret {
+            return Err(err("sealed key did not round-trip".into()));
+        }
+        Ok(blob)
+    }
+
+    pub fn unseal(blob: &[u8]) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+        let bad = || err("not a TPM-sealed key".into());
+        let mut rest = blob.get(5..).ok_or_else(bad)?;
+        let mut take = || -> kaotik::Result<Vec<u8>> {
+            let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().expect("4")) as usize;
+            let f = rest.get(4..4 + n).ok_or_else(bad)?.to_vec();
+            rest = &rest[4 + n..];
+            Ok(f)
+        };
+        let (pub_b, priv_b) = (take()?, take()?);
+        let w = work()?;
+        let (pubf, privf, ctx) = (p(&w, "seal.pub"), p(&w, "seal.priv"), p(&w, "seal.ctx"));
+        std::fs::write(&pubf, pub_b)?;
+        std::fs::write(&privf, priv_b)?;
+        primary(&w)?;
+        let loaded = run(&["tpm2_load", "-C", &p(&w, "primary.ctx"), "-u", &pubf, "-r", &privf, "-c", &ctx, "-Q"], None);
+        flush();
+        loaded.map_err(|_| err("cannot load the sealed key; is this the machine (and TPM) it was made on?".into()))?;
+        let out = run(&["tpm2_unseal", "-c", &ctx], None);
+        flush();
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn available() -> bool {
+        Path::new("/dev/tpmrm0").exists() || std::env::var_os("TPM2TOOLS_TCTI").is_some()
+    }
+}
+
 mod yubikey {
     use super::PASSWORD_ENV;
     use zeroize::Zeroizing;
@@ -772,7 +899,7 @@ fn write_shares(km: &kaotik::keyfile::KeyMaterial, spec: &str, prefix: &str) -> 
 }
 
 fn load_shares(paths: &[String]) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
-    let data = paths.iter().map(|p| std::fs::read(p).map(Zeroizing::new)).collect::<io::Result<Vec<_>>>()?;
+    let data = paths.iter().map(|p| kaotik::memlock::Locked::read_file(p)).collect::<io::Result<Vec<_>>>()?;
     let refs: Vec<&[u8]> = data.iter().map(|d| &d[..]).collect();
     kaotik::keyfile::combine_key(&refs)
 }
@@ -916,6 +1043,54 @@ fn harden_process() {
     // SAFETY: argümanları tam sayı olan, yalnızca bu sürecin bir bayrağını değiştiren çağrı.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    // macOS: hata ayıklayıcı iliştirmeyi (ve onunla bellek okumayı) reddet.
+    #[cfg(target_os = "macos")]
+    // SAFETY: PT_DENY_ATTACH yalnızca bu süreci etkiler; işaretçi argümanı kullanılmaz.
+    unsafe {
+        const PT_DENY_ATTACH: libc::c_int = 31;
+        libc::ptrace(PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+    }
+    #[cfg(windows)]
+    windows_hardening();
+}
+
+/// Windows: çökme dökümü / hata raporu yok, DLL yerleştirmeye ve kod enjeksiyonuna karşı süreç
+/// azaltma (mitigation) politikaları. Her adım en iyi çabadır (eski Windows sürümünde başarısız olabilir).
+#[cfg(windows)]
+fn windows_hardening() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
+    };
+    use windows_sys::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_NO_UI};
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+        ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy, TerminateProcess,
+    };
+
+    /// Yakalanmamış istisnada süreç hemen sonlanır: Windows Hata Raporlama (WER) devreye girip
+    /// bellek dökümü (anahtarlarla birlikte) toplayamaz.
+    unsafe extern "system" fn die(_: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: kendi sürecini sonlandırır.
+        unsafe { TerminateProcess(GetCurrentProcess(), 3) };
+        1
+    }
+    // SAFETY: bu çağrılar yalnızca bu sürecin ayarlarını değiştirir; tamponlar yerel, boyutları doğrudur.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+        SetUnhandledExceptionFilter(Some(die));
+        // DLL'ler yalnızca System32'den: çalışma dizinine bırakılmış sahte DLL yüklenmez.
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // Politika yapılarının hepsi tek bir 32 bitlik bayrak alanıdır.
+        let set = |policy, flags: u32| {
+            SetProcessMitigationPolicy(policy, (&flags as *const u32).cast(), std::mem::size_of::<u32>());
+        };
+        set(ProcessDynamicCodePolicy, 1); // ProhibitDynamicCode: çalışma anında kod üretimi/enjeksiyonu yok
+        set(ProcessExtensionPointDisablePolicy, 1); // AppInit DLL'leri vb. eski uzantı noktaları kapalı
+        set(ProcessImageLoadPolicy, 0b111); // uzak ağ / düşük bütünlüklü görüntü yok, System32 öncelikli
+        set(ProcessStrictHandleCheckPolicy, 0b11); // geçersiz tanıtıcı kullanımı → anında istisna
     }
 }
 
@@ -1384,11 +1559,29 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }
-        Commands::Keygen { output, protect, keyring, split, yubikey, expires } => {
+        Commands::Keygen { output, protect, keyring, split, yubikey, expires, tpm } => {
             let km = kaotik::keyfile::KeyMaterial::generate(match &expires {
                 Some(e) => parse_expiry(e)?,
                 None => 0,
             })?;
+            if tpm {
+                if protect || keyring.is_some() || split.is_some() || yubikey.is_some() {
+                    return Err(kaotik::Error::Format("--tpm cannot be combined with --protect, --keyring, --split or --yubikey".into()));
+                }
+                let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
+                for p in [&key_path, &pub_path] {
+                    if std::path::Path::new(p).exists() {
+                        return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
+                    }
+                }
+                let blob = tpm::seal(&km.to_bytes())?;
+                create_new_private(&key_path)?.write_all(&blob)?;
+                eprintln!(
+                    "Secret key: {key_path} (sealed to this machine's TPM; useless elsewhere)\n\
+                     Make a paper backup now: kaotik paper-backup --key {key_path}"
+                );
+                return write_public_card(&km, &pub_path);
+            }
             if let Some(slot) = yubikey {
                 if protect || keyring.is_some() || split.is_some() {
                     return Err(kaotik::Error::Format("--yubikey cannot be combined with --protect, --keyring or --split".into()));
@@ -1447,7 +1640,7 @@ fn run() -> kaotik::Result<()> {
             write_public_card(&km, &pub_path)
         }
         Commands::Split { key, split, output } => {
-            let raw = Zeroizing::new(std::fs::read(&key)?);
+            let raw = kaotik::memlock::Locked::read_file(&key)?;
             let km = load_key_material(&raw)?;
             write_shares(&km, &split, &output)?;
             eprintln!("Now store the shares in different places and delete {key} if you no longer want a single copy.");
@@ -1614,7 +1807,7 @@ fn run() -> kaotik::Result<()> {
             Ok(())
         }
         Commands::Sign { input, key, output } => {
-            let raw = Zeroizing::new(std::fs::read(&key)?);
+            let raw = kaotik::memlock::Locked::read_file(&key)?;
             let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
             let sk = kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
             let sig = sk.sign(io::BufReader::new(File::open(&input)?))?;

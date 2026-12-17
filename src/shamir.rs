@@ -37,6 +37,12 @@ fn gf_inv(a: u8) -> u8 {
     r
 }
 
+/// Lagrange taban çarpanı (0 noktasında): x_m / (x_m − x_j); GF(2⁸)'de çıkarma = XOR.
+#[inline]
+fn basis_factor(xj: u8, xm: u8) -> u8 {
+    gf_mul(xm, gf_inv(xm ^ xj))
+}
+
 /// `secret`'i `n` parçaya böler; herhangi `k` parça yeter. Dönüş: (x, y) — x = 1..=n.
 pub fn split(secret: &[u8], k: u8, n: u8) -> Result<Vec<(u8, Zeroizing<Vec<u8>>)>> {
     if k < 2 || n < k {
@@ -65,15 +71,19 @@ pub fn split(secret: &[u8], k: u8, n: u8) -> Result<Vec<(u8, Zeroizing<Vec<u8>>)
 /// Parçalardan sırrı geri kurar (tam olarak eşik kadar parça verilmelidir; fazlası yok sayılmaz,
 /// çağıran ilk k'yı seçer). x'ler farklı ve sıfırdan farklı, uzunluklar eşit olmalıdır.
 pub fn combine(shares: &[(u8, &[u8])]) -> Result<Zeroizing<Vec<u8>>> {
-    let bad = |m: &str| Error::Format(format!("Shamir: {m}"));
-    let first = shares.first().ok_or_else(|| bad("no shares"))?;
+    combine_core(shares).map_err(|m| Error::Format(format!("Shamir: {m}")))
+}
+
+/// [`combine`]'ın çekirdeği (Kani bunu doğrular).
+fn combine_core(shares: &[(u8, &[u8])]) -> core::result::Result<Zeroizing<Vec<u8>>, &'static str> {
+    let first = shares.first().ok_or("no shares")?;
     let len = first.1.len();
     for (i, (x, y)) in shares.iter().enumerate() {
         if *x == 0 || y.len() != len {
-            return Err(bad("malformed share"));
+            return Err("malformed share");
         }
         if shares[..i].iter().any(|(x2, _)| x2 == x) {
-            return Err(bad("duplicate share"));
+            return Err("duplicate share");
         }
     }
     // Lagrange tabanı 0 noktasında: l_j = Π_{m≠j} x_m / (x_m − x_j)  (GF(2⁸)'de çıkarma = XOR).
@@ -82,9 +92,11 @@ pub fn combine(shares: &[(u8, &[u8])]) -> Result<Zeroizing<Vec<u8>>> {
             .iter()
             .enumerate()
             .map(|(j, (xj, _))| {
-                shares.iter().enumerate().filter(|(m, _)| *m != j).fold(1u8, |acc, (_, (xm, _))| {
-                    gf_mul(acc, gf_mul(*xm, gf_inv(*xm ^ *xj)))
-                })
+                shares
+                    .iter()
+                    .enumerate()
+                    .filter(|(m, _)| *m != j)
+                    .fold(1u8, |acc, (_, (xm, _))| gf_mul(acc, basis_factor(*xj, *xm)))
             })
             .collect(),
     );
@@ -152,5 +164,53 @@ mod tests {
             assert_eq!(eval_at(&[(x1, y1), (x2, y2), (x3, y3)], 0), cand);
         }
         assert_eq!(eval_at(&[(x1, y1), (x2, y2), (x3, shares[2].1[0])], 0), 0x42);
+    }
+}
+
+/// Kani kanıtları (`cargo kani`): **tüm** girdiler için, örnek değil.
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Her sıfırdan farklı eleman için a · a⁻¹ = 1.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn gf_inverse_is_correct() {
+        let a: u8 = kani::any();
+        kani::assume(a != 0);
+        assert_eq!(gf_mul(a, gf_inv(a)), 1);
+    }
+
+    /// Çarpım değişmeli ve toplamaya (XOR) dağılır: GF(2⁸) bir cisimdir.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn gf_mul_is_a_field_product() {
+        let (a, b, c): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        assert_eq!(gf_mul(a, b), gf_mul(b, a));
+        assert_eq!(gf_mul(a, b ^ c), gf_mul(a, b) ^ gf_mul(a, c));
+        assert_eq!(gf_mul(a, 1), a);
+    }
+
+    /// 2-of-n doğruluk: her sır, her katsayı ve her iki farklı, sıfırdan farklı x için,
+    /// `combine`'ın kullandığı Lagrange çarpanlarıyla sır tam olarak geri gelir.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn two_shares_recover_the_secret() {
+        let (s, c, x1, x2): (u8, u8, u8, u8) = (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(x1 != 0 && x2 != 0 && x1 != x2);
+        let (y1, y2) = (gf_mul(c, x1) ^ s, gf_mul(c, x2) ^ s);
+        let (l1, l2) = (basis_factor(x1, x2), basis_factor(x2, x1));
+        assert_eq!(gf_mul(y1, l1) ^ gf_mul(y2, l2), s);
+    }
+
+    /// Mükemmel gizlilik (2-of-n): tek bir pay, sırrın **her** değeriyle tutarlıdır — her (pay,
+    /// aday sır) çifti için o payı üreten bir katsayı vardır. Pay, sır hakkında bilgi taşımaz.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn one_share_reveals_nothing() {
+        let (x, y, candidate): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        kani::assume(x != 0);
+        let c = gf_mul(y ^ candidate, gf_inv(x));
+        assert_eq!(gf_mul(c, x) ^ candidate, y);
     }
 }

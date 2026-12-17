@@ -106,9 +106,11 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
         .map_err(|_| Error::Crypto("Decryption failed".into()))
 }
 
+/// Tüm anahtar, tuz ve nonce'ların kaynağı: işletim sistemi + CPU donanım üreteci + kaotik
+/// zamanlama gürültüsü karıştırılır (bkz. [`crate::entropy`]); biri bozuk ya da arka kapılı olsa
+/// bile diğerleri çıktıyı korur.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    getrandom::getrandom(buf).map_err(|e| Error::Crypto(e.to_string()))?;
-    Ok(())
+    crate::entropy::fill(buf)
 }
 
 pub fn gen_salt() -> Result<[u8; SALT_LEN]> {

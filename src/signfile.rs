@@ -39,28 +39,32 @@ fn put(out: &mut Vec<u8>, field: &[u8]) {
 
 /// `magic || 1 || alan || alan` ayrıştırır (tam uzunluk; fazla bayt reddedilir).
 fn parse<'a>(b: &'a [u8], magic: &[u8; 4], what: &str) -> Result<(&'a [u8], &'a [u8])> {
-    let bad = || Error::Format(format!("Not a Kaotik {what}"));
+    parse_core(b, magic).ok_or_else(|| Error::Format(format!("Not a Kaotik {what}")))
+}
+
+/// [`parse`]'ın çekirdeği (Kani bunu doğrular).
+fn parse_core<'a>(b: &'a [u8], magic: &[u8; 4]) -> Option<(&'a [u8], &'a [u8])> {
     if b.len() < 5 || &b[..4] != magic || b[4] != VERSION {
-        return Err(bad());
+        return None;
     }
     let mut rest = &b[5..];
-    let mut take = || -> Result<&'a [u8]> {
+    let mut take = || -> Option<&'a [u8]> {
         if rest.len() < 4 {
-            return Err(bad());
+            return None;
         }
         let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         if rest.len() - 4 < n {
-            return Err(bad());
+            return None;
         }
         let (f, r) = rest[4..].split_at(n);
         rest = r;
-        Ok(f)
+        Some(f)
     };
     let (a, c) = (take()?, take()?);
     if !rest.is_empty() {
-        return Err(bad());
+        return None;
     }
-    Ok((a, c))
+    Some((a, c))
 }
 
 impl SigningKey {
@@ -98,12 +102,20 @@ impl SigningKey {
     }
 
     /// Önceden hesaplanmış (alan ayırıcılı) 64 baytlık özetin imzası.
+    ///
+    /// **Hata enjeksiyonuna karşı** (voltaj/saat oynatma, Rowhammer, lazer): belirlenimci imzalarda
+    /// (Ed25519, ML-DSA) hesap sırasında tek bir bit hatası, hatalı imzanın yayımlanmasıyla gizli
+    /// anahtarı sızdırabilir. Bu yüzden imza dışarı verilmeden önce kendi açık anahtarımızla
+    /// doğrulanır; tutmazsa imza atılır ve hata döner.
     pub(crate) fn sign_digest(&self, d: &[u8; 64]) -> Result<Vec<u8>> {
         let mut v = Vec::new();
         v.extend_from_slice(SIG_MAGIC);
         v.push(VERSION);
         put(&mut v, &self.hybrid.sign(d, CTX)?);
         put(&mut v, &self.slh.sign(d, CTX)?);
+        if self.verifying_key().verify_digest(d, &v).is_err() {
+            return Err(Error::Crypto("Signature self-check failed (possible hardware fault); nothing was output".into()));
+        }
         Ok(v)
     }
 }
@@ -188,5 +200,20 @@ mod tests {
         assert!(foreign.verify(&data[..], &sig).is_err());
         assert!(VerifyingKey::from_bytes(&sig).is_err());
         assert_eq!(vk.fingerprint(), sk.verifying_key().fingerprint());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    /// Ayrıştırıcı her girdide panik/taşma olmadan döner ve dönen alanlar girdinin içindedir.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn parse_never_panics() {
+        let buf: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some((a, c)) = super::parse_core(&buf[..len], super::SIG_MAGIC) {
+            assert!(a.len() + c.len() + 13 == len);
+        }
     }
 }

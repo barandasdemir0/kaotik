@@ -348,6 +348,11 @@ impl HybridSigningKey {
         let mut out = Vec::with_capacity(SIGNATURE_LEN);
         out.extend_from_slice(&ed_sig);
         out.extend_from_slice(&ml_sig);
+        // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
+        // sızdırabilir: dışarı vermeden önce doğrula.
+        if !self.verifying_key().verify(msg, ctx, &out) {
+            return Err(Error::Crypto("Signature self-check failed (possible hardware fault)".into()));
+        }
         Ok(out)
     }
 }

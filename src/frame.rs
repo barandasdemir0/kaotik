@@ -250,6 +250,36 @@ pub struct FrameWriter<W> {
     data_len: u64,
 }
 
+struct Malformed;
+
+/// Çerçeve başlığı ve sıra kuralı (saf fonksiyon; Kani tüm girdiler için doğrular).
+/// `seen`: son görülen bölüm (0 başlangıç, 1 META, 2 DATA, 3 SIG, 4 PAD, 5 END).
+/// Dönüş: (tür, uzunluk, yeni bölüm).
+fn check_header(seen: u8, head: &[u8; FRAME_HDR]) -> core::result::Result<(u8, u64, u8), Malformed> {
+    let kind = head[0];
+    let len = u64::from_be_bytes([head[1], head[2], head[3], head[4], head[5], head[6], head[7], head[8]]);
+    let section = match kind {
+        KIND_META => 1,
+        KIND_DATA => 2,
+        KIND_SIG => 3,
+        KIND_PAD => 4,
+        KIND_END => 5,
+        _ => return Err(Malformed),
+    };
+    // Sıra: META? DATA* SIG? PAD? END — her bölüm en fazla bir kez (DATA hariç).
+    let ok = if section == 2 { seen <= 2 } else { section > seen };
+    if !ok || seen == 5 {
+        return Err(Malformed);
+    }
+    if matches!(kind, KIND_META | KIND_SIG) && len > MAX_SMALL_FRAME {
+        return Err(Malformed);
+    }
+    if kind == KIND_END && len != 0 {
+        return Err(Malformed);
+    }
+    Ok((kind, len, section))
+}
+
 fn bad_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid frame structure")
 }
@@ -272,28 +302,8 @@ impl<W: Write> FrameWriter<W> {
         }
     }
 
-    fn begin(&mut self) -> io::Result<()> {
-        let kind = self.head[0];
-        let len = u64::from_be_bytes(self.head[1..].try_into().expect("8"));
-        let section = match kind {
-            KIND_META => 1,
-            KIND_DATA => 2,
-            KIND_SIG => 3,
-            KIND_PAD => 4,
-            KIND_END => 5,
-            _ => return Err(bad_frame()),
-        };
-        // Sıra: META? DATA* SIG? PAD? END — her bölüm en fazla bir kez (DATA hariç).
-        let ok = if section == 2 { self.seen <= 2 } else { section > self.seen };
-        if !ok || self.seen == 5 {
-            return Err(bad_frame());
-        }
-        if matches!(kind, KIND_META | KIND_SIG) && len > MAX_SMALL_FRAME {
-            return Err(bad_frame());
-        }
-        if kind == KIND_END && len != 0 {
-            return Err(bad_frame());
-        }
+    fn begin(&mut self) -> core::result::Result<(), Malformed> {
+        let (kind, len, section) = check_header(self.seen, &self.head)?;
         self.seen = section;
         self.kind = kind;
         self.left = len;
@@ -343,13 +353,19 @@ impl<W: Write> FrameWriter<W> {
     }
 }
 
-impl<W: Write> Write for FrameWriter<W> {
-    fn write(&mut self, mut b: &[u8]) -> io::Result<usize> {
-        let total = b.len();
+/// Ayrıştırma hatası: yapı bozuk ya da alttaki yazıcı hata verdi.
+enum FeedError {
+    Malformed,
+    Io(io::Error),
+}
+
+impl<W: Write> FrameWriter<W> {
+    /// Ayrıştırıcının çekirdeği (Kani bunu doğrular: hata yolunda yığın ayırma / `dyn Error` yok).
+    fn feed(&mut self, mut b: &[u8]) -> core::result::Result<(), FeedError> {
         while !b.is_empty() {
             if !self.in_frame {
                 if self.seen == 5 {
-                    return Err(bad_frame());
+                    return Err(FeedError::Malformed);
                 }
                 let n = (FRAME_HDR - self.head_len).min(b.len());
                 self.head[self.head_len..self.head_len + n].copy_from_slice(&b[..n]);
@@ -357,7 +373,7 @@ impl<W: Write> Write for FrameWriter<W> {
                 b = &b[n..];
                 if self.head_len == FRAME_HDR {
                     self.head_len = 0;
-                    self.begin()?;
+                    self.begin().map_err(|_| FeedError::Malformed)?;
                 }
                 continue;
             }
@@ -367,7 +383,7 @@ impl<W: Write> Write for FrameWriter<W> {
                 KIND_DATA => {
                     self.hasher.update(part);
                     self.data_len += n as u64;
-                    self.inner.write_all(part)?;
+                    self.inner.write_all(part).map_err(FeedError::Io)?;
                 }
                 KIND_META | KIND_SIG => self.small.extend_from_slice(part),
                 _ => {} // PAD: atılır
@@ -378,7 +394,17 @@ impl<W: Write> Write for FrameWriter<W> {
                 self.end_frame();
             }
         }
-        Ok(total)
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for FrameWriter<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self.feed(b) {
+            Ok(()) => Ok(b.len()),
+            Err(FeedError::Malformed) => Err(bad_frame()),
+            Err(FeedError::Io(e)) => Err(e),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -483,5 +509,60 @@ mod tests {
         // END uzunluğu sıfır olmalı; aşırı büyük META reddedilir.
         assert!(parse(&hdr(KIND_END, 1)).is_err());
         assert!(parse(&hdr(KIND_META, MAX_SMALL_FRAME + 1)).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// PADMÉ: her uzunluk için sonuç ≥ girdi, ek yük ≤ girdi/8 (+1), ve sonuç sabit noktadır.
+    #[kani::proof]
+    fn padme_bounds() {
+        let l: u64 = kani::any();
+        kani::assume(l < (1u64 << 62));
+        let p = padme(l);
+        assert!(p >= l);
+        assert!(p - l <= l / 8 + 1);
+        assert_eq!(padme(p), p);
+    }
+
+    /// Uzunluk önekli alan okuyucusu her girdide güvenli.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn take32_never_panics() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut b = &buf[..len];
+        if let Some(f) = take32(&mut b) {
+            assert_eq!(f.len() + b.len() + 4, len);
+        }
+    }
+
+    /// Sıra kuralı, art arda gelen HER başlık dizisi için: bölümler yalnızca ileri gider (DATA
+    /// tekrarlanabilir), END'den sonra hiçbir şey kabul edilmez, END'in uzunluğu 0'dır, imza ve üst
+    /// bilgi sınırı aşılamaz; panik yoktur.
+    #[kani::proof]
+    fn header_order_rules() {
+        let mut seen = 0u8;
+        let mut sigs = 0;
+        for _ in 0..4 {
+            let head: [u8; FRAME_HDR] = kani::any();
+            let before = seen;
+            match check_header(seen, &head) {
+                Ok((kind, len, section)) => {
+                    assert!(before != 5, "nothing after END");
+                    assert!(section > before || (section == 2 && before == 2));
+                    assert!(kind != KIND_END || len == 0);
+                    assert!(!matches!(kind, KIND_META | KIND_SIG) || len <= MAX_SMALL_FRAME);
+                    assert!(kind != KIND_META || before == 0, "META only first");
+                    sigs += usize::from(kind == KIND_SIG);
+                    seen = section;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(sigs <= 1, "at most one signature");
     }
 }
