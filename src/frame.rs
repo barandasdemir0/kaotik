@@ -41,7 +41,8 @@ pub fn padme(l: u64) -> u64 {
     let s = 64 - e.leading_zeros() as u64; // floor(log2 e) + 1
     let last_bits = e - s;
     let mask = (1u64 << last_bits) - 1;
-    l.checked_add(mask).map_or(!mask, |v| v & !mask)
+    // Yukarı yuvarlamak u64'ü taşırırsa dolgu yapılamaz: boyut olduğu gibi kalır (asla küçülmez).
+    l.checked_add(mask).map_or(l, |v| v & !mask)
 }
 
 /// Küçük dosyalar için taban: 256 bayta kadar her şey aynı boyutta görünür.
@@ -523,6 +524,10 @@ mod tests {
             assert_eq!(padme(p), p, "idempotent {l}");
         }
         assert_eq!(padme(1_000_003), padme(1_000_900));
+        // Taşma kolu: yuvarlama sığmıyorsa boyut korunur (eskiden daha küçük bir değer dönüyordu).
+        for l in [u64::MAX, u64::MAX - 1, u64::MAX - (1 << 56)] {
+            assert!(padme(l) >= l, "{l}");
+        }
         // Farklı boyut sayısı küçüktür: 1 MiB civarındaki 1000 boyut yalnızca birkaç kovaya düşer.
         let mut buckets: Vec<u64> = (1_000_000..1_001_000).map(padme).collect();
         buckets.dedup();
@@ -601,11 +606,13 @@ mod verification {
     #[kani::proof]
     fn padme_bounds() {
         let l: u64 = kani::any();
-        kani::assume(l < (1u64 << 62));
         let p = padme(l);
+        // Her girdide: dolgu boyutu asla küçültmez (taşma kolu dahil).
         assert!(p >= l);
-        assert!(p - l <= l / 8 + 1);
-        assert_eq!(padme(p), p);
+        if l < (1u64 << 62) {
+            assert!(p - l <= l / 8 + 1);
+            assert_eq!(padme(p), p);
+        }
     }
 
     /// Uzunluk önekli alan okuyucusu her girdide güvenli.
