@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 /// GF(2⁸) çarpımı (sabit süre: 8 tur, maskeyle).
 #[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+pub(crate) fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0u8;
     for _ in 0..8 {
         p ^= a & (b & 1).wrapping_neg();

@@ -19,6 +19,7 @@ mod par;
 pub mod paper;
 pub mod passhash;
 pub mod ratchet;
+pub mod selftest;
 pub mod shamir;
 pub mod signfile;
 pub mod stream;

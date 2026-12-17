@@ -401,6 +401,13 @@ enum Commands {
         #[arg(long = "pub")]
         public: String,
     },
+    /// Dosyanın ne olduğunu gösterir (biçim, sürüm, alıcı sayısı, anahtar kartı, son kullanma…).
+    /// Hiçbir şey çözmez, parola/anahtar istemez.
+    Info {
+        input: String,
+    },
+    /// Bilinen-cevap öz testlerini çalıştırır (her başlangıçta zaten otomatik çalışır).
+    Selftest,
     /// Parolanın tahmini gücünü gösterir (yapay zekâ destekli tahmine karşı kalıp analizi).
     CheckPassword {
         /// Yoksa KAOTIK_PASSWORD.
@@ -563,6 +570,76 @@ fn check_sender(
         if !ok {
             return Err(kaotik::Error::Crypto(format!("File is not signed by {}", exp.fingerprint())));
         }
+    }
+    Ok(())
+}
+
+/// `kaotik info`: başlıktan okunabilenler. İçerik, imzacı, dosya adları şifrenin içindedir.
+fn print_info(path: &str) -> kaotik::Result<()> {
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut head = Vec::new();
+    (&mut f).take(4096).read_to_end(&mut head)?;
+    let magic: &[u8] = &head[..head.len().min(4)];
+    let ver = head.get(4).copied().unwrap_or(0);
+    let say = |what: &str| println!("{path}: {what}");
+    match magic {
+        b"KAOS" if head.len() >= 7 => {
+            let v = u16::from_le_bytes([head[4], head[5]]);
+            let (name, note) = match (head[6], v) {
+                (kaotik::format::FORMAT_KAOTIK, 11) => ("kaotik v11", "chaotic + XChaCha20-Poly1305 + AES-256-GCM, Argon2id; PADMÉ size hiding; any signature is inside the encryption"),
+                (kaotik::format::FORMAT_KAOTIK, 10) => ("kaotik v10", "chaotic + XChaCha20-Poly1305 + AES-256-GCM, Argon2id"),
+                (kaotik::format::FORMAT_KAOTIK, 9) => ("kaotik v9", "legacy single-block cascade (read-only)"),
+                (kaotik::format::FORMAT_KAOTIK, _) => ("kaotik (legacy)", "read-only; re-encrypt with `migrate`"),
+                (kaotik::format::FORMAT_AES, _) => ("AES-256-GCM stream", "Argon2id"),
+                (kaotik::format::FORMAT_KYBER, _) => ("Kyber (legacy mode)", "needs the --key-out file"),
+                _ => ("unknown KAOS format", ""),
+            };
+            say(&format!("password-encrypted, {name} (format version {v}), {size} bytes"));
+            if !note.is_empty() {
+                println!("  {note}");
+            }
+            let structure = kaotik::verify_file(File::open(path)?);
+            println!("  structure: {}", if structure.is_ok() { "valid (not decrypted)" } else { "INVALID" });
+        }
+        b"KPQF" => {
+            let (v, n) = kaotik::keyfile::inspect(File::open(path)?)?;
+            say(&format!("key-encrypted (seal) v{v}, {n} recipient(s), {size} bytes"));
+            match v {
+                3 => println!("  sender signature, folder flag and real size are inside the encryption (visible to recipients only)"),
+                _ => println!("  older format; `kaotik rekey` converts it to v3"),
+            }
+            println!("  recipients are not identified in the file (no key IDs)");
+        }
+        b"KPQP" => {
+            let card = kaotik::keyfile::PublicCard::parse(&std::fs::read(path)?)?;
+            say(&format!("public key card v{ver} (X25519 + ML-KEM-1024)"));
+            println!("  fingerprint: {}", card.fingerprint());
+            match card.expires_days {
+                0 => println!("  expires: never"),
+                d if card.is_expired(kaotik::keyfile::today_days()) => println!("  expires: {} (EXPIRED)", format_day(d)),
+                d => println!("  expires: {}", format_day(d)),
+            }
+            let rev = std::path::Path::new(path).with_extension("revoke");
+            if let Ok(c) = std::fs::read(&rev) {
+                if card.is_revoked_by(&c) {
+                    println!("  REVOKED ({})", rev.display());
+                }
+            }
+        }
+        b"KPQS" => say(&format!("SECRET key v{ver}{} — keep private", if ver == 2 { " (seed; paper backup possible)" } else { "" })),
+        b"KKEY" => say("SECRET key, password-locked (Argon2id)"),
+        b"KYBK" => say("SECRET key, bound to a YubiKey"),
+        b"KSHR" if head.len() > 6 => say(&format!("key share #{} (any {} shares recover the key)", head[6], head[5])),
+        b"KSGP" => {
+            let vk = kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(path)?)?;
+            say("signing public key (Ed25519 + ML-DSA-87 + SLH-DSA)");
+            println!("  fingerprint: {}", vk.fingerprint());
+        }
+        b"KSGS" => say("SECRET signing key — keep private"),
+        b"KSIG" => say("detached signature (Ed25519 + ML-DSA-87 + SLH-DSA); check with verify-sig"),
+        b"KREV" => say("revocation certificate; place it next to the public key as <name>.revoke"),
+        _ => say("not a Kaotik file"),
     }
     Ok(())
 }
@@ -852,6 +929,8 @@ fn main() {
 
 fn run() -> kaotik::Result<()> {
     let cli = Cli::parse();
+    // Bilinen-cevap testleri (~ms): bozuk ikili / donanım hatası şifrelemeyi sessizce bozamaz.
+    kaotik::selftest::run()?;
     let state_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     match cli.command {
@@ -1552,6 +1631,17 @@ fn run() -> kaotik::Result<()> {
             let sig = std::fs::read(sig.unwrap_or_else(|| format!("{input}.sig")))?;
             vk.verify(io::BufReader::new(File::open(&input)?), &sig)?;
             println!("OK: valid signature (Ed25519 + ML-DSA-87 + SLH-DSA), signer {}", vk.fingerprint());
+            Ok(())
+        }
+        Commands::Info { input } => print_info(&input),
+        Commands::Selftest => {
+            let t = std::time::Instant::now();
+            kaotik::selftest::run()?;
+            println!(
+                "OK: SHA-256, AES-256-GCM, ChaCha20/XChaCha20-Poly1305, X25519, HKDF, Argon2id, chaotic layers, \
+                 Shamir, ML-KEM-1024+X25519, ML-DSA-87+Ed25519 ({:.1} ms)",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
             Ok(())
         }
         Commands::CheckPassword { password } => {
