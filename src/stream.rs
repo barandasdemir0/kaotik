@@ -179,6 +179,98 @@ pub fn open_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut 
     }
 }
 
+const STEALTH_LABEL: &[u8] = b"kaotik stealth stream v1";
+const STEALTH_RECORD: usize = CHUNK_SIZE + TAG_LEN;
+
+/// Gizli akış: `nonce_prefix(19) || kayıtlar`. Etiket, sürüm ve uzunluk alanı yoktur; son olmayan
+/// her kayıt tam boydadır, son kayıt her zaman daha kısadır (veri parça boyunun katıysa son parça
+/// boştur). Sürüm etikete ve AAD'ye bağlıdır.
+pub fn seal_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
+    let mut prefix = [0u8; PREFIX_LEN];
+    random_bytes(&mut prefix)?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let base_aad = [STEALTH_LABEL, &prefix, aad].concat();
+    w.write_all(&prefix)?;
+    let mut batch = chunks(crate::par::batch_len());
+    let mut counter: u32 = 0;
+    loop {
+        let mut n = 0;
+        let mut done = false;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            c.len = fill(&mut r, &mut c.buf[..CHUNK_SIZE])?;
+            c.last = c.len < CHUNK_SIZE;
+            c.counter = counter;
+            done = c.last;
+            n += 1;
+            if !done {
+                counter = counter.checked_add(1).ok_or_else(|| Error::Crypto("Stream too long".into()))?;
+            }
+        }
+        crate::par::for_each_mut(&mut batch[..n], |c| {
+            let (msg, tag_slot) = c.buf.split_at_mut(c.len);
+            let tag = cipher
+                .encrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into())
+                .map_err(|_| Error::Crypto("Encryption failed".into()))?;
+            tag_slot[..TAG_LEN].copy_from_slice(&tag);
+            Ok(())
+        })?;
+        for c in &batch[..n] {
+            w.write_all(&c.buf[..c.len + TAG_LEN])?;
+        }
+        if done {
+            w.flush()?;
+            return Ok(());
+        }
+    }
+}
+
+/// [`seal_stream_stealth`] çıktısını çözer.
+pub fn open_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
+    let bad = || Error::Crypto("Decryption failed".into());
+    let mut prefix = [0u8; PREFIX_LEN];
+    if fill(&mut r, &mut prefix)? != PREFIX_LEN {
+        return Err(bad());
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let base_aad = [STEALTH_LABEL, &prefix, aad].concat();
+    let mut batch = chunks(crate::par::batch_len());
+    let mut counter: u32 = 0;
+    loop {
+        let mut n = 0;
+        let mut done = false;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            let len = fill(&mut r, &mut c.buf[..STEALTH_RECORD])?;
+            if len < TAG_LEN {
+                return Err(bad());
+            }
+            c.len = len;
+            c.last = len < STEALTH_RECORD;
+            c.counter = counter;
+            done = c.last;
+            n += 1;
+            if !done {
+                counter = counter.checked_add(1).ok_or_else(bad)?;
+            }
+        }
+        crate::par::for_each_mut(&mut batch[..n], |c| {
+            let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - TAG_LEN);
+            let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
+            cipher
+                .decrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into(), tag)
+                .map_err(|_| bad())
+        })?;
+        for c in &batch[..n] {
+            w.write_all(&c.buf[..c.len - TAG_LEN])?;
+        }
+        if done {
+            w.flush()?;
+            return Ok(());
+        }
+    }
+}
+
 /// Alıcının hibrit açık anahtarına akış şifreleme: `kem_ct || seal_stream(...)`.
 pub fn seal_stream_to<R: Read, W: Write>(recipient: &HybridKemPublicKey, aad: &[u8], r: R, mut w: W) -> Result<()> {
     let (ct, ss) = recipient.encapsulate()?;
@@ -225,6 +317,29 @@ mod tests {
     fn stream_sizes() {
         for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, 3 * CHUNK_SIZE + 5] {
             roundtrip(len);
+        }
+    }
+
+    #[test]
+    fn stealth_stream_sizes_and_tamper() {
+        let key = hybrid::generate_key().unwrap();
+        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, 3 * CHUNK_SIZE + 5] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 13) as u8).collect();
+            let mut ct = Vec::new();
+            seal_stream_stealth(&key, b"f", &data[..], &mut ct).unwrap();
+            let body = ct.len() - PREFIX_LEN;
+            assert!(body % STEALTH_RECORD >= TAG_LEN && body % STEALTH_RECORD < STEALTH_RECORD);
+            let mut pt = Vec::new();
+            open_stream_stealth(&key, b"f", &ct[..], &mut pt).unwrap();
+            assert_eq!(pt, data, "len {len}");
+            assert!(open_stream_stealth(&key, b"g", &ct[..], &mut Vec::new()).is_err());
+            let mut ext = ct.clone();
+            ext.push(0);
+            assert!(open_stream_stealth(&key, b"f", &ext[..], &mut Vec::new()).is_err());
+            if len > CHUNK_SIZE {
+                let cut = PREFIX_LEN + STEALTH_RECORD;
+                assert!(open_stream_stealth(&key, b"f", &ct[..cut], &mut Vec::new()).is_err());
+            }
         }
     }
 

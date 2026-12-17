@@ -9,6 +9,10 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `*.v8.aes` | AES v8 akış | önceki sürüm |
 | `*.v10.kao` | kaotik v10 (parçalı kaskad) | bu sürüm |
 | `*.v11.kao` | kaotik v11 (çerçeveli, PADMÉ; `msg` `test.sigkey` ile imzalı) | bu sürüm |
+| `*.v12.kao` | kaotik v12 **etiketsiz** (rastgeleden ayırt edilemez; `msg` imzalı) | bu sürüm |
+| `msg.deniable.kao` | inkâr edilebilir: görünen `empty.bin` (ortak parola), gizli `msg.bin` (parola `Hd7!qZ2#pM9vL4$xR8wT`) | bu sürüm |
+| `msg.v4.kpq` | `seal` v4 etiketsiz (Elligator 2 + Kemeleon), `test2`/`test`, `test.sigkey` ile imzalı | bu sürüm |
+| `msg.thr.kpq` | `seal` v4 eşikli 2/3: `test`, `test2`, `test4` | bu sürüm |
 | `msg.v1.kpq` | `seal`, tek alıcı (`test.key`) | önceki sürüm |
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |
 | `msg.v3.kpq` | `seal` v3, iki alıcı (`test2.key`, `test.key`), `test.sigkey` ile imzalı | bu sürüm |

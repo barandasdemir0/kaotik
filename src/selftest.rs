@@ -143,6 +143,9 @@ pub fn run() -> Result<()> {
         let sk = crate::hybrid::HybridKemSecretKey::from_master_seed(&[0x42; 32]);
         let (ct, ss) = sk.public_key().encapsulate()?;
         check("hybrid KEM", sk.decapsulate(&ct)?[..] == ss[..])?;
+        // Gizli kapsül (Elligator 2 + Kemeleon): aynı ortak sır, standart ML-KEM ile açılır.
+        let (sct, sss) = sk.public_key().encapsulate_stealth()?;
+        check("stealth KEM (Elligator 2 + Kemeleon)", sk.decapsulate_stealth(&sct)?[..] == sss[..])?;
         let mut bad = ct.clone();
         bad[100] ^= 1;
         check("hybrid KEM implicit rejection", sk.decapsulate(&bad).map(|s| s[..] != ss[..]).unwrap_or(true))?;

@@ -16,6 +16,7 @@ for f in msg empty; do
   check "$f kaotik v5"  $f.bin "$BIN" decrypt -i "$FX/$f.v5.kao"  -o "$OUT/out" -m kaotik
   check "$f kaotik v10" $f.bin "$BIN" decrypt -i "$FX/$f.v10.kao" -o "$OUT/out" -m kaotik
   check "$f kaotik v11" $f.bin "$BIN" decrypt -i "$FX/$f.v11.kao" -o "$OUT/out" -m kaotik
+  check "$f kaotik v12 (etiketsiz)" $f.bin "$BIN" decrypt -i "$FX/$f.v12.kao" -o "$OUT/out" -m kaotik
   check "$f aes v8"     $f.bin "$BIN" decrypt -i "$FX/$f.v8.aes"  -o "$OUT/out" -m aes
 done
 check "seal v1"            msg.bin "$BIN" open -i "$FX/msg.v1.kpq" -o "$OUT/out" --key "$FX/test.key"
@@ -26,6 +27,14 @@ check "seal v2 (2/3 pay)"  msg.bin "$BIN" open -i "$FX/msg.v2.kpq" -o "$OUT/out"
 for k in test test2; do
   check "seal v3 signed ($k)" msg.bin "$BIN" open -i "$FX/msg.v3.kpq" -o "$OUT/out" --key "$FX/$k.key" --from "$FX/test.sigpub"
 done
+for k in test test2; do
+  check "seal v4 etiketsiz signed ($k)" msg.bin "$BIN" open -i "$FX/msg.v4.kpq" -o "$OUT/out" --key "$FX/$k.key" --from "$FX/test.sigpub"
+done
+check "seal v4 eşik 2/3"    msg.bin "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test4.key" --also-key "$FX/test.key"
+if "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/null 2>&1; then echo "FAIL threshold: one key accepted"; fail=1; else echo "OK   threshold: one key rejected"; fi
+check "inkâr: görünen"       empty.bin "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"
+check "inkâr: gizli"         msg.bin env KAOTIK_PASSWORD='Hd7!qZ2#pM9vL4$xR8wT' "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"
+check "kaotik v12 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
 check "kaotik v11 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v11.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
 # Negatif: tek pay yetmemeli, yanlış anahtar açmamalı.
 if "$BIN" open -i "$FX/msg.v1.kpq" -o "$OUT/out" --key "$FX/test2.key" >/dev/null 2>&1; then echo "FAIL wrong key accepted"; fail=1; else echo "OK   wrong key rejected"; fi

@@ -35,6 +35,7 @@ subtle = "2.6"
 ml-kem = { version = "0.3.2", features = ["getrandom"] }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 x25519-dalek = "3.0.0"
+curve25519-dalek = "5.1.0"   # Elligator 2 için kirli geçici anahtar (EIGHT_TORSION)
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 chacha20poly1305 = "0.11.0"
 slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }

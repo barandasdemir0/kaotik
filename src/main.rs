@@ -310,6 +310,30 @@ enum Commands {
         /// İptal sertifikaları (tekrarlanabilir). Kartın yanındaki <ad>.revoke da otomatik denetlenir.
         #[arg(long)]
         revoked: Vec<String>,
+        /// Eşik: dosyayı ancak K alıcı **birlikte** açabilir (ör. --threshold 2 ile 3 alıcıdan 2'si).
+        /// Her alıcı yalnızca bir pay alır; tek başına hiçbiri açamaz.
+        #[arg(long)]
+        threshold: Option<u8>,
+        /// Eski etiketli v3 biçimini yaz (varsayılan v4: dosyanın tamamı rastgele bayttan ayırt edilemez).
+        #[arg(long)]
+        labeled: bool,
+    },
+    /// Eşikli dosyadan kendi payınızı çıkarır (dosyayı açmaz). Payı birleştirecek kişiye `--to` ile
+    /// şifreleyin; o kişi `open --part` ile toplar.
+    ShareOpen {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        keyring: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        /// Payı bu kişinin açık anahtarına şifrele (önerilir). Verilmezse pay düz yazılır.
+        #[arg(long)]
+        to: Option<String>,
     },
     /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer. İmzalıysa gönderenin parmak izini gösterir.
     Open {
@@ -329,6 +353,12 @@ enum Commands {
         /// Gizli anahtar yerine Shamir payları (eşik kadar tekrarlayın). Anahtar diske yazılmaz.
         #[arg(long = "share")]
         shares: Vec<String>,
+        /// Eşikli dosyalar: ek alıcı anahtarları (tekrarlanabilir).
+        #[arg(long = "also-key")]
+        also_keys: Vec<String>,
+        /// Eşikli dosyalar: diğer alıcıların `share-open` ile çıkardığı paylar (tekrarlanabilir).
+        #[arg(long = "part")]
+        parts: Vec<String>,
     },
     /// Şifreli dosyanın alıcı listesini değiştirir (anahtar yenileme, kayıp anahtar, ekip değişikliği).
     /// v3 dosyalarda yalnızca başlık yeniden yazılır (gövde ve gönderen imzası korunur).
@@ -1549,7 +1579,7 @@ fn run() -> kaotik::Result<()> {
             let opened = if blob.starts_with(b"PDN1") {
                 let password = &raw;
                 // Eski (etiketli) kapsayıcılar okunmaya devam eder.
-                Zeroizing::new(cli_ext::plausible_open(&blob, &password).map_err(kaotik::Error::Format)?)
+                Zeroizing::new(cli_ext::plausible_open(&blob, password).map_err(kaotik::Error::Format)?)
             } else {
                 let password = Zeroizing::new(cli_ext::derive_context_password(&raw, None, None, None));
                 let mut out = Zeroizing::new(Vec::new());
@@ -1802,7 +1832,7 @@ fn run() -> kaotik::Result<()> {
             eprintln!("Secret key: {key_path}");
             write_public_card(&km, &pub_path)
         }
-        Commands::Seal { input, output, to, sign_with, no_pad, revoked } => {
+        Commands::Seal { input, output, to, sign_with, no_pad, revoked, threshold, labeled } => {
             let pks = load_public_keys(&to, &revoked)?;
             let signer = match sign_with {
                 Some(p) => Some(load_signing_key(&p)?),
@@ -1811,16 +1841,62 @@ fn run() -> kaotik::Result<()> {
             let (reader, meta) = open_input(&input)?;
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta };
+            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta, threshold, labeled };
             kaotik::keyfile::seal_with(&pks, opts, reader, &mut w)?;
             guard.commit(w)?;
+            if let Some(k) = threshold {
+                eprintln!("Threshold file: any {k} of the {} recipients must cooperate to open it", pks.len());
+            }
             if let Some(sk) = &signer {
                 eprintln!("Signed by {}", sk.verifying_key().fingerprint());
             }
             Ok(())
         }
-        Commands::Open { input, output, from, key, keyring, shares } => {
+        Commands::ShareOpen { input, output, key, keyring, shares, to } => {
             let sk = select_secret_key(key, keyring, &shares)?;
+            let part = kaotik::keyfile::open_part(&sk, io::BufReader::new(File::open(&input)?))?;
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            match to {
+                Some(p) => {
+                    let pks = load_public_keys(std::slice::from_ref(&p), &[])?;
+                    kaotik::keyfile::seal_with(&pks, Default::default(), &part[..], &mut w)?;
+                    guard.commit(w)?;
+                    eprintln!("Your part is in {output}, encrypted to {p}. Send it to that person.");
+                }
+                None => {
+                    w.write_all(&part)?;
+                    guard.commit(w)?;
+                    eprintln!(
+                        "WARNING: {output} is your UNENCRYPTED part. With enough parts anyone can open the file;\n\
+                         send it only over a secure channel (better: use --to <combiner>.pub)."
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Open { input, output, from, key, keyring, shares, also_keys, parts } => {
+            let sk = select_secret_key(key, keyring, &shares)?;
+            let mut extra = Vec::new();
+            for p in &also_keys {
+                extra.push(load_key_material(&kaotik::memlock::Locked::read_file(p)?)?.into_kem());
+            }
+            // Pay dosyaları düz (KPRT) ya da birleştiricinin anahtarına şifreli olabilir.
+            let mut part_bytes: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+            for p in &parts {
+                let raw = std::fs::read(p)?;
+                if raw.len() == kaotik::keyfile::PART_LEN && raw.starts_with(b"KPRT") {
+                    part_bytes.push(Zeroizing::new(raw));
+                } else {
+                    let mut out = Zeroizing::new(Vec::new());
+                    kaotik::keyfile::open_full(&sk, &raw[..], &mut *out)
+                        .map_err(|_| kaotik::Error::Format(format!("{p}: not a part, or not encrypted to your key")))?;
+                    part_bytes.push(out);
+                }
+            }
+            let mut keys: Vec<&kaotik::hybrid::HybridKemSecretKey> = vec![&sk];
+            keys.extend(extra.iter());
+            let part_refs: Vec<&[u8]> = part_bytes.iter().map(|p| &p[..]).collect();
             let expected = match from {
                 Some(p) => Some(kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)?),
                 None => None,
@@ -1828,7 +1904,7 @@ fn run() -> kaotik::Result<()> {
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            let info = kaotik::keyfile::open_full(&sk, reader, &mut w)?;
+            let info = kaotik::keyfile::open_with(&keys, &part_refs, reader, &mut w)?;
             check_sender(&info, expected.as_ref())?;
             guard.commit_maybe_dir(w, info.meta.as_deref())?;
             Ok(())

@@ -44,6 +44,8 @@ const MLDSA_SIG_LEN: usize = 4627;
 pub const KEM_PUBLIC_LEN: usize = 32 + MLKEM_EK_LEN;
 pub const KEM_SECRET_LEN: usize = 32 + MLKEM_SEED_LEN;
 pub const KEM_CIPHERTEXT_LEN: usize = 32 + MLKEM_CT_LEN;
+/// Gizli (rastgeleden ayırt edilemez) şifreli metin: Elligator 2 temsilcisi + Kemeleon.
+pub const STEALTH_CT_LEN: usize = 32 + crate::stealth::KEMELEON_LEN;
 pub const SIGN_PUBLIC_LEN: usize = 32 + MLDSA_VK_LEN;
 pub const SIGN_SECRET_LEN: usize = 32 + 32;
 pub const SIGNATURE_LEN: usize = 64 + MLDSA_SIG_LEN;
@@ -186,7 +188,40 @@ impl HybridKemSecretKey {
     }
 }
 
+impl HybridKemSecretKey {
+    /// [`HybridKemPublicKey::encapsulate_stealth`] çıktısını açar. Her girdi geçerli bir şifreli
+    /// metne çözülür; yanlış alıcıda ML-KEM örtük ret rastgele bir sır üretir.
+    pub fn decapsulate_stealth(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        if ct.len() != STEALTH_CT_LEN {
+            return Err(crypto_err());
+        }
+        let rep: [u8; 32] = ct[..32].try_into().expect("32");
+        let mut plain = Vec::with_capacity(KEM_CIPHERTEXT_LEN);
+        plain.extend_from_slice(&crate::stealth::elligator_decode(&rep));
+        plain.extend_from_slice(&crate::stealth::kemeleon_decode(&ct[32..]));
+        self.decapsulate(&plain)
+    }
+}
+
 impl HybridKemPublicKey {
+    /// [`encapsulate`](Self::encapsulate) ile aynı güvenlik, ama şifreli metin rastgele bayttan
+    /// ayırt edilemez (bkz. `stealth`). Ortak sır, standart biçimdeki şifreli metne bağlanır.
+    pub fn encapsulate_stealth(&self) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+        let (eph, ct_x, rep) = crate::stealth::stealth_ephemeral()?;
+        let ss_x = Zeroizing::new(x25519_dalek::x25519(*eph, self.x25519));
+        if bool::from(ss_x.ct_eq(&[0u8; 32])) {
+            return Err(Error::Crypto("Invalid X25519 public key".into()));
+        }
+        let ek = ml_kem::EncapsulationKey::<MlKem1024>::new_from_slice(&self.mlkem)
+            .map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
+        let (ct_m, ss_m) = ek.encapsulate();
+        let ss = combine(&ss_m[..], &ss_x[..], &ct_x, &self.x25519, &ct_m[..], &self.mlkem);
+        let mut ct = Vec::with_capacity(STEALTH_CT_LEN);
+        ct.extend_from_slice(&rep);
+        ct.extend_from_slice(&crate::stealth::kemeleon_encode(&ct_m[..])?);
+        Ok((ct, ss))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(KEM_PUBLIC_LEN);
         v.extend_from_slice(&self.x25519);
