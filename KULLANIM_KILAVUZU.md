@@ -453,3 +453,33 @@ Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağla
   dosyada maliyeti saklayacak bir alan yoktur, bu yüzden açan taraf ayrıca hiçbir şey bilmek zorunda
   kalmaz. Kaba kuvvete karşı asıl koruma parolanın kendisidir; otomatik üretilen parolalar
   (~100 bit) için Argon2 maliyetini artırmanın pratik bir katkısı yoktur.
+
+## 13. Boyut sınıfları, ana anahtar onayı, biçim belgesi
+
+### Boyutu da gizlemek: `--size-class`
+```bash
+kaotik encrypt -i not.txt -o not.kao --size-class pow2     # 64 KiB, 128 KiB, 256 KiB, …
+kaotik seal -i rapor.pdf -o r.kpq --to ali.pub --size-class 16M   # her dosya tam 16 MiB (sığmazsa hata)
+```
+Varsayılan PADMÉ boyutu ~%12 içinde yuvarlar. `pow2` daha kabadır: 70 KB'lık bir dosya ile 120 KB'lık
+bir dosya aynı görünür. Sabit boyut en güçlüsüdür: o sınıftaki her dosya aynı uzunluktadır. Bedeli
+disk alanıdır. `seal` dosyasında her alıcı 1974 bayt ekler: alıcı sayısı farklı dosyalar farklı
+boyda olur. Bunu da gizlemek istiyorsanız alıcı sayısını sabit tutun.
+
+### Ana anahtar → günlük anahtarlar (onaylı kartlar)
+```bash
+kaotik sign-keygen -o ana                                   # ana kimlik: kasada/çevrimdışı tutun
+kaotik keygen -o ali-2027                                   # günlük şifreleme anahtarı
+kaotik certify --card ali-2027.pub --with ana.sigkey --label "Ali Yılmaz"   # → ali-2027.pub.cert
+# Gönderen tarafı (ana.sigpub'ı bir kez doğrulayıp saklar):
+kaotik seal -i x.pdf -o x.kpq --to ali-2027.pub --trust ana.sigpub
+```
+`--trust` verildiğinde her kartın yanında (`<kart>.cert`) o ana anahtarın geçerli onayı olmalıdır;
+onaysız kart, başka ana anahtarın onayı ya da başka bir karttan kopyalanmış sertifika reddedilir.
+Günlük anahtar değiştiğinde (yıllık yenileme, kayıp, çalınma) yalnızca yeni kartı onaylarsınız:
+karşı taraf yeni parmak izini ayrıca doğrulamak zorunda kalmaz, ana anahtarın parmak izi kimliğinizdir.
+`kaotik fingerprint ali-2027.pub` ve `kaotik info` onay durumunu da gösterir.
+
+### Biçim belgesi
+Tüm dosya biçimleri bayt düzeyinde [FORMAT.md](FORMAT.md)'de anlatılır; `tests/format_spec.rs`
+bir v12 dosyasını yalnızca o belgedeki adımlarla açarak belgenin koddan ayrışmadığını sınar.

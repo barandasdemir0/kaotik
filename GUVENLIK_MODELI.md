@@ -183,6 +183,19 @@ Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantıs�
 nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
 anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
 
+### Kimlik: ana anahtar ve onaylı kartlar
+Şifreleme kartları kısa ömürlü olabilir; kimlik, çevrimdışı tutulan üçlü imza anahtarıdır (Ed25519 +
+ML-DSA-87 + SLH-DSA). `certify` kartın tamamına (son kullanma ve iptal özeti dahil) bağlı bir onay
+üretir; `seal --trust` yalnızca onaylı kartlara şifreler. Bu, sahte kart (ortadaki adam) saldırısını
+yalnızca ana anahtarın parmak izini bir kez doğru doğrulamaya indirger. Sınır: ana anahtarın kendisi
+çalınırsa saldırgan kart onaylayabilir; ana anahtarı çevrimdışı ve parolayla kilitli tutun, kâğıt
+yedeğini ayrı saklayın.
+
+### Standartlara uygunluk testleri
+- Elligator 2 eşlemesi RFC 9380'in 15 resmî vektörüyle (curve25519 NU ve RO takımları) sınanır.
+- ML-KEM sıkıştırması (Kemeleon'un dayanağı) FIPS 203 tanımıyla tüm girdilerde karşılaştırılır.
+- v12 biçimi FORMAT.md'deki adımlarla, kütüphanenin çözücüsü kullanılmadan açılır.
+
 ### Ölçülen zamanlama (dudect)
 `src/timing.rs`: sabit ve rastgele girdi sınıfları arasında Welch t-testi, üç koşunun en küçüğü,
 eşik |t| < 10. Kaotik S-kutusu, GF(2⁸) çarpma, Shamir birleştirme ve etiket karşılaştırma geçer.

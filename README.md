@@ -193,6 +193,11 @@ eski dosyalar açılır, yeni dosyalar eski sürümle açılır (altın vektör 
   baytlık Fisher–Yates seçimleri), permütasyon veri üzerinde yerinde uygulanır, üreteç/özetleme ayrı iş
   parçacıklarında ve bir sonraki katman bir öncekiyle eşzamanlı üretilir; çözmede saklanmayan katmanlar kontrol
   noktalarından paralel yeniden üretilir. `tent` adımı dalsızdır (veri-bağımlı zamanlama yok).
+* **SIMD S-kutusu**: sabit zamanlı yerine koyma `pshufb` (SSSE3/AVX2) ve NEON `tbl` ile; tablo yazmaçlarda,
+  her bayt için 16 alt tablonun hepsine bakılır. Tarama döngüsünden ~100× hızlı, hâlâ sabit zamanlı
+  (dudect testi, ARM64 qemu altında CI'da).
+* **İç içe üreteçler**: kaotik üreteç seri bir zincirdir; aynı çekirdekte 2–4 kaydın üreteci iç içe koşar
+  (çekirdeğin boş çarpma birimleri kullanılır, ~1,6×). Çıktı bayt bayt aynıdır: önceki sürüm yeni dosyaları açar.
 * **Derleme profili**: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, sembolsüz.
 
 Ölçüm (`cargo run --release --example bench -- 256`, 4 çekirdekli sanal makine, 256 MiB; kaotik 64 MiB):
@@ -203,6 +208,7 @@ eski dosyalar açılır, yeni dosyalar eski sürümle açılır (altın vektör 
 | AES v8 şifrele / çöz (+Argon2id) | 614 / 494 MB/s | ~720–755 / ~755 MB/s |
 | Kaotik şifrele 64 MiB | 182 s | 31 s (v10, sabit zamanlı S-box dahil) |
 | Kaotik çöz 64 MiB | ölçülemedi (>3 dk) | 29 s |
+| Kaotik v12 şifrele / çöz 100 MB (CLI) | 33 s / ~33 s | 22 s / 20,5 s (SIMD S-kutusu + iç içe üreteçler) |
 
 Parola kilitli PQ akışı (~210–240 MB/s) ve küçük dosyalar Argon2id (64–256 MiB bellek) ile sınırlıdır: bu bilinçli
 olarak yavaştır (parola tahminini pahalı kılar). Kaotik modun kalan süresi tasarım gereği seri olan dizi üretecidir;
