@@ -490,9 +490,101 @@ mod tests {
         w.finish()
     }
 
+    /// Çıkan akıştaki DATA çerçevelerinin uzunlukları.
+    fn data_frame_lens(f: &[u8]) -> Vec<usize> {
+        let (mut pos, mut out) = (0, Vec::new());
+        while pos < f.len() {
+            let len = u64::from_be_bytes(f[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            if f[pos] == KIND_DATA {
+                out.push(len);
+            }
+            pos += FRAME_HDR + len;
+        }
+        out
+    }
+
+    #[test]
+    fn framing_sizes_and_reader_errors() {
+        for len in [0usize, 1, DATA_FRAME, DATA_FRAME + 1, 5 * DATA_FRAME + 3] {
+            let data = vec![1u8; len];
+            let mut out = Vec::new();
+            // &[u8] okuyucusu tek seferde tamponun tamamını doldurur: çerçeve yine ≤ 64 KiB olmalı.
+            // Hedef tam `framed_len_unpadded` ise dolgu gövdesi boştur (inkâr edilebilir dosya buna dayanır).
+            let exact = framed_len_unpadded(len as u64);
+            let opts = FrameOptions { pad_to: Some(exact), ..Default::default() };
+            FrameReader::new(&data[..], opts).read_to_end(&mut out).unwrap();
+            assert_eq!(out.len() as u64, exact, "len {len}");
+            let short = FrameOptions { pad_to: Some(exact - 1), ..Default::default() };
+            assert!(FrameReader::new(&data[..], short).read_to_end(&mut Vec::new()).is_err(), "len {len}");
+            let lens = data_frame_lens(&out);
+            assert!(lens.iter().all(|&l| l > 0 && l <= DATA_FRAME), "{lens:?}");
+            assert_eq!(lens.iter().sum::<usize>(), len);
+        }
+        // Kesilen (Interrupted) okuma yeniden denenir; diğer hatalar yukarı iletilir (döngü yok).
+        struct Flaky(u8);
+        impl Read for Flaky {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(1);
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        b[0] = 42;
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("disk gone"))
+            }
+        }
+        let mut out = Vec::new();
+        FrameReader::new(Flaky(0), FrameOptions::default()).read_to_end(&mut out).unwrap();
+        assert_eq!(data_frame_lens(&out), [1]);
+        assert!(FrameReader::new(Broken, FrameOptions::default()).read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn take32_boundaries() {
+        let mut b: &[u8] = &[];
+        assert!(take32(&mut b).is_none());
+        let mut b: &[u8] = &[0, 0, 0];
+        assert!(take32(&mut b).is_none());
+        // Tam 4 bayt, uzunluk 0: boş alan geçerlidir, geriye bir şey kalmaz.
+        let mut b: &[u8] = &[0, 0, 0, 0];
+        assert_eq!(take32(&mut b), Some(&[][..]));
+        assert!(b.is_empty());
+        // Uzunluk kalan bayttan büyük (1, 3, 4 fazla): reddedilir, panik yok.
+        for extra in [1u8, 3, 4] {
+            let mut v = vec![0, 0, 0, 2 + extra, 7, 8];
+            v.truncate(6);
+            let mut b: &[u8] = &v;
+            assert!(take32(&mut b).is_none(), "extra {extra}");
+        }
+        let mut b: &[u8] = &[0, 0, 0, 2, 7, 8, 9];
+        assert_eq!(take32(&mut b), Some(&[7u8, 8][..]));
+        assert_eq!(b, &[9]);
+    }
+
+    #[test]
+    fn recipient_id_matches_format_md() {
+        let want: [u8; 32] = Sha256::new().chain_update(b"kaotik-recipient-v1").chain_update(b"pk").finalize().into();
+        assert_eq!(recipient_id(b"pk"), want);
+        assert_ne!(recipient_id(b"pk"), recipient_id(b"pl"));
+    }
+
     #[test]
     fn size_classes() {
         assert_eq!(SizeClass::parse("pow2"), Some(SizeClass::Pow2));
+        assert_eq!(SizeClass::parse("POW2"), Some(SizeClass::Pow2));
+        assert_eq!(SizeClass::parse("3K"), Some(SizeClass::Exact(3 << 10)));
+        assert_eq!(SizeClass::parse("3k"), Some(SizeClass::Exact(3 << 10)));
+        assert_eq!(SizeClass::parse("2G"), Some(SizeClass::Exact(2 << 30)));
+        assert_eq!(SizeClass::parse("5T"), Some(SizeClass::Exact(5 << 40)));
+        assert_eq!(SizeClass::parse("20000000T"), None); // taşma
         assert_eq!(SizeClass::parse("16M"), Some(SizeClass::Exact(16 << 20)));
         assert_eq!(SizeClass::parse("4096"), Some(SizeClass::Exact(4096)));
         assert_eq!(SizeClass::parse("0"), None);
