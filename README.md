@@ -170,6 +170,9 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 * **YubiKey** (`keygen --yubikey 2`): anahtar fiziksel cihaz olmadan açılmaz.
 * **Üçlü imza** (`sign-keygen` / `sign` / `verify-sig`): Ed25519 + ML-DSA-87 + SLH-DSA.
 * **İmzalı, tekrarlanabilir sürümler** (`.github/workflows/release.yml`, `scripts/reproducible_build.sh`).
+* **Gönderen imzası** (`seal/encrypt --sign-with`, `open/decrypt --from`), **PADMÉ boyut gizleme**, **rekey**.
+* **Klasör şifreleme** (adlar ve yapı gizli), **son kullanma / iptal**, **kâğıt yedek** (27 kelime), **TPM 2.0**.
+* **Öz test** her açılışta; **Kani** biçimsel kanıtları; Windows/macOS/Linux imzalı sürümler + SBOM + SLSA kökeni.
 * Ayrıntılar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md), güvenlik: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
 
 ## Performans

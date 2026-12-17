@@ -325,3 +325,60 @@ Son tam dieharder koşusu (`dieharder -a`, 114 test): **110 PASSED, 4 WEAK, 0 FA
 `-Y 1` (belirsizliği çöz) ile yeniden çalıştırıldı, dördü de PASSED. (WEAK = p değeri %0,5'lik uçta;
 100+ testte birkaç tane beklenir.) Not: `dieharder -d 201` (`rgb_minimum_distance`) boyut 0 ile her
 kaynakta, `/dev/urandom` dahil, FAILED verir; geçerli boyutlar 2–5'in hepsi geçti.
+
+## 11. Yeni özellikler (gönderen imzası, klasör, anahtar yaşam döngüsü, kâğıt yedek, TPM)
+
+### Gönderen imzası ve boyut gizleme
+```bash
+kaotik sign-keygen -o ben                       # ben.sigkey (gizli), ben.sigpub (yayınla)
+kaotik seal -i rapor.pdf -o rapor.kpq --to ali.pub --sign-with ben.sigkey
+kaotik open -i rapor.kpq -o rapor.pdf --key ali.key --from ben.sigpub   # imza yoksa/başkasınınsa RED
+kaotik encrypt -i a.txt -o a.kao --sign-with ben.sigkey                  # parolalı modda da
+kaotik decrypt -i a.kao -o a.txt --from ben.sigpub
+```
+İmza şifrenin **içindedir** (kimin gönderdiği dışarıdan görünmez) ve alıcı listesine bağlıdır: biri
+dosyayı açıp "senden geliyormuş gibi" başkasına iletirse yeni alıcı uyarı görür. Tüm yeni dosyalar
+PADMÉ ile dolgulanır: dışarıdan yalnızca kabaca boyut sınıfı görünür (en fazla ~%12 ek, küçük
+dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
+
+### Alıcı değiştirmek (rekey)
+```bash
+kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
+```
+v3 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
+bellekte (diske düz metin yazmadan) v3'e çevrilir.
+
+### Klasör şifreleme
+```bash
+kaotik seal -i Projeler/ -o projeler.kpq --to ali.pub     # ya da: kaotik encrypt -i Projeler/ -o p.kao
+kaotik open -i projeler.kpq -o Projeler-geri --key ali.key
+```
+Dosya adları, klasör yapısı ve her dosyanın boyutu şifrenin içindedir. Açma, dosyanın tamamı
+doğrulandıktan **sonra** başlar; `..`, mutlak yol, sembolik bağ gibi tuzaklar reddedilir.
+
+### Son kullanma, iptal, kâğıt yedek
+```bash
+kaotik keygen -o ali --expires 2y           # ya da 2028-06-30 / 90d / never
+kaotik revoke --key ali.key -o ali.revoke   # şimdiden üretip kasada saklayın
+kaotik paper-backup --key ali.key           # 27 kelime (BIP-39 listesi, ilk 4 harf yeter)
+kaotik paper-backup --key ali.key --split 2/3   # 33'er kelimelik 3 kâğıt, herhangi 2'si yeter
+kaotik paper-restore -o ali                 # kelimeleri yazın → aynı ali.key ve ali.pub
+kaotik info ali.pub                         # parmak izi, son kullanma, iptal durumu
+```
+Süresi dolmuş ya da iptal edilmiş karta `seal` reddeder (`--revoked x.revoke` ya da kartın yanındaki
+`<ad>.revoke`). Eski dosyalar her zaman açılır. Parmak izi kartın tamamını kapsar: süre silinmiş ya
+da iptal özeti değiştirilmiş sahte kart farklı parmak izi verir.
+
+### TPM 2.0 (anahtar bu bilgisayara kilitli)
+```bash
+kaotik keygen -o ali --tpm        # tpm2-tools gerekir (Linux; Windows'ta tpm2-tools kurulumu)
+kaotik paper-backup --key ali.key # TPM bozulur/sıfırlanırsa tek kurtuluş: kâğıt yedek
+```
+Anahtar dosyası kopyalansa bile başka makinede açılamaz. Apple Secure Enclave yalnızca P-256
+anahtarlarını içeride tutar (X25519/ML-KEM'i değil); macOS'ta `--keyring` (Anahtar Zinciri) kullanın.
+
+### Bilgi ve öz test
+```bash
+kaotik info dosya.kpq     # biçim, sürüm, alıcı sayısı — hiçbir şey çözmeden
+kaotik selftest           # bilinen-cevap testleri (zaten her açılışta otomatik çalışır)
+```

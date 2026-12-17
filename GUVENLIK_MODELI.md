@@ -112,12 +112,43 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 
 | Katman | Ne kırılırsa kırılsın ayakta kalan |
 |---|---|
-| Kaotik v10 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. |
+| Kaotik v11 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası). |
 | `seal` | X25519 + ML-KEM-1024: kuantum bilgisayar X25519'u kırsa ML-KEM, ML-KEM'de hata çıksa X25519 korur. |
 | İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
 | Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
 | Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
-| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da. |
+| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da; Kani biçimsel kanıtları (Shamir doğruluğu ve tek payın bilgi sızdırmaması, çerçeve sıra kuralları, ayrıştırıcıların paniksizliği, PADMÉ sınırları). |
+| Rastgelelik | İşletim sistemi + CPU donanım üreteci + kaotik zamanlama titreşimi; biri bozulsa diğerleri korur. |
+
+### Aynı parola, her seferinde farklı anahtar (öngörülemezlik)
+
+Aynı dosyayı aynı parolayla iki kez şifreleyin: iki çıktı tamamen farklıdır. Çünkü:
+- Her şifrelemede **yeni 32 baytlık rastgele tuz** üretilir; Argon2id(parola, tuz) → her dosyanın ana
+  anahtarı farklıdır. Kaotik, XChaCha20 ve AES anahtarları bundan HKDF ile ayrı ayrı türetilir;
+  kaotik katmanın dizisi her 1 MiB parça için ayrıca tuz‖parça no ile değişir.
+- `seal`'de her dosyaya yeni rastgele dosya anahtarı ve her alıcıya yeni kapsülleme (ML-KEM + X25519).
+- **Saat hiçbir zaman anahtar değildir** (tahmin edilebilirdi). Zaman yalnızca titreşimi (nanosaniye
+  düzeyindeki öngörülemez sapmaları) kadar, ek gürültü olarak kullanılır.
+- Rastgelelik üç bağımsız kaynaktan karıştırılır (`src/entropy.rs`): işletim sistemi + CPU donanım
+  üreteci (RDSEED/RDRAND) + kaotik eşlemin bellek gezintisindeki zamanlama titreşimi. Kaotik eşlem
+  küçük zaman farklarını bir sonraki adımın adresine katarak büyütür. Kaynaklardan biri bozuk ya da
+  arka kapılı olsa bile diğerleri çıktıyı korur. Böylece arka arkaya şifrelemelerde yakalanabilecek
+  bir kural kalmaz: ardışık iki dosyanın anahtarları arasında matematiksel bağ yoktur.
+
+Dürüst not: kaotik eşlem tek başına belirlenimcidir (aynı başlangıç → aynı dizi); öngörülemezliği
+fiziksel gürültü ve işletim sistemi/donanım üreteci sağlar, kaotik yapı bunu dağıtır ve büyütür.
+
+### Donanım saldırıları (ayrı konu)
+
+| Saldırı | Karşılık |
+|---|---|
+| Önbellek / zamanlama yan kanalı (aynı makinede başka süreç) | Kaotik S-kutusu sabit süreli (`subtle`), Shamir alan işlemleri sabit süreli, AES-NI/ChaCha sabit süreli. |
+| Hata enjeksiyonu (voltaj/saat oynatma, Rowhammer, lazer) | İmzalar dışarı verilmeden önce kendi açık anahtarla doğrulanır (bozuk Ed25519/ML-DSA imzası anahtarı sızdırabilirdi). ML-DSA rastgeleleştirilmiş (hedged) imzalar. Her açılışta bilinen-cevap öz testleri: kalıcı donanım hatası şifrelemeyi sessizce bozamaz. |
+| Bellek dökümü, takas, hazırda bekletme, soğuk başlatma | Anahtarlar kullanım sonrası sıfırlanır (`zeroize`); anahtar dosyaları kilitli bellekte (`mlock`/`VirtualLock`) ve tek ayırmayla okunur; core dump kapalı, Linux `PR_SET_DUMPABLE=0`, macOS `PT_DENY_ATTACH`, Windows'ta hata raporu/döküm engeli. |
+| Disk/dosya çalınması | YubiKey (anahtar cihaz olmadan açılmaz), TPM 2.0 mühürleme (yalnızca o makinede açılır), Shamir payları. |
+| Arka kapılı / bozuk donanım rastgele üreteci | Üç kaynaklı entropi karıştırıcı. |
+| Kötü amaçlı DLL / kod enjeksiyonu (Windows) | DLL'ler yalnızca System32'den, dinamik kod yasak, uzak/düşük bütünlüklü görüntü yasak, eski uzantı noktaları kapalı. |
+| Fiziksel güç/EM ölçümü (osiloskop, anten) | Kısmen: sabit süreli kod sızıntıyı azaltır; masaüstü yazılımı tam koruyamaz. Böyle tehditte anahtar YubiKey/TPM içinde kalmalıdır. |
 
 ### İleri düzey yapay zekâ saldırılarına karşı duruş
 
