@@ -5,6 +5,23 @@ use std::io::{Read, Write};
 pub use crate::crypto::{NONCE_LEN, SALT_LEN};
 
 pub const MAGIC: &[u8; 4] = b"KAOS";
+
+/// Gizli (stealth, v12) kaotik biçim: dosyada sürüm yazmaz; bu değer yalnızca anahtar
+/// etiketlerine ve AAD'ye bağlanır (biçim düşürme imkânsız).
+pub const VERSION_KAOTIK_STEALTH: u16 = 12;
+
+/// Kaotik'in bilinen tüm dosya etiketleri. Gizli biçimler rastgele başlangıçları bunlardan biriyle
+/// başlarsa yeniden üretilir (olasılık ~2⁻²⁸; dağılıma etkisi ölçülemez), böylece okuyucu hiçbir
+/// zaman bir gizli dosyayı eski bir biçimle karıştırmaz.
+pub const KNOWN_MAGICS: [&[u8; 4]; 16] = [
+    b"KAOS", b"KAOT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KREV", b"KSGP", b"KSGS", b"KSHR",
+    b"KSIG", b"KSPW", b"KSTR", b"KTPM", b"KYBK",
+];
+
+/// `b` bilinen bir Kaotik etiketiyle mi başlıyor?
+pub fn starts_with_known_magic(b: &[u8]) -> bool {
+    b.len() >= 4 && KNOWN_MAGICS.iter().any(|m| &b[..4] == *m)
+}
 /// Eski format: KDF byte yok, PBKDF2 kullanılır.
 pub const VERSION_LEGACY: u16 = 2;
 /// Güncel format: Kaotik payload'da KDF byte (Argon2id önerilir).

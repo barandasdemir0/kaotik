@@ -57,6 +57,16 @@ const V11_LABELS: [&[u8]; 3] = [
     b"kaotik v11 cascade: aes-256-gcm",
 ];
 
+const V12_LABELS: [&[u8]; 3] = [
+    b"kaotik v12 stealth cascade: chaos layers",
+    b"kaotik v12 stealth cascade: xchacha20-poly1305",
+    b"kaotik v12 stealth cascade: aes-256-gcm",
+];
+
+/// v12 (gizli) kayıt boyu: son olmayan her kayıt tam bu boydadır; son kayıt her zaman daha kısadır
+/// (çerçeveli düz metinde son parça < KCHUNK). Bu yüzden dosyada uzunluk alanı gerekmez.
+pub(crate) const STEALTH_RECORD: usize = KCHUNK + OVERHEAD;
+
 fn derive_keys(password: &str, salt: &[u8; SALT_LEN], labels: [&[u8]; 3]) -> Result<Keys> {
     let master = Zeroizing::new(crypto::derive_key(password, salt, crypto::KDF_ARGON2)?);
     let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(salt), &*master);
@@ -205,7 +215,11 @@ impl Ctx {
     fn new(password: &str, salt: [u8; SALT_LEN], version: u16) -> Result<Self> {
         use aes_gcm::aead::KeyInit as _;
         use chacha20poly1305::aead::KeyInit;
-        let labels = if version == format::VERSION_KAOTIK_FRAMED { V11_LABELS } else { V10_LABELS };
+        let labels = match version {
+            format::VERSION_KAOTIK_STEALTH => V12_LABELS,
+            format::VERSION_KAOTIK_FRAMED => V11_LABELS,
+            _ => V10_LABELS,
+        };
         let keys = derive_keys(password, &salt, labels)?;
         Ok(Self {
             xchacha: chacha20poly1305::XChaCha20Poly1305::new((&*keys.xchacha).into()),
@@ -356,23 +370,56 @@ fn batch_len() -> usize {
     crate::par::workers().max(1)
 }
 
-/// v11 (varsayılan): `opts` ile çerçevelenmiş düz metin. `None` → eski v10 (yalnızca testlerde).
+/// Yazılacak kaotik biçim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// v10: çerçevesiz, son parçada dolgu (yalnızca testlerde yazılır).
+    V10,
+    /// v11: etiketli başlık + uzunluk alanlı kayıtlar.
+    V11,
+    /// v12 (varsayılan): dosya yalnızca `tuz || kayıtlar`. Etiket, sürüm, uzunluk alanı yok:
+    /// dosyanın tamamı rastgele bayttan ayırt edilemez.
+    Stealth,
+}
+
+/// `opts` ile çerçevelenmiş düz metni şifreler. `None` → eski v10 (yalnızca testlerde).
 pub(crate) fn encrypt_stream<R: Read, W: Write>(
     r: R,
     w: W,
     password: &str,
     opts: Option<crate::frame::FrameOptions>,
+    layout: Layout,
 ) -> Result<()> {
     match opts {
-        Some(o) => encrypt_chunks(crate::frame::FrameReader::new(r, o), w, password, true),
-        None => encrypt_chunks(r, w, password, false),
+        Some(o) => encrypt_chunks(crate::frame::FrameReader::new(r, o), w, password, layout),
+        None => encrypt_chunks(r, w, password, Layout::V10),
     }
 }
 
-fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, framed: bool) -> Result<()> {
-    let version = if framed { format::VERSION_KAOTIK_FRAMED } else { format::VERSION_KAOTIK_STREAM };
-    let ctx = Ctx::new(password, crypto::gen_salt()?, version)?;
-    w.write_all(&ctx.header)?;
+/// Gizli biçim için tuz: bilinen bir Kaotik etiketiyle başlamasın.
+fn stealth_salt() -> Result<[u8; SALT_LEN]> {
+    loop {
+        let s = crypto::gen_salt()?;
+        if !format::starts_with_known_magic(&s) {
+            return Ok(s);
+        }
+    }
+}
+
+fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, layout: Layout) -> Result<()> {
+    let framed = layout != Layout::V10;
+    let stealth = layout == Layout::Stealth;
+    let (version, salt) = match layout {
+        Layout::V10 => (format::VERSION_KAOTIK_STREAM, crypto::gen_salt()?),
+        Layout::V11 => (format::VERSION_KAOTIK_FRAMED, crypto::gen_salt()?),
+        Layout::Stealth => (format::VERSION_KAOTIK_STEALTH, stealth_salt()?),
+    };
+    let ctx = Ctx::new(password, salt, version)?;
+    if stealth {
+        w.write_all(&salt)?;
+    } else {
+        w.write_all(&ctx.header)?;
+    }
     let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
     let mut index = 0u64;
     let mut done = false;
@@ -397,11 +444,98 @@ fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, framed:
         let inner = n == 1;
         crate::par::for_each_mut(&mut batch[..n], |c| seal_chunk(&ctx, c, inner))?;
         for c in &batch[..n] {
-            w.write_all(&(c.len as u32).to_le_bytes())?;
+            if !stealth {
+                w.write_all(&(c.len as u32).to_le_bytes())?;
+            }
             w.write_all(&c.buf[..c.len])?;
         }
     }
     Ok(())
+}
+
+/// v12 gizli dosyayı çözer (tuz dahil tüm girdi `r`'dedir). Çerçeve bilgisini döndürür.
+pub(crate) fn decrypt_stealth<R: Read, W: Write>(
+    mut r: R,
+    w: W,
+    password: &str,
+) -> Result<crate::frame::FrameInfo> {
+    let mut salt = [0u8; SALT_LEN];
+    if fill(&mut r, &mut salt)? != SALT_LEN {
+        return Err(Error::Crypto("Decryption failed".into()));
+    }
+    StealthProbe::new(password, salt)?.decrypt(r, w)
+}
+
+/// Gizli dosyada yalnızca **son** kaydı çözmeyi dener: `[start, start+len)` aralığının bu parola
+/// için geçerli bir v12 akışı olup olmadığını tüm dosyayı çözmeden anlamaya yarar (inkâr
+/// edilebilir dosyalarda hangi yarının açılacağını seçmek için). Argon2 sonucu `ctx` ile paylaşılır.
+pub(crate) struct StealthProbe {
+    ctx: Ctx,
+}
+
+impl StealthProbe {
+    pub(crate) fn new(password: &str, salt: [u8; SALT_LEN]) -> Result<Self> {
+        Ok(Self { ctx: Ctx::new(password, salt, format::VERSION_KAOTIK_STEALTH)? })
+    }
+
+    /// `region_len`: tuz dahil bölge uzunluğu. `read_at(ofs, buf)`: bölge içi okuma.
+    pub(crate) fn last_record_ok(
+        &self,
+        region_len: u64,
+        read_at: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let body = match region_len.checked_sub(SALT_LEN as u64) {
+            Some(b) => b,
+            None => return Ok(false),
+        };
+        let full = body / STEALTH_RECORD as u64;
+        let rest = (body % STEALTH_RECORD as u64) as usize;
+        if rest < OVERHEAD {
+            return Ok(false);
+        }
+        let mut c = KChunk::new();
+        read_at(SALT_LEN as u64 + full * STEALTH_RECORD as u64, &mut c.buf[..rest])?;
+        c.len = rest;
+        c.index = full;
+        c.last = true;
+        Ok(open_chunk(&self.ctx, &mut c, true).is_ok())
+    }
+
+    /// Tuzdan sonraki kayıtları çözer.
+    pub(crate) fn decrypt<R: Read, W: Write>(&self, mut r: R, w: W) -> Result<crate::frame::FrameInfo> {
+        let bad = || Error::Crypto("Decryption failed".into());
+        let ctx = &self.ctx;
+        let mut fw = crate::frame::FrameWriter::new(w);
+        let mut batch: Vec<KChunk> = (0..batch_len()).map(|_| KChunk::new()).collect();
+        let mut index = 0u64;
+        loop {
+            let mut n = 0;
+            let mut done = false;
+            while n < batch.len() && !done {
+                let c = &mut batch[n];
+                let len = fill(&mut r, &mut c.buf[..STEALTH_RECORD])?;
+                // Tam boy kayıt hiçbir zaman son değildir; kısa kayıt sondur. Sondan önce kesilmiş
+                // dosya (0 bayt) ya da OVERHEAD'den kısa kayıt reddedilir.
+                if len < OVERHEAD {
+                    return Err(bad());
+                }
+                c.len = len;
+                c.index = index;
+                c.last = len < STEALTH_RECORD;
+                done = c.last;
+                index = index.checked_add(1).ok_or_else(bad)?;
+                n += 1;
+            }
+            let inner = n == 1;
+            crate::par::for_each_mut(&mut batch[..n], |c| open_chunk(ctx, c, inner))?;
+            for c in &batch[..n] {
+                fw.write_all(&c.buf[..c.len])?;
+            }
+            if done {
+                return Ok(fw.finish()?.1);
+            }
+        }
+    }
 }
 
 /// Başlığın ilk 7 baytı (magic/sürüm/format) okunduktan sonra çağrılır. v11'de çerçeve bilgisi döner.

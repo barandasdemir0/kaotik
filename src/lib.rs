@@ -147,7 +147,18 @@ pub fn encrypt_kaotik_with<R: Read, W: Write>(
     opts: frame::FrameOptions,
 ) -> Result<()> {
     validate_password(password)?;
-    cascade::encrypt_stream(reader, writer, password, Some(opts))
+    cascade::encrypt_stream(reader, writer, password, Some(opts), cascade::Layout::Stealth)
+}
+
+/// Eski etiketli v11 biçiminde yazar (yalnızca uyumluluk testleri ve `--labeled` için).
+pub fn encrypt_kaotik_labeled<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    password: &str,
+    opts: frame::FrameOptions,
+) -> Result<()> {
+    validate_password(password)?;
+    cascade::encrypt_stream(reader, writer, password, Some(opts), cascade::Layout::V11)
 }
 
 /// Kaotik mod dosyasını parola ile çözer.
@@ -164,7 +175,26 @@ pub fn decrypt_kaotik_full<R: Read, W: Write>(
     let start = Instant::now();
     let result = (|| {
         password::check_decrypt_password(password)?;
-        let (version, format_byte) = format::read_header(&mut reader)?;
+        // Etiket yoksa: v12 gizli biçim (dosyanın tamamı rastgele görünür).
+        let mut head = [0u8; 7];
+        let mut got = 0;
+        while got < head.len() {
+            match reader.read(&mut head[got..]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if got < 4 || &head[..4] != format::MAGIC {
+            let r = std::io::Cursor::new(&head[..got]).chain(&mut reader);
+            return cascade::decrypt_stealth(r, &mut writer, password).map(Some);
+        }
+        if got < 7 {
+            return Err(Error::Format("Truncated header".into()));
+        }
+        let version = u16::from_le_bytes([head[4], head[5]]);
+        let format_byte = head[6];
         if format_byte != format::FORMAT_KAOTIK {
             return Err(Error::Format("Not a Kaotik format file".into()));
         }
@@ -205,6 +235,140 @@ pub fn decrypt_kaotik_full<R: Read, W: Write>(
     })();
     enforce_min_decrypt_duration(start);
     result
+}
+
+fn read_at<R: Read + std::io::Seek>(r: &mut R, ofs: u64, buf: &mut [u8]) -> Result<()> {
+    r.seek(std::io::SeekFrom::Start(ofs))?;
+    r.read_exact(buf)?;
+    Ok(())
+}
+
+/// Konumlanabilir girdiden kaotik dosya çözer; v12 gizli dosyalarda **inkâr edilebilir** iki yarılı
+/// dosyaları da tanır (bkz. [`encrypt_deniable`]). Etiketli eski biçimler [`decrypt_kaotik_full`]'e
+/// gider.
+///
+/// Hangi düzenin geçerli olduğu, yalnızca adayın **son kaydı** doğrulanarak seçilir: hiçbir düz
+/// metin, kimliği doğrulanmadan yazılmaz.
+pub fn decrypt_kaotik_seekable<R: Read + std::io::Seek, W: Write>(
+    mut r: R,
+    mut w: W,
+    password: &str,
+) -> Result<Option<frame::FrameInfo>> {
+    use std::io::SeekFrom;
+    let start_pos = r.stream_position()?;
+    let total = r.seek(SeekFrom::End(0))? - start_pos;
+    r.seek(SeekFrom::Start(start_pos))?;
+    let mut head = [0u8; 4];
+    if total < 4 || {
+        r.read_exact(&mut head)?;
+        r.seek(SeekFrom::Start(start_pos))?;
+        &head == format::MAGIC
+    } {
+        return decrypt_kaotik_full(r, w, password);
+    }
+    let start = Instant::now();
+    let result = (|| {
+        password::check_decrypt_password(password)?;
+        let bad = || Error::Crypto("Decryption failed".into());
+        let salt_len = format::SALT_LEN as u64;
+        let mut salt = [0u8; format::SALT_LEN];
+        if total < salt_len {
+            return Err(bad());
+        }
+        read_at(&mut r, start_pos, &mut salt)?;
+        let p0 = cascade::StealthProbe::new(password, salt)?;
+        // 1) Tek parça dosya.
+        if p0.last_record_ok(total, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
+            r.seek(SeekFrom::Start(start_pos + salt_len))?;
+            return p0.decrypt((&mut r).take(total - salt_len), &mut w);
+        }
+        // 2) İnkâr edilebilir dosya: iki eşit yarı.
+        if total % 2 == 0 && total / 2 >= salt_len + cascade::OVERHEAD as u64 {
+            let half = total / 2;
+            if p0.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
+                r.seek(SeekFrom::Start(start_pos + salt_len))?;
+                return p0.decrypt((&mut r).take(half - salt_len), &mut w);
+            }
+            read_at(&mut r, start_pos + half, &mut salt)?;
+            let p1 = cascade::StealthProbe::new(password, salt)?;
+            if p1.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + half + o, b))? {
+                r.seek(SeekFrom::Start(start_pos + half + salt_len))?;
+                return p1.decrypt((&mut r).take(half - salt_len), &mut w);
+            }
+        }
+        Err(bad())
+    })();
+    enforce_min_decrypt_duration(start);
+    result.map(Some)
+}
+
+struct Counting<W> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let k = self.inner.write(b)?;
+        self.n += k as u64;
+        Ok(k)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// `reserve`: her yarının en küçük içerik boyu (bkz. gövde).
+///
+/// **İnkâr edilebilir** kaotik dosya: `görünen || gizli`, iki yarı tam eşit boyda ve ikisi de
+/// rastgele bayttan ayırt edilemez. `hidden` verilmezse ikinci yarı rastgele baytlarla doldurulur:
+/// bu yüzden ikinci yarının varlığı gizli içerik olduğunu **kanıtlamaz** — "inkâr edilebilir
+/// modu gizli içerik olmadan kullandım" her zaman geçerli bir açıklamadır. Görünen parola yalnızca
+/// görünen içeriği açar; gizli parola gizliyi. Her ikisi de normal `decrypt` ile açılır.
+pub fn encrypt_deniable<R1: Read, R2: Read, W: Write>(
+    visible: R1,
+    visible_len: u64,
+    visible_password: &str,
+    hidden: Option<(R2, u64, &str)>,
+    reserve: u64,
+    writer: W,
+) -> Result<()> {
+    validate_password(visible_password)?;
+    if let Some((_, _, hp)) = &hidden {
+        validate_password(hp)?;
+        if *hp == visible_password {
+            return Err(Error::Format("Hidden and visible passwords must differ".into()));
+        }
+    }
+    // `reserve`: gizli içerik olsun olmasın her yarının en az bu kadar yer tutması. Görünen içerik
+    // çok küçük, gizli çok büyükse görünen yarının büyük dolgusu şüphe uyandırırdı; aynı `reserve`
+    // her zaman kullanılırsa büyük dolgu sıradan hâle gelir.
+    let biggest = visible_len.max(hidden.as_ref().map_or(0, |h| h.1)).max(reserve);
+    let target = frame::pad_target(frame::framed_len_unpadded(biggest));
+    let opts = || frame::FrameOptions { pad_to: Some(target), ..Default::default() };
+    let mut w = Counting { inner: writer, n: 0 };
+    cascade::encrypt_stream(visible, &mut w, visible_password, Some(opts()), cascade::Layout::Stealth)?;
+    let half = w.n;
+    match hidden {
+        Some((r, _, hp)) => {
+            cascade::encrypt_stream(r, &mut w, hp, Some(opts()), cascade::Layout::Stealth)?;
+            if w.n != 2 * half {
+                return Err(Error::Format("Input size changed while encrypting".into()));
+            }
+        }
+        None => {
+            let mut buf = Zeroizing::new(vec![0u8; 1 << 16]);
+            let mut left = half;
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                crypto::random_bytes(&mut buf[..n])?;
+                w.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+        }
+    }
+    w.flush()?;
+    Ok(())
 }
 
 /// Kyber mod: NIST ML-KEM Kyber-768. Paylaşılan gizlilik AES anahtarı olur; gizli anahtar `secret_key_out`'a parola ile şifrelenmiş yazılır.
@@ -620,7 +784,7 @@ mod tests {
         let plain = b"Hello, Kaotik encryption!";
         let mut cipher = Vec::new();
         encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
-        assert!(cipher.starts_with(b"KAOS"));
+        assert!(!format::starts_with_known_magic(&cipher), "gizli biçimde etiket yok");
         let mut dec = Vec::new();
         decrypt_kaotik(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
         assert_eq!(&dec[..], &plain[..]);
@@ -787,7 +951,7 @@ mod tests {
     fn test_kaotik_header_uses_cascade_version() {
         let plain = b"header version check";
         let mut cipher = Vec::new();
-        encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+        encrypt_kaotik_labeled(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD, frame::FrameOptions { pad: true, ..Default::default() }).unwrap();
         let mut cur = Cursor::new(&cipher);
         let (version, fmt) = read_header(&mut cur).unwrap();
         assert_eq!(fmt, FORMAT_KAOTIK);
@@ -799,7 +963,7 @@ mod tests {
     fn test_kaotik_v10_legacy_and_v11_signed() {
         let plain: Vec<u8> = (0..(cascade::KCHUNK + 777)).map(|i| (i % 241) as u8).collect();
         let mut v10 = Vec::new();
-        cascade::encrypt_stream(Cursor::new(&plain), &mut v10, TEST_PASSWORD, None).unwrap();
+        cascade::encrypt_stream(Cursor::new(&plain), &mut v10, TEST_PASSWORD, None, cascade::Layout::V10).unwrap();
         assert_eq!(v10[4], 10);
         let mut dec = Vec::new();
         assert!(decrypt_kaotik_full(Cursor::new(&v10), &mut dec, TEST_PASSWORD).unwrap().is_none());
@@ -809,7 +973,7 @@ mod tests {
         let sk = signfile::SigningKey::generate().unwrap();
         let opts = frame::FrameOptions { signer: Some(&sk), pad: true, ..Default::default() };
         let mut v11 = Vec::new();
-        encrypt_kaotik_with(Cursor::new(&plain), &mut v11, TEST_PASSWORD, opts).unwrap();
+        encrypt_kaotik_labeled(Cursor::new(&plain), &mut v11, TEST_PASSWORD, opts).unwrap();
         verify_file(Cursor::new(&v11)).unwrap();
         let mut dec = Vec::new();
         let info = decrypt_kaotik_full(Cursor::new(&v11), &mut dec, TEST_PASSWORD).unwrap().unwrap();
@@ -818,7 +982,7 @@ mod tests {
         // Çerçeveli + dolgulu boyut tam 2 × KCHUNK olur: son parça boştur.
         let exact = vec![1u8; cascade::KCHUNK * 2 - 400];
         let mut ct = Vec::new();
-        encrypt_kaotik(Cursor::new(&exact), &mut ct, TEST_PASSWORD).unwrap();
+        encrypt_kaotik_labeled(Cursor::new(&exact), &mut ct, TEST_PASSWORD, frame::FrameOptions { pad: true, ..Default::default() }).unwrap();
         let last_len = u32::from_le_bytes(ct[ct.len() - 4 - cascade::OVERHEAD..][..4].try_into().unwrap());
         assert_eq!(last_len as usize, cascade::OVERHEAD, "empty last chunk");
         let mut dec = Vec::new();
@@ -849,7 +1013,7 @@ mod tests {
     #[test]
     fn test_kaotik_rejects_unknown_version_and_weak_kdf() {
         let mut cipher = Vec::new();
-        encrypt_kaotik(Cursor::new(&b"x"[..]), &mut cipher, TEST_PASSWORD).unwrap();
+        encrypt_kaotik_labeled(Cursor::new(&b"x"[..]), &mut cipher, TEST_PASSWORD, frame::FrameOptions { pad: true, ..Default::default() }).unwrap();
         let mut v12 = cipher.clone();
         v12[4] = 12;
         assert!(decrypt_kaotik(Cursor::new(&v12), &mut Vec::new(), TEST_PASSWORD).is_err());
@@ -945,7 +1109,7 @@ mod tests {
         for len in [k - 1, k, 2 * k + 12345] {
             let plain: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8).collect();
             let mut cipher = Vec::new();
-            encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+            encrypt_kaotik_labeled(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD, frame::FrameOptions { pad: true, ..Default::default() }).unwrap();
             assert!(verify_file(Cursor::new(&cipher)).is_ok());
             let mut dec = Vec::new();
             decrypt_kaotik(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
@@ -999,9 +1163,97 @@ mod tests {
     fn test_verify_file() {
         let plain = b"verify me";
         let mut cipher = Vec::new();
-        encrypt_kaotik(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+        encrypt_kaotik_labeled(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD, frame::FrameOptions { pad: true, ..Default::default() }).unwrap();
         assert!(verify_file(Cursor::new(&cipher)).is_ok());
         let bad: &[u8] = b"KAOS\x00\x00\x01\x00";
         assert!(verify_file(Cursor::new(bad)).is_err());
+    }
+
+    /// v12 gizli biçim: etiket/uzunluk alanı yok, boyut tam hesaplanabilir, kurcalama, kesme,
+    /// sıra değiştirme ve sona ekleme reddedilir; boş son parça çalışır.
+    #[test]
+    fn test_kaotik_stealth_multi_chunk() {
+        let k = cascade::KCHUNK;
+        let rec = cascade::STEALTH_RECORD;
+        for len in [0, 1, k - 1, k, 2 * k + 12345] {
+            let plain: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8).collect();
+            let mut cipher = Vec::new();
+            encrypt_kaotik_with(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD, frame::FrameOptions::default())
+                .unwrap();
+            // Dosya = tuz + tam kayıtlar + kısa son kayıt; çerçeve yükü 9 (DATA başı/1 MiB) + 9 (END).
+            let body = cipher.len() - 32;
+            assert!(body % rec >= cascade::OVERHEAD && body % rec < rec, "len {len}");
+            let mut dec = Vec::new();
+            decrypt_kaotik(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
+            assert!(dec == plain, "len {len}");
+            assert!(decrypt_kaotik(Cursor::new(&cipher), &mut Vec::new(), "Wrong-Password-For-Test-99!x").is_err());
+            let mut ext = cipher.clone();
+            ext.push(0);
+            assert!(decrypt_kaotik(Cursor::new(&ext), &mut Vec::new(), TEST_PASSWORD).is_err(), "append");
+            if len < 2 * k {
+                continue;
+            }
+            let h = 32;
+            assert!(decrypt_kaotik(Cursor::new(&cipher[..h + 2 * rec]), &mut Vec::new(), TEST_PASSWORD).is_err());
+            let mut swapped = cipher.clone();
+            swapped[h..h + rec].copy_from_slice(&cipher[h + rec..h + 2 * rec]);
+            swapped[h + rec..h + 2 * rec].copy_from_slice(&cipher[h..h + rec]);
+            assert!(decrypt_kaotik(Cursor::new(&swapped), &mut Vec::new(), TEST_PASSWORD).is_err());
+            let mut bad = cipher.clone();
+            bad[h + rec + 1000] ^= 1;
+            assert!(decrypt_kaotik(Cursor::new(&bad), &mut Vec::new(), TEST_PASSWORD).is_err());
+        }
+    }
+
+    /// Gizli dosya bayt dağılımı tekdüzedir (ki-kare, 255 sd; %0.1 eşiği ≈ 330) ve ilk baytlar
+    /// dosyadan dosyaya değişir: sabit bir "imza" yoktur.
+    #[test]
+    fn test_kaotik_stealth_looks_random() {
+        let plain = vec![0u8; 200_000];
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        encrypt_kaotik(Cursor::new(&plain), &mut a, TEST_PASSWORD).unwrap();
+        encrypt_kaotik(Cursor::new(&plain), &mut b, TEST_PASSWORD).unwrap();
+        assert_ne!(a[..16], b[..16]);
+        let mut hist = [0u64; 256];
+        a.iter().for_each(|&x| hist[x as usize] += 1);
+        let e = a.len() as f64 / 256.0;
+        let chi: f64 = hist.iter().map(|&o| (o as f64 - e).powi(2) / e).sum();
+        assert!(chi < 330.0, "chi2 {chi}");
+    }
+
+    /// İnkâr edilebilir dosya: iki parola iki içeriği açar, yarılar eşit, gizli içerik yokken
+    /// ikinci yarı rastgele; yanlış parola reddedilir; etiket yok.
+    #[test]
+    fn test_deniable_two_passwords() {
+        let hidden_pw = "Another-Strong-Hidden-Pass-42!";
+        let visible = b"alisveris listesi".to_vec();
+        let hidden: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
+        for with_hidden in [true, false] {
+            let mut file = Vec::new();
+            let h = with_hidden.then(|| (Cursor::new(&hidden), hidden.len() as u64, hidden_pw));
+            encrypt_deniable(Cursor::new(&visible), visible.len() as u64, TEST_PASSWORD, h, 0, &mut file).unwrap();
+            assert!(!format::starts_with_known_magic(&file));
+            assert_eq!(file.len() % 2, 0);
+            assert!(!with_hidden || file.len() as u64 >= 2 * frame::framed_len_unpadded(hidden.len() as u64));
+            let mut dec = Vec::new();
+            decrypt_kaotik_seekable(Cursor::new(&file), &mut dec, TEST_PASSWORD).unwrap();
+            assert_eq!(dec, visible);
+            let mut dec = Vec::new();
+            let r = decrypt_kaotik_seekable(Cursor::new(&file), &mut dec, hidden_pw);
+            if with_hidden {
+                r.unwrap();
+                assert_eq!(dec, hidden);
+            } else {
+                assert!(r.is_err());
+            }
+            assert!(decrypt_kaotik_seekable(Cursor::new(&file), &mut Vec::new(), "Wrong-Password-For-Test-99!x").is_err());
+        }
+        // Normal gizli dosya da aynı fonksiyonla açılır.
+        let mut one = Vec::new();
+        encrypt_kaotik(Cursor::new(&visible), &mut one, TEST_PASSWORD).unwrap();
+        let mut dec = Vec::new();
+        decrypt_kaotik_seekable(Cursor::new(&one), &mut dec, TEST_PASSWORD).unwrap();
+        assert_eq!(dec, visible);
     }
 }

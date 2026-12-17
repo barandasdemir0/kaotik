@@ -102,6 +102,15 @@ pub struct FrameOptions<'a> {
     /// İmzanın bağlamı (ör. alıcı kimliklerinin art arda dizilişi).
     pub ctx: Vec<u8>,
     pub pad: bool,
+    /// Dolguyu PADMÉ yerine **tam** bu toplam çerçeve boyuna getirir (inkâr edilebilir dosyada iki
+    /// yarı eşit boyda olsun diye). Çerçeveler zaten daha uzunsa okuma hata verir.
+    pub pad_to: Option<u64>,
+}
+
+/// İmzasız, üst bilgisiz `len` baytlık düz metnin dolgu öncesi çerçeveli boyu (DATA başlıkları +
+/// PAD + END başlıkları).
+pub fn framed_len_unpadded(len: u64) -> u64 {
+    len + len.div_ceil(DATA_FRAME as u64) * FRAME_HDR as u64 + 2 * FRAME_HDR as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,9 +190,16 @@ impl<'a, R: Read> FrameReader<'a, R> {
                     self.stage = Stage::Pad;
                 }
                 Stage::Pad => {
-                    if self.opts.pad {
+                    if self.opts.pad || self.opts.pad_to.is_some() {
                         let total = self.emitted + 2 * FRAME_HDR as u64;
-                        self.pad_left = pad_target(total) - total;
+                        let target = match self.opts.pad_to {
+                            Some(t) if t < total => {
+                                return Err(io::Error::other("frame: content larger than the padding target"))
+                            }
+                            Some(t) => t,
+                            None => pad_target(total),
+                        };
+                        self.pad_left = target - total;
                         self.buf.extend_from_slice(&hdr(KIND_PAD, self.pad_left));
                         self.stage = Stage::PadBody;
                     } else {
@@ -453,7 +469,7 @@ mod tests {
         let sk = SigningKey::generate().unwrap();
         for len in [0usize, 1, DATA_FRAME - 1, DATA_FRAME, 3 * DATA_FRAME + 17] {
             let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
-            let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true };
+            let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true, pad_to: None };
             let framed = frame(&data, opts);
             assert_eq!(framed.len() as u64, pad_target(framed.len() as u64), "padded to PADMÉ size");
             assert!(framed.len() as u64 >= MIN_PADDED);

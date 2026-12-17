@@ -1,7 +1,7 @@
 //! Kaotik CLI: encrypt, decrypt, verify + advanced security modes.
 use clap::{Parser, Subcommand};
 use kaotik::{
-    decrypt_aes, decrypt_kaotik, decrypt_kyber, encrypt_aes, encrypt_kaotik, encrypt_kyber,
+    decrypt_aes, decrypt_kyber, encrypt_aes, encrypt_kaotik, encrypt_kyber,
     verify_file,
 };
 use std::fs::File;
@@ -187,12 +187,14 @@ enum Commands {
         #[arg(long)]
         emergency_key: Option<String>,
     },
-    /// Plausible deniability container üretir: decoy + hidden katman.
+    /// İnkâr edilebilir dosya: görünen + (isteğe bağlı) gizli içerik, etiketsiz, iki eşit yarı.
+    /// Gizli içerik verilmezse ikinci yarı rastgele doldurulur (bu yüzden ikinci yarının varlığı
+    /// gizli içerik olduğunu kanıtlamaz). İki parola da normal `decrypt` ile açılır.
     PlausibleCreate {
         #[arg(long)]
         decoy_input: String,
         #[arg(long)]
-        hidden_input: String,
+        hidden_input: Option<String>,
         #[arg(short, long)]
         output: String,
         /// Yoksa KAOTIK_DECOY_PASSWORD kullanılır.
@@ -201,6 +203,10 @@ enum Commands {
         /// Yoksa KAOTIK_HIDDEN_PASSWORD kullanılır.
         #[arg(long)]
         hidden_password: Option<String>,
+        /// Her yarının en küçük boyu (ör. 50M, 2G). Her seferinde aynı değeri kullanmak, görünen
+        /// içeriğin büyük dolgusunu sıradan kılar.
+        #[arg(long)]
+        reserve: Option<String>,
     },
     /// Plausible container açar; hangi parola verilirse o katman açılır.
     PlausibleOpen {
@@ -471,6 +477,27 @@ fn select_key_material(
 }
 
 /// Son kullanma: `YYYY-MM-DD`, `<n>d`, `<n>y` ya da `never` → UNIX gün numarası (0 = süresiz).
+/// Çözmeden önce soyulması gereken dış katman etiketleri (dead-man sarmalayıcı).
+fn is_layer_magic(m: &[u8; 4]) -> bool {
+    m == b"DMS1" || m == b"DMS2"
+}
+
+/// "500", "64K", "50M", "2G" → bayt.
+fn parse_size(s: &str) -> kaotik::Result<u64> {
+    let t = s.trim();
+    let (num, mul) = match t.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&t[..t.len() - 1], 1u64 << 10),
+        Some('M') => (&t[..t.len() - 1], 1 << 20),
+        Some('G') => (&t[..t.len() - 1], 1 << 30),
+        _ => (t, 1),
+    };
+    num.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mul))
+        .ok_or_else(|| kaotik::Error::Format(format!("Invalid size: {s} (use e.g. 500K, 50M, 2G)")))
+}
+
 fn parse_expiry(s: &str) -> kaotik::Result<u32> {
     let bad = || kaotik::Error::Format("--expires must be YYYY-MM-DD, <n>d, <n>y or never".into());
     let s = s.trim();
@@ -630,7 +657,11 @@ fn print_info(path: &str) -> kaotik::Result<()> {
         b"KSGS" => say("SECRET signing key — keep private"),
         b"KSIG" => say("detached signature (Ed25519 + ML-DSA-87 + SLH-DSA); check with verify-sig"),
         b"KREV" => say("revocation certificate; place it next to the public key as <name>.revoke"),
-        _ => say("not a Kaotik file"),
+        _ => say(&format!(
+            "no recognizable label ({size} bytes). Either not a Kaotik file, or a stealth Kaotik file \
+             (password v12 / sealed v4): those are deliberately indistinguishable from random bytes, so only \
+             the right password (`decrypt`) or key (`open`) can tell."
+        )),
     }
     Ok(())
 }
@@ -1136,7 +1167,7 @@ fn run() -> kaotik::Result<()> {
             if meta.is_some() && mode.to_lowercase() != "kaotik" {
                 return Err(kaotik::Error::Format("Folders can be encrypted in kaotik mode (or with seal)".into()));
             }
-            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, meta: meta.clone(), ctx: Vec::new() };
+            let frame_opts = || kaotik::frame::FrameOptions { signer: signer.as_ref(), pad: true, meta: meta.clone(), ctx: Vec::new(), pad_to: None };
             let env_pass = std::env::var(PASSWORD_ENV).ok();
             let mut pwd = get_password(env_pass, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
@@ -1281,7 +1312,9 @@ fn run() -> kaotik::Result<()> {
             if !(polymorphic || entropy_poison || quantum_canary || honey) && input != "-" && output != "-" {
                 let mut f = File::open(&input)?;
                 let mut magic = [0u8; 4];
-                let is_plain = f.read_exact(&mut magic).is_ok() && &magic == kaotik::format::MAGIC;
+                let got = f.read_exact(&mut magic).is_ok();
+                // Etiketli KAOS ya da etiketsiz (v12 gizli) dosya: ikisi de akışla çözülür.
+                let is_plain = got && (&magic == kaotik::format::MAGIC || !is_layer_magic(&magic));
                 f.seek(io::SeekFrom::Start(0))?;
                 if is_plain {
                     let result = (|| -> kaotik::Result<()> {
@@ -1290,7 +1323,7 @@ fn run() -> kaotik::Result<()> {
                         let mut w = io::BufWriter::with_capacity(1 << 20, out);
                         match mode.to_lowercase().as_str() {
                             "kaotik" => {
-                                let info = kaotik::decrypt_kaotik_full(reader, &mut w, &ctx_pwd)?;
+                                let info = kaotik::decrypt_kaotik_seekable(reader, &mut w, &ctx_pwd)?;
                                 check_frame_sender(info.as_ref(), expected.as_ref())?;
                                 let meta = info.and_then(|i| i.meta);
                                 return guard.commit_maybe_dir(w, meta.as_deref());
@@ -1341,7 +1374,7 @@ fn run() -> kaotik::Result<()> {
 
                 match mode.to_lowercase().as_str() {
                     "kaotik" => {
-                        let info = kaotik::decrypt_kaotik_full(&mut reader, &mut out_buf, &ctx_pwd)?;
+                        let info = kaotik::decrypt_kaotik_seekable(&mut reader, &mut out_buf, &ctx_pwd)?;
                         check_frame_sender(info.as_ref(), expected.as_ref())?;
                         if info.and_then(|i| i.meta).as_deref() == Some(kaotik::archive::DIR_META) {
                             if output == "-" {
@@ -1480,19 +1513,30 @@ fn run() -> kaotik::Result<()> {
             output,
             decoy_password,
             hidden_password,
+            reserve,
         } => {
-            let decoy_password = Zeroizing::new(get_password(std::env::var("KAOTIK_DECOY_PASSWORD").ok(), decoy_password)?);
-            let hidden_password = Zeroizing::new(get_password(std::env::var("KAOTIK_HIDDEN_PASSWORD").ok(), hidden_password)?);
-            let decoy_plain = std::fs::read(&decoy_input)?;
-            let hidden_plain = std::fs::read(&hidden_input)?;
-            let container = cli_ext::plausible_create(
-                &decoy_plain,
-                &hidden_plain,
-                &decoy_password,
-                &hidden_password,
-            )
-            .map_err(kaotik::Error::Format)?;
-            std::fs::write(&output, container)?;
+            // `decrypt` ile aynı parola dönüşümü (bağlam türetme) uygulanır.
+            let ctx = |p: &str| Zeroizing::new(cli_ext::derive_context_password(p, None, None, None));
+            let decoy_password = ctx(&get_password(std::env::var("KAOTIK_DECOY_PASSWORD").ok(), decoy_password)?);
+            let reserve = reserve.as_deref().map(parse_size).transpose()?.unwrap_or(0);
+            let decoy = File::open(&decoy_input)?;
+            let decoy_len = decoy.metadata()?.len();
+            let hidden_password = match &hidden_input {
+                Some(_) => Some(ctx(&get_password(std::env::var("KAOTIK_HIDDEN_PASSWORD").ok(), hidden_password)?)),
+                None => None,
+            };
+            let hidden = match &hidden_input {
+                Some(p) => {
+                    let f = File::open(p)?;
+                    let n = f.metadata()?.len();
+                    Some((io::BufReader::new(f), n, hidden_password.as_deref().map(|s| s.as_str()).unwrap_or_default()))
+                }
+                None => None,
+            };
+            let (guard, out) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::with_capacity(1 << 20, out);
+            kaotik::encrypt_deniable(io::BufReader::new(decoy), decoy_len, &decoy_password, hidden, reserve, &mut w)?;
+            guard.commit(w)?;
             Ok(())
         }
         Commands::PlausibleOpen {
@@ -1500,10 +1544,18 @@ fn run() -> kaotik::Result<()> {
             output,
             password,
         } => {
-            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let raw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
             let blob = std::fs::read(&input)?;
-            let opened = Zeroizing::new(cli_ext::plausible_open(&blob, &password)
-                .map_err(kaotik::Error::Format)?);
+            let opened = if blob.starts_with(b"PDN1") {
+                let password = &raw;
+                // Eski (etiketli) kapsayıcılar okunmaya devam eder.
+                Zeroizing::new(cli_ext::plausible_open(&blob, &password).map_err(kaotik::Error::Format)?)
+            } else {
+                let password = Zeroizing::new(cli_ext::derive_context_password(&raw, None, None, None));
+                let mut out = Zeroizing::new(Vec::new());
+                kaotik::decrypt_kaotik_seekable(io::Cursor::new(&blob), &mut *out, &password)?;
+                out
+            };
             create_private(&output)?.write_all(&opened)?;
             Ok(())
         }
@@ -1516,7 +1568,13 @@ fn run() -> kaotik::Result<()> {
             );
             kaotik::validate_password(&new_pwd)?;
             let blob = std::fs::read(&input)?;
-            let (version, fmt) = kaotik::read_header(&mut io::Cursor::new(&blob))?;
+            // Etiketsiz dosya: v12 gizli kaotik (ya da inkâr edilebilir dosyanın bir yarısı).
+            let stealth = !blob.starts_with(kaotik::format::MAGIC);
+            let (version, fmt) = if stealth {
+                (kaotik::format::VERSION_KAOTIK_STEALTH, kaotik::FORMAT_KAOTIK)
+            } else {
+                kaotik::read_header(&mut io::Cursor::new(&blob))?
+            };
             // CLI ile oluşturulan dosyalar bağlam türetilmiş parolayı, kütüphane/FFI ile
             // oluşturulanlar ham parolayı kullanır: önce CLI biçimi, sonra ham parola denenir.
             let old_ctx = Zeroizing::new(cli_ext::derive_context_password(&old_pwd, None, None, None));
@@ -1524,7 +1582,7 @@ fn run() -> kaotik::Result<()> {
                 let mut plain = Zeroizing::new(Vec::new());
                 let from = match fmt {
                     kaotik::FORMAT_KAOTIK => {
-                        decrypt_kaotik(io::Cursor::new(&blob), &mut *plain, pw)?;
+                        kaotik::decrypt_kaotik_seekable(io::Cursor::new(&blob), &mut *plain, pw)?;
                         format!("kaotik v{version}")
                     }
                     kaotik::FORMAT_AES => {
@@ -1554,8 +1612,11 @@ fn run() -> kaotik::Result<()> {
                 "kaotik" => encrypt_kaotik(io::Cursor::new(&plain[..]), &mut out, &new_ctx)?,
                 _ => return Err(kaotik::Error::Format("--to must be aes or kaotik".into())),
             }
-            let (new_ver, _) = kaotik::read_header(&mut io::Cursor::new(&out))?;
-            File::create(&output)?.write_all(&out)?;
+            let new_ver = match kaotik::read_header(&mut io::Cursor::new(&out)) {
+                Ok((v, _)) => v,
+                Err(_) => kaotik::format::VERSION_KAOTIK_STEALTH,
+            };
+            create_private(&output)?.write_all(&out)?;
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }

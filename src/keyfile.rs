@@ -506,7 +506,7 @@ pub fn seal_with<R: Read, W: Write>(
     let hdr = v3_header(recipients, &dek)?;
     let framed = crate::frame::FrameReader::new(
         r,
-        crate::frame::FrameOptions { meta: opts.meta, signer: opts.signer, ctx: recipients_ctx(recipients), pad: opts.pad },
+        crate::frame::FrameOptions { meta: opts.meta, signer: opts.signer, ctx: recipients_ctx(recipients), pad: opts.pad, pad_to: None },
     );
     w.write_all(&hdr)?;
     crate::stream::seal_stream(&dek, V3_AAD, framed, w)

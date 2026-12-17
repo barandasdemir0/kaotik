@@ -6,7 +6,7 @@
 //! parola bağımlı değerler dosya başına rastgele tuzla Argon2id + HKDF'den türetilir ve etiketler
 //! HMAC-SHA256 ile sabit zamanlı karşılaştırılır. v1 dosyaları yalnızca okunabilir (geri uyum).
 use hmac::{Hmac, Mac};
-use kaotik::{crypto, decrypt_kaotik, encrypt_kaotik};
+use kaotik::{crypto, decrypt_kaotik};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Cursor;
@@ -642,36 +642,8 @@ pub fn quantum_canary_unwrap(blob: &[u8], password: &str) -> Result<Vec<u8>, Str
     Err("Quantum canary layer missing".into())
 }
 
-pub fn plausible_create(
-    decoy_plain: &[u8],
-    hidden_plain: &[u8],
-    decoy_password: &str,
-    hidden_password: &str,
-) -> Result<Vec<u8>, String> {
-    let mut decoy_ct = Vec::new();
-    encrypt_kaotik(Cursor::new(decoy_plain), &mut decoy_ct, decoy_password)
-        .map_err(|e| e.to_string())?;
-    let mut hidden_ct = Vec::new();
-    encrypt_kaotik(Cursor::new(hidden_plain), &mut hidden_ct, hidden_password)
-        .map_err(|e| e.to_string())?;
-
-    let mut order = [0u8; 1];
-    crypto::random_bytes(&mut order).map_err(|e| e.to_string())?;
-    let (a, b) = if (order[0] & 1) == 0 {
-        (decoy_ct, hidden_ct)
-    } else {
-        (hidden_ct, decoy_ct)
-    };
-
-    let mut out = Vec::new();
-    out.extend_from_slice(PLAUSIBLE_MAGIC);
-    out.extend_from_slice(&(a.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(&a);
-    out.extend_from_slice(&b);
-    Ok(out)
-}
-
+/// Eski PDN1 kapsayıcılarını açar (yalnızca okunur). Yeni dosyalar `kaotik::encrypt_deniable` ile
+/// etiketsiz yazılır: PDN1 etiketi ve iki uzunluk alanı "burada gizli katman var" diyordu.
 pub fn plausible_open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if blob.len() < 4 + 4 + 4 {
         return Err("Invalid plausible container".into());
