@@ -214,7 +214,7 @@ struct Sidecar {
     parity_off: u64,
 }
 
-fn parse_header(b: &[u8]) -> Option<(Layout, [u8; 32], Vec<[u8; HASH]>, Vec<[u8; HASH]>, usize)> {
+fn parse_header(b: &[u8]) -> Option<Sidecar> {
     if b.len() < FIXED + 32 || &b[..4] != MAGIC || b[4] != VERSION {
         return None;
     }
@@ -243,9 +243,13 @@ fn parse_header(b: &[u8]) -> Option<(Layout, [u8; 32], Vec<[u8; HASH]>, Vec<[u8;
     let hashes = |from: usize, cnt: usize| -> Vec<[u8; HASH]> {
         (0..cnt).map(|i| b[from + i * HASH..from + (i + 1) * HASH].try_into().expect("16")).collect()
     };
-    let dh = hashes(FIXED, n);
-    let ph = hashes(FIXED + n * HASH, g * m);
-    Some((lay, file_hash, dh, ph, hl))
+    Some(Sidecar {
+        lay,
+        file_hash,
+        data_hashes: hashes(FIXED, n),
+        parity_hashes: hashes(FIXED + n * HASH, g * m),
+        parity_off: hl as u64,
+    })
 }
 
 fn read_sidecar<S: Read + Seek>(sc: &mut S) -> Result<Sidecar> {
@@ -266,8 +270,8 @@ fn read_sidecar<S: Read + Seek>(sc: &mut S) -> Result<Sidecar> {
     let first = if got == FIXED { parse_layout(&head) } else { None };
     if let Some(lay) = first {
         if let Some(b) = try_at(sc, 0, lay.header_len())? {
-            if let Some((lay, fh, dh, ph, hl)) = parse_header(&b) {
-                return Ok(Sidecar { lay, file_hash: fh, data_hashes: dh, parity_hashes: ph, parity_off: hl as u64 });
+            if let Some(sc) = parse_header(&b) {
+                return Ok(sc);
             }
         }
     }
@@ -275,8 +279,8 @@ fn read_sidecar<S: Read + Seek>(sc: &mut S) -> Result<Sidecar> {
     for cand in candidate_layouts_from_tail(sc, total)? {
         let hl = cand.header_len() as u64;
         if let Some(b) = try_at(sc, total - hl, hl as usize)? {
-            if let Some((lay, fh, dh, ph, hl)) = parse_header(&b) {
-                return Ok(Sidecar { lay, file_hash: fh, data_hashes: dh, parity_hashes: ph, parity_off: hl as u64 });
+            if let Some(sc) = parse_header(&b) {
+                return Ok(sc);
             }
         }
     }
