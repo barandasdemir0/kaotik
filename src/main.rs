@@ -641,8 +641,11 @@ fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
     Ok(())
 }
 
+/// Okunacak girdi ve (klasörse) çerçeve üst bilgisi.
+type Input = (Box<dyn Read + Send>, Option<Vec<u8>>);
+
 /// Girdi: dosya ya da klasör (klasör → şifreli arşiv akışı + üst bilgi).
-fn open_input(path: &str) -> kaotik::Result<(Box<dyn Read + Send>, Option<Vec<u8>>)> {
+fn open_input(path: &str) -> kaotik::Result<Input> {
     if path != "-" && std::path::Path::new(path).is_dir() {
         let r = kaotik::archive::DirReader::new(std::path::Path::new(path))?;
         return Ok((Box::new(io::BufReader::with_capacity(1 << 20, r)), Some(kaotik::archive::DIR_META.to_vec())));
