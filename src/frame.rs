@@ -1,0 +1,478 @@
+//! Şifreli akışın **içindeki** çerçeve katmanı (düz metin tarafı).
+//!
+//! Şifreleme katmanı (KSTR / kaotik v11) baytları korur; bu katman o baytların ne olduğunu
+//! söyler: veri, gönderen imzası, boyut gizleyen dolgu, isteğe bağlı üst bilgi (ör. "bu bir
+//! klasör arşivi") ve açık bir **bitiş işareti**. Hepsi şifrenin içindedir: dışarıdan
+//! görünmez, değiştirilemez.
+//!
+//! Çerçeve: `tür(1) || uzunluk(u64 BE) || yük`. Sıra kesindir:
+//! `META? DATA* SIG? PAD? END` — başka her sıra, bilinmeyen tür, END sonrası bayt ya da
+//! eksik END reddedilir.
+//!
+//! - **İmza (SIG)**: Ed25519 + ML-DSA-87 + SLH-DSA (bkz. [`crate::signfile`]). İmzalanan özet,
+//!   üst bilgiyi, verinin SHA-512'sini ve **alıcı listesini** (bağlam) kapsar: imzalı bir dosyayı
+//!   alan biri onu başka birine "gönderen buymuş gibi" yeniden şifreleyip iletirse, yeni alıcı
+//!   kendi anahtarının imzalı listede olmadığını görür (Davis 2001, "surreptitious forwarding").
+//! - **Dolgu (PAD)**: PADMÉ (Nikitin ve ark. 2019). Toplam boyut, en fazla ~%12 ek yükle,
+//!   üs + birkaç anlamlı bit biçimine yuvarlanır: 1 000 003 baytlık bir dosya ile 1 000 900
+//!   baytlık bir dosya aynı boyutta görünür. Sızan bilgi O(log log n) bite iner.
+use crate::error::{Error, Result};
+use crate::signfile::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256, Sha512};
+use std::io::{self, Read, Write};
+
+pub const KIND_DATA: u8 = 0;
+pub const KIND_SIG: u8 = 1;
+pub const KIND_PAD: u8 = 2;
+pub const KIND_END: u8 = 3;
+pub const KIND_META: u8 = 4;
+pub const FRAME_HDR: usize = 9;
+/// SIG / META yükleri için üst sınır (bellek tüketme saldırısına karşı).
+pub const MAX_SMALL_FRAME: u64 = 1 << 16;
+const DATA_FRAME: usize = 1 << 16;
+const SIG_DOMAIN: &[u8] = b"kaotik-frames-sig-v1";
+
+/// PADMÉ: `l` uzunluğunu, üssün bit sayısı kadar anlamlı bit bırakacak şekilde yukarı yuvarlar.
+pub fn padme(l: u64) -> u64 {
+    if l < 2 {
+        return l;
+    }
+    let e = 63 - l.leading_zeros() as u64; // floor(log2 l)
+    let s = 64 - e.leading_zeros() as u64; // floor(log2 e) + 1
+    let last_bits = e - s;
+    let mask = (1u64 << last_bits) - 1;
+    l.checked_add(mask).map_or(!mask, |v| v & !mask)
+}
+
+/// Bir alıcının imza bağlamındaki kimliği (açık anahtarın özeti).
+pub fn recipient_id(pk_bytes: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(b"kaotik-recipient-v1").chain_update(pk_bytes).finalize().into()
+}
+
+fn signed_digest(meta: &[u8], ctx: &[u8], data_hash: &[u8]) -> [u8; 64] {
+    Sha512::new()
+        .chain_update(SIG_DOMAIN)
+        .chain_update((meta.len() as u64).to_be_bytes())
+        .chain_update(meta)
+        .chain_update((ctx.len() as u64).to_be_bytes())
+        .chain_update(ctx)
+        .chain_update(data_hash)
+        .finalize()
+        .into()
+}
+
+fn put32(v: &mut Vec<u8>, f: &[u8]) {
+    v.extend_from_slice(&(f.len() as u32).to_be_bytes());
+    v.extend_from_slice(f);
+}
+
+fn take32<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if b.len() < 4 {
+        return None;
+    }
+    let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if b.len() - 4 < n {
+        return None;
+    }
+    let (f, r) = b[4..].split_at(n);
+    *b = r;
+    Some(f)
+}
+
+fn hdr(kind: u8, len: u64) -> [u8; FRAME_HDR] {
+    let mut h = [0u8; FRAME_HDR];
+    h[0] = kind;
+    h[1..].copy_from_slice(&len.to_be_bytes());
+    h
+}
+
+/// Gönderici seçenekleri.
+#[derive(Default)]
+pub struct FrameOptions<'a> {
+    pub meta: Option<Vec<u8>>,
+    pub signer: Option<&'a SigningKey>,
+    /// İmzanın bağlamı (ör. alıcı kimliklerinin art arda dizilişi).
+    pub ctx: Vec<u8>,
+    pub pad: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Meta,
+    Data,
+    Sig,
+    Pad,
+    PadBody,
+    End,
+    Done,
+}
+
+/// Düz metni çerçevelere saran okuyucu: şifreleyiciye `Read` olarak verilir.
+pub struct FrameReader<'a, R> {
+    inner: R,
+    opts: FrameOptions<'a>,
+    stage: Stage,
+    buf: Vec<u8>,
+    pos: usize,
+    emitted: u64,
+    pad_left: u64,
+    hasher: Sha512,
+}
+
+impl<'a, R: Read> FrameReader<'a, R> {
+    pub fn new(inner: R, opts: FrameOptions<'a>) -> Self {
+        Self { inner, opts, stage: Stage::Meta, buf: Vec::new(), pos: 0, emitted: 0, pad_left: 0, hasher: Sha512::new() }
+    }
+
+    /// Sıradaki çıktı parçasını `buf`'a hazırlar.
+    fn refill(&mut self) -> io::Result<()> {
+        self.buf.clear();
+        self.pos = 0;
+        while self.buf.is_empty() && self.stage != Stage::Done {
+            match self.stage {
+                Stage::Meta => {
+                    if let Some(m) = &self.opts.meta {
+                        self.buf.extend_from_slice(&hdr(KIND_META, m.len() as u64));
+                        self.buf.extend_from_slice(m);
+                    }
+                    self.stage = Stage::Data;
+                }
+                Stage::Data => {
+                    self.buf.resize(FRAME_HDR + DATA_FRAME, 0);
+                    let mut n = 0;
+                    while n < DATA_FRAME {
+                        match self.inner.read(&mut self.buf[FRAME_HDR + n..]) {
+                            Ok(0) => break,
+                            Ok(k) => n += k,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if n == 0 {
+                        self.buf.clear();
+                        self.stage = Stage::Sig;
+                    } else {
+                        self.buf.truncate(FRAME_HDR + n);
+                        self.buf[..FRAME_HDR].copy_from_slice(&hdr(KIND_DATA, n as u64));
+                        self.hasher.update(&self.buf[FRAME_HDR..]);
+                    }
+                }
+                Stage::Sig => {
+                    if let Some(sk) = self.opts.signer {
+                        let dh = std::mem::take(&mut self.hasher).finalize();
+                        let meta = self.opts.meta.as_deref().unwrap_or(&[]);
+                        let d = signed_digest(meta, &self.opts.ctx, &dh);
+                        let sig = sk.sign_digest(&d).map_err(io::Error::other)?;
+                        let mut p = Vec::new();
+                        put32(&mut p, &sk.verifying_key().to_bytes());
+                        put32(&mut p, &self.opts.ctx);
+                        put32(&mut p, &sig);
+                        self.buf.extend_from_slice(&hdr(KIND_SIG, p.len() as u64));
+                        self.buf.extend_from_slice(&p);
+                    }
+                    self.stage = Stage::Pad;
+                }
+                Stage::Pad => {
+                    if self.opts.pad {
+                        let total = self.emitted + 2 * FRAME_HDR as u64;
+                        self.pad_left = padme(total) - total;
+                        self.buf.extend_from_slice(&hdr(KIND_PAD, self.pad_left));
+                        self.stage = Stage::PadBody;
+                    } else {
+                        self.stage = Stage::End;
+                    }
+                }
+                Stage::PadBody => {
+                    // Dolgu şifrenin içinde: sıfır bayt yeterli (şifreli hâli rastgele görünür).
+                    let n = self.pad_left.min(DATA_FRAME as u64) as usize;
+                    self.buf.resize(n, 0);
+                    self.pad_left -= n as u64;
+                    if self.pad_left == 0 {
+                        self.stage = Stage::End;
+                    }
+                }
+                Stage::End => {
+                    self.buf.extend_from_slice(&hdr(KIND_END, 0));
+                    self.stage = Stage::Done;
+                }
+                Stage::Done => {}
+            }
+        }
+        self.emitted += self.buf.len() as u64;
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for FrameReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.buf.len() {
+            self.refill()?;
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Çözülmüş çerçevelerden çıkan bilgi.
+pub struct FrameInfo {
+    pub meta: Option<Vec<u8>>,
+    /// Geçerli imza varsa imzacının doğrulama anahtarı (imza [`FrameWriter::finish`] içinde doğrulandı).
+    pub signer: Option<VerifyingKey>,
+    /// İmzalı bağlam (imzacının şifrelediği alıcı listesi).
+    pub ctx: Vec<u8>,
+    /// Dolgu çıkarılmış veri uzunluğu.
+    pub data_len: u64,
+}
+
+/// Çözücünün çıktısını alıp çerçeveleri ayrıştıran yazıcı: yalnızca DATA yükleri `inner`'a gider.
+pub struct FrameWriter<W> {
+    inner: W,
+    head: [u8; FRAME_HDR],
+    head_len: usize,
+    kind: u8,
+    left: u64,
+    small: Vec<u8>,
+    meta: Option<Vec<u8>>,
+    sig: Option<Vec<u8>>,
+    seen: u8, // en son görülen bölüm: 0 başlangıç, 1 meta, 2 veri, 3 imza, 4 dolgu, 5 son
+    in_frame: bool,
+    hasher: Sha512,
+    data_len: u64,
+}
+
+fn bad_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid frame structure")
+}
+
+impl<W: Write> FrameWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            head: [0; FRAME_HDR],
+            head_len: 0,
+            kind: 0,
+            left: 0,
+            small: Vec::new(),
+            meta: None,
+            sig: None,
+            seen: 0,
+            in_frame: false,
+            hasher: Sha512::new(),
+            data_len: 0,
+        }
+    }
+
+    fn begin(&mut self) -> io::Result<()> {
+        let kind = self.head[0];
+        let len = u64::from_be_bytes(self.head[1..].try_into().expect("8"));
+        let section = match kind {
+            KIND_META => 1,
+            KIND_DATA => 2,
+            KIND_SIG => 3,
+            KIND_PAD => 4,
+            KIND_END => 5,
+            _ => return Err(bad_frame()),
+        };
+        // Sıra: META? DATA* SIG? PAD? END — her bölüm en fazla bir kez (DATA hariç).
+        let ok = if section == 2 { self.seen <= 2 } else { section > self.seen };
+        if !ok || self.seen == 5 {
+            return Err(bad_frame());
+        }
+        if matches!(kind, KIND_META | KIND_SIG) && len > MAX_SMALL_FRAME {
+            return Err(bad_frame());
+        }
+        if kind == KIND_END && len != 0 {
+            return Err(bad_frame());
+        }
+        self.seen = section;
+        self.kind = kind;
+        self.left = len;
+        self.in_frame = len > 0;
+        self.small.clear();
+        if len == 0 {
+            self.end_frame();
+        }
+        Ok(())
+    }
+
+    fn end_frame(&mut self) {
+        self.in_frame = false;
+        match self.kind {
+            KIND_META => self.meta = Some(std::mem::take(&mut self.small)),
+            KIND_SIG => self.sig = Some(std::mem::take(&mut self.small)),
+            _ => {}
+        }
+    }
+
+    /// Akış bittikten sonra çağrılır: END görülmüş olmalı; imza varsa doğrulanır.
+    pub fn finish(mut self) -> Result<(W, FrameInfo)> {
+        if self.seen != 5 || self.in_frame || self.head_len != 0 {
+            return Err(Error::Format("Invalid frame structure (truncated)".into()));
+        }
+        self.inner.flush()?;
+        let meta = self.meta.take();
+        let dh = self.hasher.finalize();
+        let (signer, ctx) = match self.sig {
+            None => (None, Vec::new()),
+            Some(p) => {
+                let bad = || Error::Format("Invalid signature frame".into());
+                let mut b = &p[..];
+                let vk = take32(&mut b).ok_or_else(bad)?;
+                let ctx = take32(&mut b).ok_or_else(bad)?;
+                let sig = take32(&mut b).ok_or_else(bad)?;
+                if !b.is_empty() {
+                    return Err(bad());
+                }
+                let vk = VerifyingKey::from_bytes(vk)?;
+                let d = signed_digest(meta.as_deref().unwrap_or(&[]), ctx, &dh);
+                vk.verify_digest(&d, sig)?;
+                (Some(vk), ctx.to_vec())
+            }
+        };
+        Ok((self.inner, FrameInfo { meta, signer, ctx, data_len: self.data_len }))
+    }
+}
+
+impl<W: Write> Write for FrameWriter<W> {
+    fn write(&mut self, mut b: &[u8]) -> io::Result<usize> {
+        let total = b.len();
+        while !b.is_empty() {
+            if !self.in_frame {
+                if self.seen == 5 {
+                    return Err(bad_frame());
+                }
+                let n = (FRAME_HDR - self.head_len).min(b.len());
+                self.head[self.head_len..self.head_len + n].copy_from_slice(&b[..n]);
+                self.head_len += n;
+                b = &b[n..];
+                if self.head_len == FRAME_HDR {
+                    self.head_len = 0;
+                    self.begin()?;
+                }
+                continue;
+            }
+            let n = (self.left.min(b.len() as u64)) as usize;
+            let (part, rest) = b.split_at(n);
+            match self.kind {
+                KIND_DATA => {
+                    self.hasher.update(part);
+                    self.data_len += n as u64;
+                    self.inner.write_all(part)?;
+                }
+                KIND_META | KIND_SIG => self.small.extend_from_slice(part),
+                _ => {} // PAD: atılır
+            }
+            self.left -= n as u64;
+            b = rest;
+            if self.left == 0 {
+                self.end_frame();
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(data: &[u8], opts: FrameOptions) -> Vec<u8> {
+        let mut v = Vec::new();
+        FrameReader::new(data, opts).read_to_end(&mut v).unwrap();
+        v
+    }
+
+    fn parse(framed: &[u8]) -> Result<(Vec<u8>, FrameInfo)> {
+        let mut w = FrameWriter::new(Vec::new());
+        // Küçük, düzensiz parçalarla yaz: başlıkların parça sınırına denk gelmesi de sınanır.
+        for c in framed.chunks(7) {
+            w.write_all(c)?;
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn padme_properties() {
+        assert_eq!(padme(0), 0);
+        assert_eq!(padme(1), 1);
+        for l in (2u64..5000).chain([1_000_003, 1 << 30, (1 << 40) + 12345, u64::MAX / 3]) {
+            let p = padme(l);
+            assert!(p >= l, "{l}");
+            assert!((p - l) as f64 <= l as f64 * 0.12 + 1.0, "{l} → {p}");
+            assert_eq!(padme(p), p, "idempotent {l}");
+        }
+        assert_eq!(padme(1_000_003), padme(1_000_900));
+        // Farklı boyut sayısı küçüktür: 1 MiB civarındaki 1000 boyut yalnızca birkaç kovaya düşer.
+        let mut buckets: Vec<u64> = (1_000_000..1_001_000).map(padme).collect();
+        buckets.dedup();
+        assert!(buckets.len() <= 2, "{}", buckets.len());
+    }
+
+    #[test]
+    fn roundtrip_plain_padded_signed() {
+        let sk = SigningKey::generate().unwrap();
+        for len in [0usize, 1, DATA_FRAME - 1, DATA_FRAME, 3 * DATA_FRAME + 17] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+            let opts = FrameOptions { meta: Some(b"m".to_vec()), signer: Some(&sk), ctx: vec![7; 32], pad: true };
+            let framed = frame(&data, opts);
+            assert_eq!(framed.len() as u64, padme(framed.len() as u64), "padded to PADMÉ size");
+            let (out, info) = parse(&framed).unwrap();
+            assert_eq!(out, data);
+            assert_eq!(info.meta.as_deref(), Some(&b"m"[..]));
+            assert_eq!(info.ctx, vec![7; 32]);
+            assert_eq!(info.data_len, len as u64);
+            assert_eq!(info.signer.unwrap().fingerprint(), sk.verifying_key().fingerprint());
+
+            let (out, info) = parse(&frame(&data, FrameOptions::default())).unwrap();
+            assert_eq!(out, data);
+            assert!(info.signer.is_none() && info.meta.is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_structure_and_forged_signature() {
+        let sk = SigningKey::generate().unwrap();
+        let data = vec![5u8; 1000];
+        let good = frame(&data, FrameOptions { signer: Some(&sk), ctx: vec![1; 32], ..Default::default() });
+        // Eksik END (kesme).
+        assert!(parse(&good[..good.len() - FRAME_HDR]).is_err());
+        assert!(parse(&good[..good.len() - 1]).is_err());
+        // END sonrası bayt.
+        let mut ext = good.clone();
+        ext.push(0);
+        assert!(parse(&ext).is_err());
+        // Bilinmeyen tür.
+        let mut unk = good.clone();
+        unk[0] = 9;
+        assert!(parse(&unk).is_err());
+        // Veri değişti → imza tutmaz.
+        let mut t = good.clone();
+        t[FRAME_HDR + 10] ^= 1;
+        assert!(parse(&t).is_err());
+        // İmzalı bağlamı değiştirmek (alıcı listesini sahtelemek) → imza tutmaz.
+        let ctx_pos = good.windows(32).position(|w| w == [1u8; 32]).unwrap();
+        let mut t = good.clone();
+        t[ctx_pos] ^= 1;
+        assert!(parse(&t).is_err());
+        // Sıra: imzadan sonra veri yasak; iki META yasak.
+        let mut v = frame(b"", FrameOptions { signer: Some(&sk), ..Default::default() });
+        v.truncate(v.len() - FRAME_HDR);
+        v.extend_from_slice(&hdr(KIND_DATA, 1));
+        v.push(0);
+        v.extend_from_slice(&hdr(KIND_END, 0));
+        assert!(parse(&v).is_err());
+        let mut v = [hdr(KIND_META, 0), hdr(KIND_META, 0), hdr(KIND_END, 0)].concat();
+        assert!(parse(&v).is_err());
+        v.drain(..FRAME_HDR);
+        assert!(parse(&v).is_ok());
+        // END uzunluğu sıfır olmalı; aşırı büyük META reddedilir.
+        assert!(parse(&hdr(KIND_END, 1)).is_err());
+        assert!(parse(&hdr(KIND_META, MAX_SMALL_FRAME + 1)).is_err());
+    }
+}

@@ -280,13 +280,23 @@ enum Commands {
         /// (--to a.pub --to b.pub): her alıcı kendi gizli anahtarıyla açar.
         #[arg(long = "to", required = true)]
         to: Vec<String>,
+        /// Gönderen olarak imzala (<ad>.sigkey; kilitliyse KAOTIK_PASSWORD). İmza şifrenin içindedir
+        /// ve alıcı listesine bağlıdır: alıcı dosyanın sizden geldiğini ve kendisine gönderildiğini doğrular.
+        #[arg(long)]
+        sign_with: Option<String>,
+        /// Boyut gizleme dolgusunu (PADMÉ, en fazla ~%12) kapat.
+        #[arg(long)]
+        no_pad: bool,
     },
-    /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer.
+    /// `seal` ile şifrelenmiş dosyayı gizli anahtarla çözer. İmzalıysa gönderenin parmak izini gösterir.
     Open {
         #[arg(short, long)]
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Yalnızca bu göndericinin (<ad>.sigpub) geçerli imzasını taşıyan dosyayı kabul et.
+        #[arg(long)]
+        from: Option<String>,
         /// Gizli anahtar dosyası (<ad>.key). Parolayla kilitliyse KAOTIK_PASSWORD.
         #[arg(long)]
         key: Option<String>,
@@ -296,6 +306,24 @@ enum Commands {
         /// Gizli anahtar yerine Shamir payları (eşik kadar tekrarlayın). Anahtar diske yazılmaz.
         #[arg(long = "share")]
         shares: Vec<String>,
+    },
+    /// Şifreli dosyanın alıcı listesini değiştirir (anahtar yenileme, kayıp anahtar, ekip değişikliği).
+    /// v3 dosyalarda yalnızca başlık yeniden yazılır (gövde ve gönderen imzası korunur).
+    Rekey {
+        #[arg(short, long)]
+        input: String,
+        #[arg(short, long)]
+        output: String,
+        /// Şu anki alıcılardan birinin gizli anahtarı.
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        keyring: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        /// Yeni alıcılar (tam liste; eskiler çıkarılır).
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
     },
     /// İmza anahtar çifti üretir: Ed25519 + ML-DSA-87 + SLH-DSA (üç matematik ailesi).
     /// <ad>.sigkey gizli (0600), <ad>.sigpub paylaşılır.
@@ -333,6 +361,56 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
+}
+
+fn load_public_keys(paths: &[String]) -> kaotik::Result<Vec<kaotik::hybrid::HybridKemPublicKey>> {
+    paths.iter().map(|p| kaotik::keyfile::public_from_bytes(&std::fs::read(p)?)).collect()
+}
+
+fn load_signing_key(path: &str) -> kaotik::Result<kaotik::signfile::SigningKey> {
+    let raw = Zeroizing::new(std::fs::read(path)?);
+    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+    kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))
+}
+
+/// `--key` / `--keyring` / `--share` seçeneklerinden tam olarak biri.
+fn select_secret_key(
+    key: Option<String>,
+    keyring: Option<String>,
+    shares: &[String],
+) -> kaotik::Result<kaotik::hybrid::HybridKemSecretKey> {
+    match (key, keyring, shares.is_empty()) {
+        (Some(path), None, true) => load_secret_key(&Zeroizing::new(std::fs::read(&path)?)),
+        (None, Some(name), true) => load_secret_key(&keyring_load(&name)?),
+        (None, None, false) => load_shares(shares),
+        _ => Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
+    }
+}
+
+/// Gönderen bilgisini yazar; `--from` verildiyse eşleşmeyi zorunlu kılar.
+fn check_sender(
+    info: &kaotik::keyfile::OpenInfo,
+    expected: Option<&kaotik::signfile::VerifyingKey>,
+) -> kaotik::Result<()> {
+    match (&info.signer, expected) {
+        (Some(s), _) => {
+            eprintln!("Signed by: {} (Ed25519 + ML-DSA-87 + SLH-DSA, valid)", s.fingerprint());
+            if info.signed_for_me == Some(false) {
+                eprintln!(
+                    "WARNING: the signer did not encrypt this file for your key. It was re-encrypted by \
+                     someone else (forwarded or rekeyed); the content is authentic, the delivery is not."
+                );
+            }
+        }
+        (None, _) => eprintln!("Not signed: the sender is unknown."),
+    }
+    if let Some(exp) = expected {
+        let ok = info.signer.as_ref().is_some_and(|s| s.to_bytes() == exp.to_bytes());
+        if !ok {
+            return Err(kaotik::Error::Crypto(format!("File is not signed by {}", exp.fingerprint())));
+        }
+    }
+    Ok(())
 }
 
 /// Gizli anahtar dosyası: düz (KPQS), parolalı (KKEY) ya da YubiKey'e bağlı (KYBK).
@@ -1080,34 +1158,46 @@ fn run() -> kaotik::Result<()> {
             println!("Fingerprint: {}", kaotik::keyfile::fingerprint(&sk.public_key()));
             Ok(())
         }
-        Commands::Seal { input, output, to } => {
-            let pks = to
-                .iter()
-                .map(|p| kaotik::keyfile::public_from_bytes(&std::fs::read(p)?))
-                .collect::<kaotik::Result<Vec<_>>>()?;
+        Commands::Seal { input, output, to, sign_with, no_pad } => {
+            let pks = load_public_keys(&to)?;
+            let signer = match sign_with {
+                Some(p) => Some(load_signing_key(&p)?),
+                None => None,
+            };
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            kaotik::keyfile::seal_to_many(&pks, reader, &mut w)?;
+            let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta: None };
+            kaotik::keyfile::seal_with(&pks, opts, reader, &mut w)?;
+            guard.commit(w)?;
+            if let Some(sk) = &signer {
+                eprintln!("Signed by {}", sk.verifying_key().fingerprint());
+            }
+            Ok(())
+        }
+        Commands::Open { input, output, from, key, keyring, shares } => {
+            let sk = select_secret_key(key, keyring, &shares)?;
+            let expected = match from {
+                Some(p) => Some(kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)?),
+                None => None,
+            };
+            let reader = io::BufReader::new(File::open(&input)?);
+            let (guard, f) = AtomicOutput::create(&output)?;
+            let mut w = io::BufWriter::new(f);
+            let info = kaotik::keyfile::open_full(&sk, reader, &mut w)?;
+            check_sender(&info, expected.as_ref())?;
             guard.commit(w)?;
             Ok(())
         }
-        Commands::Open { input, output, key, keyring, shares } => {
-            let raw = match (key, keyring, shares.is_empty()) {
-                (Some(path), None, true) => Some(Zeroizing::new(std::fs::read(&path)?)),
-                (None, Some(name), true) => Some(keyring_load(&name)?),
-                (None, None, false) => None,
-                _ => return Err(kaotik::Error::Format("Give exactly one of --key, --keyring or --share".into())),
-            };
-            let sk = match raw {
-                Some(raw) => load_secret_key(&raw)?,
-                None => load_shares(&shares)?,
-            };
+        Commands::Rekey { input, output, key, keyring, shares, to } => {
+            let sk = select_secret_key(key, keyring, &shares)?;
+            let pks = load_public_keys(&to)?;
             let reader = io::BufReader::new(File::open(&input)?);
             let (guard, f) = AtomicOutput::create(&output)?;
             let mut w = io::BufWriter::new(f);
-            kaotik::keyfile::open(&sk, reader, &mut w)?;
+            kaotik::keyfile::rekey(&sk, &pks, reader, &mut w)?;
             guard.commit(w)?;
+            eprintln!("Rekeyed for {} recipient(s)", pks.len());
             Ok(())
         }
         Commands::SignKeygen { output, protect } => {

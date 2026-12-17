@@ -56,6 +56,11 @@ codegen-units = 1
 debug = false
 strip = "symbols"
 
+# Bağımlılıkların jenerik kodu (ör. SLH-DSA) bizim crate'imizde örneklenir: opt-level 0'da
+# tek bir SLH-DSA imzası dakikalar sürer. 1 yeterli, derleme süresini fazla uzatmaz.
+[profile.dev]
+opt-level = 1
+
 [profile.dev.package."*"]
 opt-level = 3
 

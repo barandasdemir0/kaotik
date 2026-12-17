@@ -94,12 +94,16 @@ impl SigningKey {
 
     /// Akışın imzası.
     pub fn sign<R: Read>(&self, r: R) -> Result<Vec<u8>> {
-        let d = digest(r)?;
+        self.sign_digest(&digest(r)?)
+    }
+
+    /// Önceden hesaplanmış (alan ayırıcılı) 64 baytlık özetin imzası.
+    pub(crate) fn sign_digest(&self, d: &[u8; 64]) -> Result<Vec<u8>> {
         let mut v = Vec::new();
         v.extend_from_slice(SIG_MAGIC);
         v.push(VERSION);
-        put(&mut v, &self.hybrid.sign(&d, CTX)?);
-        put(&mut v, &self.slh.sign(&d, CTX)?);
+        put(&mut v, &self.hybrid.sign(d, CTX)?);
+        put(&mut v, &self.slh.sign(d, CTX)?);
         Ok(v)
     }
 }
@@ -121,11 +125,14 @@ impl VerifyingKey {
 
     /// Üç imzanın üçü de geçerliyse `Ok`.
     pub fn verify<R: Read>(&self, r: R, sig: &[u8]) -> Result<()> {
+        self.verify_digest(&digest(r)?, sig)
+    }
+
+    pub(crate) fn verify_digest(&self, d: &[u8; 64], sig: &[u8]) -> Result<()> {
         let (h, s) = parse(sig, SIG_MAGIC, "signature")?;
-        let d = digest(r)?;
         // Kısa devre yok: iki doğrulama da her zaman çalışır.
-        let ok_h = self.hybrid.verify(&d, CTX, h);
-        let ok_s = self.slh.verify(&d, CTX, s);
+        let ok_h = self.hybrid.verify(d, CTX, h);
+        let ok_s = self.slh.verify(d, CTX, s);
         if ok_h & ok_s {
             Ok(())
         } else {

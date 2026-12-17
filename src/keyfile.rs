@@ -5,6 +5,10 @@
 //! **gizli** anahtar dosyası gerekir. Parola tahmini diye bir saldırı yüzeyi yoktur: anahtar 256
 //! bit rastgeledir, yapay zekâ destekli tahmin işe yaramaz.
 //!
+//! Güncel biçim (v3, [`seal_with`]): `"KPQF" || 3 || adet || sarmalar || KSTR(çerçeveler)` — gönderen
+//! imzası, PADMÉ boyut gizleme ve ucuz alıcı değişikliği ([`rekey`]) içerir; ayrıntı [`crate::frame`].
+//! Aşağıdaki v1/v2 biçimleri hâlâ okunur.
+//!
 //! Dosya biçimi (tek alıcı, v1): `"KPQF" || 1 || kem_ct || KSTR akışı`.
 //! Çok alıcı (v2): `"KPQF" || 2 || adet(u16 BE) || adet × (kem_ct || sarılı_anahtar(48))
 //! || KSTR akışı`. Rastgele bir dosya anahtarı her alıcının açık anahtarına ayrı ayrı sarılır;
@@ -27,6 +31,7 @@ const PUB_MAGIC: &[u8; 4] = b"KPQP";
 const SEC_MAGIC: &[u8; 4] = b"KPQS";
 const VERSION: u8 = 1;
 const VERSION_MULTI: u8 = 2;
+const VERSION_V3: u8 = 3;
 /// Çok alıcılı dosyada üst sınır (her biri bir KEM çözme denemesi: DoS sınırı).
 pub const MAX_RECIPIENTS: usize = 1024;
 const WRAPPED_LEN: usize = 32 + 16;
@@ -185,61 +190,56 @@ pub fn combine_shares(shares: &[&[u8]]) -> Result<HybridKemSecretKey> {
     Ok(sk)
 }
 
-/// Akışı birden çok alıcıya şifreler (her alıcı kendi gizli anahtarıyla açar). Tek alıcıda
-/// [`seal`] ile aynı (v1) biçimi yazar.
-pub fn seal_to_many<R: Read, W: Write>(recipients: &[HybridKemPublicKey], r: R, mut w: W) -> Result<()> {
-    use chacha20poly1305::aead::{AeadInOut, KeyInit};
-    match recipients.len() {
-        0 => return Err(Error::Format("At least one recipient is required".into())),
-        1 => return seal(&recipients[0], r, w),
-        n if n > MAX_RECIPIENTS => return Err(Error::Format("Too many recipients".into())),
-        _ => {}
-    }
-    let mut dek = Zeroizing::new([0u8; 32]);
-    crate::crypto::random_bytes(&mut *dek)?;
-    let mut hdr = Vec::with_capacity(7 + recipients.len() * STANZA_LEN);
-    hdr.extend_from_slice(FILE_MAGIC);
-    hdr.push(VERSION_MULTI);
-    hdr.extend_from_slice(&(recipients.len() as u16).to_be_bytes());
-    for pk in recipients {
-        let (ct, ss) = pk.encapsulate()?;
-        let wrap = hybrid::derive_subkey(&ss[..], b"kpqf2 wrap", &ct);
-        let mut wrapped = *dek;
-        // Sarma anahtarı her kapsülleme için yenidir: sabit nonce güvenlidir.
-        let tag = chacha20poly1305::XChaCha20Poly1305::new((&*wrap).into())
-            .encrypt_inout_detached(&chacha20poly1305::XNonce::default(), &ct, (&mut wrapped[..]).into())
-            .map_err(|_| Error::Crypto("Encryption failed".into()))?;
-        hdr.extend_from_slice(&ct);
-        hdr.extend_from_slice(&wrapped);
-        hdr.extend_from_slice(&tag);
-    }
-    w.write_all(&hdr)?;
-    crate::stream::seal_stream(&dek, &hdr, r, w)
+/// Gönderim seçenekleri (v3).
+#[derive(Default)]
+pub struct SealOptions<'a> {
+    /// Gönderen imzası (üç aile: Ed25519 + ML-DSA-87 + SLH-DSA). Alıcı listesine bağlanır.
+    pub signer: Option<&'a crate::signfile::SigningKey>,
+    /// Şifreli üst bilgi (ör. klasör arşivi işareti).
+    pub meta: Option<Vec<u8>>,
+    /// PADMÉ boyut gizleme.
+    pub pad: bool,
 }
 
-fn open_multi<R: Read, W: Write>(sk: &HybridKemSecretKey, mut r: R, w: W) -> Result<()> {
+/// Şifre çözme sonucu bilgisi.
+pub struct OpenInfo {
+    pub version: u8,
+    pub recipients: usize,
+    /// İmza geçerliyse imzacı (imza burada **doğrulanmıştır**; kim olduğu parmak iziyle karşılaştırılmalı).
+    pub signer: Option<crate::signfile::VerifyingKey>,
+    /// İmzalıysa: açan anahtar, imzacının şifrelediği alıcılar arasında mı? `false` → dosya
+    /// imzacıdan başka biri tarafından yeniden şifrelenip iletilmiş (ya da `rekey` yapılmış).
+    pub signed_for_me: Option<bool>,
+    pub meta: Option<Vec<u8>>,
+    pub data_len: u64,
+}
+
+const V3_AAD: &[u8] = b"KPQF\x03";
+
+fn wrap_for(pk: &HybridKemPublicKey, dek: &[u8; 32], label: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use chacha20poly1305::aead::{AeadInOut, KeyInit};
+    let (ct, ss) = pk.encapsulate()?;
+    let wrap = hybrid::derive_subkey(&ss[..], label, &ct);
+    let mut wrapped = *dek;
+    // Sarma anahtarı her kapsülleme için yenidir: sabit nonce güvenlidir.
+    let tag = chacha20poly1305::XChaCha20Poly1305::new((&*wrap).into())
+        .encrypt_inout_detached(&chacha20poly1305::XNonce::default(), &ct, (&mut wrapped[..]).into())
+        .map_err(|_| Error::Crypto("Encryption failed".into()))?;
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&wrapped);
+    out.extend_from_slice(&tag);
+    Ok(())
+}
+
+fn unwrap_any(sk: &HybridKemSecretKey, stanzas: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     use chacha20poly1305::aead::{AeadInOut, KeyInit};
     let bad = || Error::Crypto("Decryption failed".into());
-    let mut cnt = [0u8; 2];
-    r.read_exact(&mut cnt).map_err(|_| bad())?;
-    let n = u16::from_be_bytes(cnt) as usize;
-    if !(2..=MAX_RECIPIENTS).contains(&n) {
-        return Err(Error::Format("Invalid recipient count".into()));
-    }
-    let mut hdr = Vec::with_capacity(7 + n * STANZA_LEN);
-    hdr.extend_from_slice(FILE_MAGIC);
-    hdr.push(VERSION_MULTI);
-    hdr.extend_from_slice(&cnt);
-    let start = hdr.len();
-    hdr.resize(start + n * STANZA_LEN, 0);
-    r.read_exact(&mut hdr[start..]).map_err(|_| bad())?;
-    let mut dek: Option<Zeroizing<[u8; 32]>> = None;
-    for st in hdr[start..].chunks_exact(STANZA_LEN) {
+    for st in stanzas.chunks_exact(STANZA_LEN) {
         let (ct, rest) = st.split_at(KEM_CIPHERTEXT_LEN);
         let (wrapped, tag) = rest.split_at(32);
         // Yanlış alıcıda ML-KEM örtük ret: rastgele sır → sarmayı açamaz → sonraki.
         let ss = sk.decapsulate(ct)?;
-        let wrap = hybrid::derive_subkey(&ss[..], b"kpqf2 wrap", ct);
+        let wrap = hybrid::derive_subkey(&ss[..], label, ct);
         let mut k = Zeroizing::new([0u8; 32]);
         k.copy_from_slice(wrapped);
         let tag = <&chacha20poly1305::Tag>::try_from(tag).map_err(|_| bad())?;
@@ -247,26 +247,194 @@ fn open_multi<R: Read, W: Write>(sk: &HybridKemSecretKey, mut r: R, w: W) -> Res
             .decrypt_inout_detached(&chacha20poly1305::XNonce::default(), ct, (&mut k[..]).into(), tag)
             .is_ok()
         {
-            dek = Some(k);
-            break;
+            return Ok(k);
         }
     }
-    let dek = dek.ok_or_else(bad)?;
-    crate::stream::open_stream(&dek, &hdr, r, w)
+    Err(bad())
 }
 
-/// [`seal`] / [`seal_to_many`] çıktısını gizli anahtarla çözer. `Ok` dönmeden çıktı kesin kabul edilmemelidir
-/// (akış; çağıran geçici dosyaya yazıp başarıda taşımalıdır).
-pub fn open<R: Read, W: Write>(sk: &HybridKemSecretKey, mut r: R, w: W) -> Result<()> {
+fn check_count(n: usize) -> Result<()> {
+    match n {
+        0 => Err(Error::Format("At least one recipient is required".into())),
+        n if n > MAX_RECIPIENTS => Err(Error::Format("Too many recipients".into())),
+        _ => Ok(()),
+    }
+}
+
+fn v3_header(recipients: &[HybridKemPublicKey], dek: &[u8; 32]) -> Result<Vec<u8>> {
+    check_count(recipients.len())?;
+    let mut hdr = Vec::with_capacity(7 + recipients.len() * STANZA_LEN);
+    hdr.extend_from_slice(FILE_MAGIC);
+    hdr.push(VERSION_V3);
+    hdr.extend_from_slice(&(recipients.len() as u16).to_be_bytes());
+    for pk in recipients {
+        wrap_for(pk, dek, b"kpqf3 wrap", &mut hdr)?;
+    }
+    Ok(hdr)
+}
+
+/// Alıcılar için imza bağlamı: alıcı kimliklerinin art arda dizilişi.
+fn recipients_ctx(recipients: &[HybridKemPublicKey]) -> Vec<u8> {
+    recipients.iter().flat_map(|pk| crate::frame::recipient_id(&pk.to_bytes())).collect()
+}
+
+/// v3: bir ya da çok alıcıya; isteğe bağlı gönderen imzası, PADMÉ dolgusu ve şifreli üst bilgi.
+///
+/// Biçim: `"KPQF" || 3 || adet(u16 BE) || adet × (kem_ct || sarılı_anahtar(48)) || KSTR(çerçeveler)`.
+/// Akış AAD'si yalnızca `"KPQF" || 3`'tür: alıcı listesi dosyanın gövdesine dokunmadan
+/// değiştirilebilir ([`rekey`]); listeye alıcı eklemek dosya anahtarını bilmeyi gerektirir.
+pub fn seal_with<R: Read, W: Write>(
+    recipients: &[HybridKemPublicKey],
+    opts: SealOptions,
+    r: R,
+    mut w: W,
+) -> Result<()> {
+    let mut dek = Zeroizing::new([0u8; 32]);
+    crate::crypto::random_bytes(&mut *dek)?;
+    let hdr = v3_header(recipients, &dek)?;
+    let framed = crate::frame::FrameReader::new(
+        r,
+        crate::frame::FrameOptions { meta: opts.meta, signer: opts.signer, ctx: recipients_ctx(recipients), pad: opts.pad },
+    );
+    w.write_all(&hdr)?;
+    crate::stream::seal_stream(&dek, V3_AAD, framed, w)
+}
+
+/// Birden çok alıcıya, boyutu PADMÉ ile gizleyerek şifreler (v3, imzasız).
+pub fn seal_to_many<R: Read, W: Write>(recipients: &[HybridKemPublicKey], r: R, w: W) -> Result<()> {
+    seal_with(recipients, SealOptions { pad: true, ..Default::default() }, r, w)
+}
+
+/// Başlığı okur: (sürüm, alıcı sayısı, sarma bölgesi). v1'de sarma bölgesi boştur.
+fn read_header<R: Read>(r: &mut R) -> Result<(u8, usize, Vec<u8>)> {
+    let not = || Error::Format("Not a Kaotik key-encrypted file".into());
     let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr).map_err(|_| Error::Format("Not a Kaotik key-encrypted file".into()))?;
-    if &hdr[..4] == FILE_MAGIC && hdr[4] == VERSION_MULTI {
-        return open_multi(sk, r, w);
+    r.read_exact(&mut hdr).map_err(|_| not())?;
+    if &hdr[..4] != FILE_MAGIC {
+        return Err(not());
     }
-    if hdr != header() {
-        return Err(Error::Format("Not a Kaotik key-encrypted file".into()));
+    match hdr[4] {
+        VERSION => Ok((VERSION, 1, Vec::new())),
+        v @ (VERSION_MULTI | VERSION_V3) => {
+            let mut cnt = [0u8; 2];
+            r.read_exact(&mut cnt).map_err(|_| not())?;
+            let n = u16::from_be_bytes(cnt) as usize;
+            let min = if v == VERSION_MULTI { 2 } else { 1 };
+            if !(min..=MAX_RECIPIENTS).contains(&n) {
+                return Err(Error::Format("Invalid recipient count".into()));
+            }
+            let mut st = vec![0u8; n * STANZA_LEN];
+            r.read_exact(&mut st).map_err(|_| Error::Crypto("Decryption failed".into()))?;
+            Ok((v, n, st))
+        }
+        v => Err(Error::Format(format!("Unsupported key-encrypted file version {v} (newer Kaotik?)"))),
     }
-    crate::stream::open_stream_from(sk, &hdr, r, w)
+}
+
+/// Anahtarsız bilgi: (biçim sürümü, alıcı sayısı). İmzacı ve içerik şifrenin içindedir.
+pub fn inspect<R: Read>(mut r: R) -> Result<(u8, usize)> {
+    read_header(&mut r).map(|(v, n, _)| (v, n))
+}
+
+/// Tüm sürümleri (v1/v2/v3) çözer ve imza / üst bilgi bilgisini döndürür. İmza varsa ve
+/// geçersizse hata döner. `Ok` dönmeden çıktı kesin kabul edilmemelidir (akış; çağıran geçici
+/// dosyaya yazıp başarıda taşımalıdır).
+pub fn open_full<R: Read, W: Write>(sk: &HybridKemSecretKey, mut r: R, w: W) -> Result<OpenInfo> {
+    let (version, recipients, stanzas) = read_header(&mut r)?;
+    let mut info = OpenInfo { version, recipients, signer: None, signed_for_me: None, meta: None, data_len: 0 };
+    match version {
+        VERSION => {
+            let mut cw = CountingWriter(w, 0);
+            crate::stream::open_stream_from(sk, &header(), r, &mut cw)?;
+            info.data_len = cw.1;
+        }
+        VERSION_MULTI => {
+            let dek = unwrap_any(sk, &stanzas, b"kpqf2 wrap")?;
+            let hdr = [&FILE_MAGIC[..], &[VERSION_MULTI], &(recipients as u16).to_be_bytes(), &stanzas].concat();
+            let mut cw = CountingWriter(w, 0);
+            crate::stream::open_stream(&dek, &hdr, r, &mut cw)?;
+            info.data_len = cw.1;
+        }
+        _ => {
+            let dek = unwrap_any(sk, &stanzas, b"kpqf3 wrap")?;
+            let mut fw = crate::frame::FrameWriter::new(w);
+            crate::stream::open_stream(&dek, V3_AAD, r, &mut fw)?;
+            let (_, fi) = fw.finish()?;
+            if fi.signer.is_some() {
+                let me = crate::frame::recipient_id(&sk.public_key().to_bytes());
+                info.signed_for_me = Some(fi.ctx.chunks_exact(32).any(|c| c == me));
+            }
+            info.signer = fi.signer;
+            info.meta = fi.meta;
+            info.data_len = fi.data_len;
+        }
+    }
+    Ok(info)
+}
+
+struct CountingWriter<W>(W, u64);
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// [`seal`] / [`seal_to_many`] / [`seal_with`] çıktısını gizli anahtarla çözer.
+pub fn open<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<()> {
+    open_full(sk, r, w).map(|_| ())
+}
+
+/// Alıcı listesini değiştirir (anahtar yenileme / anahtar kaybı / ekip değişikliği).
+///
+/// v3'te yalnızca başlık yeniden yazılır: gövde (ve varsa gönderen imzası) olduğu gibi kopyalanır,
+/// GiB'larca dosya için bile anlıktır. Gövde burada doğrulanmaz; açılışta doğrulanır. v1/v2 dosyalar
+/// bellekte boru üzerinden çözülüp v3 olarak yeniden şifrelenir (düz metin diske yazılmaz).
+pub fn rekey<R: Read + Send, W: Write + Send>(
+    sk: &HybridKemSecretKey,
+    new_recipients: &[HybridKemPublicKey],
+    mut r: R,
+    mut w: W,
+) -> Result<()> {
+    check_count(new_recipients.len())?;
+    let mut magic = [0u8; 5];
+    r.read_exact(&mut magic).map_err(|_| Error::Format("Not a Kaotik key-encrypted file".into()))?;
+    if magic[..4] == FILE_MAGIC[..] && magic[4] == VERSION_V3 {
+        let (_, _, stanzas) = read_header(&mut std::io::Cursor::new(magic).chain(&mut r))?;
+        let dek = unwrap_any(sk, &stanzas, b"kpqf3 wrap")?;
+        w.write_all(&v3_header(new_recipients, &dek)?)?;
+        std::io::copy(&mut r, &mut w)?;
+        w.flush()?;
+        return Ok(());
+    }
+    rekey_legacy(sk, new_recipients, std::io::Cursor::new(magic).chain(r), w)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rekey_legacy<R: Read + Send, W: Write + Send>(
+    sk: &HybridKemSecretKey,
+    new_recipients: &[HybridKemPublicKey],
+    r: R,
+    w: W,
+) -> Result<()> {
+    let (pr, pw) = std::io::pipe()?;
+    std::thread::scope(|s| {
+        let opener = s.spawn(move || open(sk, r, pw));
+        let sealed = seal_to_many(new_recipients, pr, w);
+        // Açma hatası (bozuk / yanlış anahtar) her zaman öncelikli: yarım düz metinden üretilen
+        // çıktı kullanılmamalıdır.
+        let opened = opener.join().map_err(|_| Error::Crypto("Rekey failed".into()))?;
+        opened.and(sealed)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn rekey_legacy<R: Read, W: Write>(_: &HybridKemSecretKey, _: &[HybridKemPublicKey], _: R, _: W) -> Result<()> {
+    Err(Error::Format("Rekeying v1/v2 files is not supported here; open and seal again".into()))
 }
 
 #[cfg(test)]
@@ -308,15 +476,23 @@ mod tests {
             assert_eq!(pt, data);
         }
         assert!(open(&generate().unwrap(), &ct[..], &mut Vec::new()).is_err());
-        // Alıcı listesi (başlık) değiştirilemez; kesme yakalanır.
+        // Bozuk sarma yalnızca kendi alıcısını etkiler; gövde bozulması herkesi; kesme yakalanır.
         let mut bad = ct.clone();
         bad[10] ^= 1;
+        assert!(open(&keys[0], &bad[..], &mut Vec::new()).is_err());
+        open(&keys[2], &bad[..], &mut Vec::new()).unwrap();
+        let mut bad = ct.clone();
+        let n = bad.len();
+        bad[n - 20] ^= 1;
         assert!(open(&keys[2], &bad[..], &mut Vec::new()).is_err());
         assert!(open(&keys[0], &ct[..ct.len() - 1], &mut Vec::new()).is_err());
-        // Tek alıcı: v1 biçimi (önceki sürümle uyumlu).
         let mut one = Vec::new();
         seal_to_many(&pks[..1], &data[..], &mut one).unwrap();
-        assert_eq!(one[4], VERSION);
+        assert_eq!(one[4], VERSION_V3);
+        let mut pt = Vec::new();
+        open(&keys[1], &one[..], &mut pt).unwrap_err();
+        open(&keys[0], &one[..], &mut pt).unwrap();
+        assert_eq!(pt, data);
     }
 
     #[test]
@@ -348,5 +524,80 @@ mod tests {
         assert!(secret_from_bytes(&locked, Some("yanlis")).is_err());
         let back = secret_from_bytes(&locked, Some("kilit")).unwrap();
         assert!(back.public_key() == sk.public_key());
+    }
+
+    fn fixture_key(name: &str) -> HybridKemSecretKey {
+        let p = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        secret_from_bytes(&std::fs::read(p).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn old_formats_still_open_and_rekey_to_v3() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        let msg = std::fs::read(format!("{dir}msg.bin")).unwrap();
+        let sk = fixture_key("test.key");
+        let fresh = generate().unwrap();
+        for f in ["msg.v1.kpq", "msg.v2.kpq"] {
+            let ct = std::fs::read(format!("{dir}{f}")).unwrap();
+            let mut pt = Vec::new();
+            let info = open_full(&sk, &ct[..], &mut pt).unwrap();
+            assert_eq!(pt, msg, "{f}");
+            assert!(info.signer.is_none());
+            let mut re = Vec::new();
+            rekey(&sk, &[fresh.public_key()], &ct[..], &mut re).unwrap();
+            assert_eq!(re[4], VERSION_V3);
+            let mut pt = Vec::new();
+            open(&fresh, &re[..], &mut pt).unwrap();
+            assert_eq!(pt, msg, "{f} rekeyed");
+            // Yanlış anahtarla rekey çıktı üretse bile hata döner.
+            assert!(rekey(&fresh, &[fresh.public_key()], &ct[..], Vec::new()).is_err());
+            // Bozuk gövde: legacy rekey hatayı bildirir.
+            let mut bad = ct.clone();
+            let n = bad.len();
+            bad[n - 3] ^= 1;
+            assert!(rekey(&sk, &[fresh.public_key()], &bad[..], Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_padded_v3_rekey_and_forwarding() {
+        let alice = crate::signfile::SigningKey::generate().unwrap();
+        let (bob, carol, mallory) = (generate().unwrap(), generate().unwrap(), generate().unwrap());
+        let data: Vec<u8> = (0..1_000_003u32).map(|i| (i % 253) as u8).collect();
+        let opts = SealOptions { signer: Some(&alice), pad: true, meta: Some(b"x".to_vec()) };
+        let mut ct = Vec::new();
+        seal_with(&[bob.public_key()], opts, &data[..], &mut ct).unwrap();
+        // Boyut kovaya yuvarlandı: 900 bayt farklı dosya aynı boyutta.
+        let mut ct2 = Vec::new();
+        seal_with(&[bob.public_key()], SealOptions { signer: Some(&alice), pad: true, meta: Some(b"x".to_vec()) }, &data[..1_000_003 - 900], &mut ct2).unwrap();
+        assert_eq!(ct.len(), ct2.len());
+
+        let mut pt = Vec::new();
+        let info = open_full(&bob, &ct[..], &mut pt).unwrap();
+        assert_eq!(pt, data);
+        assert_eq!(info.signer.as_ref().unwrap().fingerprint(), alice.verifying_key().fingerprint());
+        assert_eq!(info.signed_for_me, Some(true));
+        assert_eq!(info.meta.as_deref(), Some(&b"x"[..]));
+        assert_eq!(info.data_len, data.len() as u64);
+        assert!(open(&carol, &ct[..], &mut Vec::new()).is_err());
+
+        // Bob dosyayı Mallory'ye "Alice'ten" diye iletir (rekey): imza geçerli kalır ama
+        // Mallory imzalı alıcı listesinde değildir → uyarı.
+        let mut fwd = Vec::new();
+        rekey(&bob, &[mallory.public_key(), carol.public_key()], &ct[..], &mut fwd).unwrap();
+        assert_eq!(fwd.len() - ct.len(), STANZA_LEN, "header-only rekey");
+        assert_eq!(fwd[fwd.len() - 1000..], ct[ct.len() - 1000..]);
+        let mut pt = Vec::new();
+        let info = open_full(&mallory, &fwd[..], &mut pt).unwrap();
+        assert_eq!(pt, data);
+        assert_eq!(info.signed_for_me, Some(false));
+        assert!(open(&bob, &fwd[..], &mut Vec::new()).is_err(), "old recipient removed");
+        assert_eq!(inspect(&fwd[..]).unwrap(), (VERSION_V3, 2));
+
+        // Gövdenin bir baytı → reddedilir (imza ya da AEAD).
+        let mut bad = ct.clone();
+        let n = bad.len();
+        bad[n / 2] ^= 1;
+        assert!(open(&bob, &bad[..], &mut Vec::new()).is_err());
     }
 }

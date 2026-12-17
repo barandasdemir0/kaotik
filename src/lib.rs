@@ -8,6 +8,7 @@ pub mod chaotic;
 pub mod crypto;
 pub mod error;
 pub mod format;
+pub mod frame;
 pub mod group;
 pub mod hashsig;
 pub mod hybrid;
