@@ -20,6 +20,7 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `msg.v3.kpq` | `seal` v3, iki alıcı (`test2.key`, `test.key`), `test.sigkey` ile imzalı | bu sürüm |
 | `test.sigkey/.sigpub` | üçlü imza test anahtarı | bu sürüm |
 | `test4.key/.pub/.words` | v2 (tohumlu) anahtar, v2 kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
+| `test4.strong.key` | test4 gizli anahtarı, güçlü Argon2id profiliyle (2 GiB, `--protect --strong-kdf`) kilitli KKEY | bu sürüm |
 | `test4.v3.pub` | aynı anahtarın v3 kartı (HQC-256 dahil; `kaotik card` / `paper-restore` çıktısı) | bu sürüm |
 | `test4.revoke.cert` | `test4` için iptal sertifikası (yanına konmaz; `--revoked` ile denenir) | bu sürüm |
 | `test3.share1/2` | 2/3 Shamir payları (3. pay bilerek yok) | bu sürüm |

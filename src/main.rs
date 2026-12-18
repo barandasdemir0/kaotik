@@ -262,6 +262,9 @@ enum Commands {
         /// Gizli anahtarı ayrıca parolayla kilitle (KAOTIK_PASSWORD). Varsayılan: parolasız.
         #[arg(long)]
         protect: bool,
+        /// --protect ile: güçlü Argon2id profili (2 GiB, RFC 9106 ilk önerisi). Açarken bayrak gerekmez.
+        #[arg(long, requires = "protect")]
+        strong_kdf: bool,
         /// Gizli anahtarı dosya yerine işletim sisteminin anahtar zincirine koy
         /// (macOS Keychain / Windows Credential Manager / Linux keyutils). `--features keyring` gerekir.
         #[arg(long)]
@@ -451,6 +454,9 @@ enum Commands {
         /// Gizli anahtarı parolayla kilitle (KAOTIK_PASSWORD).
         #[arg(long)]
         protect: bool,
+        /// --protect ile: güçlü Argon2id profili (2 GiB, RFC 9106 ilk önerisi). Açarken bayrak gerekmez.
+        #[arg(long, requires = "protect")]
+        strong_kdf: bool,
     },
     /// İmza anahtar çifti üretir: Ed25519 + ML-DSA-87 + SLH-DSA (üç matematik ailesi).
     /// <ad>.sigkey gizli (0600), <ad>.sigpub paylaşılır.
@@ -460,6 +466,9 @@ enum Commands {
         /// Gizli anahtarı parolayla kilitle (KAOTIK_PASSWORD).
         #[arg(long)]
         protect: bool,
+        /// --protect ile: güçlü Argon2id profili (2 GiB, RFC 9106 ilk önerisi). Açarken bayrak gerekmez.
+        #[arg(long, requires = "protect")]
+        strong_kdf: bool,
     },
     /// Dosyayı imzalar (varsayılan çıktı: <dosya>.sig).
     Sign {
@@ -1451,6 +1460,11 @@ fn windows_hardening() {
     }
 }
 
+/// Anahtar kutusu Argon2id profili: varsayılan (256 MiB, 4 geçiş) ya da `--strong-kdf` (2 GiB).
+fn lock_params(strong: bool) -> kaotik::keystore::KdfParams {
+    if strong { kaotik::keystore::KdfParams::strong() } else { kaotik::keystore::KdfParams::default() }
+}
+
 fn main() {
     harden_process();
     if let Err(e) = run() {
@@ -2005,7 +2019,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }
-        Commands::Keygen { output, protect, keyring, split, yubikey, expires, tpm } => {
+        Commands::Keygen { output, protect, strong_kdf, keyring, split, yubikey, expires, tpm } => {
             let km = kaotik::keyfile::KeyMaterial::generate(match &expires {
                 Some(e) => parse_expiry(e)?,
                 None => 0,
@@ -2058,7 +2072,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let secret_out: Zeroizing<Vec<u8>> = if protect {
                 let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
                 kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
                 secret
             };
@@ -2141,7 +2155,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             }
             Ok(())
         }
-        Commands::PaperRestore { output, protect } => {
+        Commands::PaperRestore { output, protect, strong_kdf } => {
             eprintln!("Type the words (one share per line for split backups), then an empty line or EOF:");
             // "Share N:" başlıkları payları ayırır; başlık yoksa her satır bir pay ya da hepsi tek anahtar.
             let mut groups: Vec<String> = Vec::new();
@@ -2186,7 +2200,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let out: Zeroizing<Vec<u8>> = if protect {
                 let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
                 kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
                 secret
             };
@@ -2283,7 +2297,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Rekeyed for {} recipient(s)", pks.len());
             Ok(())
         }
-        Commands::SignKeygen { output, protect } => {
+        Commands::SignKeygen { output, protect, strong_kdf } => {
             let (key_path, pub_path) = (format!("{output}.sigkey"), format!("{output}.sigpub"));
             for p in [&key_path, &pub_path] {
                 if std::path::Path::new(p).exists() {
@@ -2295,7 +2309,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let secret_out = if protect {
                 let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
                 kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, kaotik::keystore::KdfParams::default())?)
+                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
                 secret
             };

@@ -35,6 +35,7 @@ for k in test test2; do
 done
 check "seal v5 üç aile signed (test4)" msg.bin "$BIN" open -i "$FX/msg.v5.kpq" -o "$OUT/out" --key "$FX/test4.key" --from "$FX/test.sigpub"
 if "$BIN" open -i "$FX/msg.v5.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/null 2>&1; then echo "FAIL v5: wrong key accepted"; fail=1; else echo "OK   v5: wrong key rejected"; fi
+check "seal v5, güçlü KDF kilitli anahtar (KKEY 2 GiB)" msg.bin "$BIN" open -i "$FX/msg.v5.kpq" -o "$OUT/out" --key "$FX/test4.strong.key"
 check "seal v4 eşik 2/3"    msg.bin "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test4.key" --also-key "$FX/test.key"
 if "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/null 2>&1; then echo "FAIL threshold: one key accepted"; fail=1; else echo "OK   threshold: one key rejected"; fi
 check "inkâr: görünen"       empty.bin "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"

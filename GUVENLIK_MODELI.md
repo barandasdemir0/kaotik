@@ -223,6 +223,16 @@ yedeğini ayrı saklayın.
 - Elligator 2 eşlemesi RFC 9380'in 15 resmî vektörüyle (curve25519 NU ve RO takımları) sınanır.
 - ML-KEM sıkıştırması (Kemeleon'un dayanağı) FIPS 203 tanımıyla tüm girdilerde karşılaştırılır.
 - v12 biçimi FORMAT.md'deki adımlarla, kütüphanenin çözücüsü kullanılmadan açılır.
+- Kuantum sonrası ilkeller bağımlılıkların kendi testlerine bırakılmaz; `tests/kat.rs` onları
+  yayımlanmış vektörlere karşı burada yeniden sınar:
+  - ML-KEM-1024 (NIST ACVP): anahtar üretimi, deterministik kapsülleme, bozuk şifreli metinde örtük
+    ret değeri, FIPS 203 modül denetimi.
+  - ML-DSA-87 (NIST ACVP): anahtar üretimi, deterministik imza, değiştirilmiş z / ipucu / taahhüt /
+    mesajın reddi.
+  - SLH-DSA-SHAKE-256s (NIST ACVP): anahtar üretimi, deterministik imza.
+  - HQC-256: HQC ekibinin 100 resmî vektörünün tamamı (anahtar, şifreli metin, ortak sır).
+  Bir bağımlılık güncellemesi bayt düzeyinde tek bir sapma getirirse test kırılır. Program her
+  açılışta ayrıca ML-KEM, ML-DSA ve HQC için resmî bilinen-cevap denetimi yapar (`selftest`).
 
 ### Ölçülen zamanlama (dudect)
 `src/timing.rs`: sabit ve rastgele girdi sınıfları arasında Welch t-testi, üç koşunun en küçüğü,
@@ -235,6 +245,8 @@ CI'da yakalamaktır.
 
 - `ml-kem`, `ml-dsa`, `slh-dsa`, `hqc-kem` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` ve
   `hqc-kem` sürüm adayı (rc, sürümleri sabitlendi). Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
+  Hepsi resmî vektörlerle burada da sınanır (yukarıda); vektörler yanlış uygulamayı yakalar, ama
+  yan kanal ya da vektörlerin kapsamadığı uç durumlar için kanıt değildir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.

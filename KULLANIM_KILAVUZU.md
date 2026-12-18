@@ -37,7 +37,9 @@ kaotik open  -i belge.kpq -o belge.pdf --key ben.key
 - `ben.key` dosyasını koruyun (yedekleyin, paylaşmayın); ele geçiren dosyaları açabilir.
 - Başkasına göndermek için onun `.pub` dosyasıyla `seal` edin; `keygen`'in yazdığı parmak izini
   telefonda/yüz yüze karşılaştırarak açık anahtarın gerçekten ona ait olduğunu doğrulayın.
-- İsteğe bağlı: `keygen --protect` gizli anahtarı ayrıca parolayla kilitler (`KAOTIK_PASSWORD`);
+- İsteğe bağlı: `keygen --protect` gizli anahtarı ayrıca parolayla kilitler (`KAOTIK_PASSWORD`;
+  Argon2id 256 MiB). `--protect --strong-kdf` ile 2 GiB profil kullanılır; profil kilitli dosyada
+  saklandığı için açarken bayrak gerekmez (`paper-restore` ve `sign-keygen` için de geçerli).
   `--features keyring` ile derlenmişse `keygen --keyring ad` / `open --keyring ad` gizli anahtarı
   işletim sisteminin anahtar zincirinde tutar (Linux keyutils yeniden başlatmada silinebilir: yedek alın).
 - Şifreli dosya kime ait olduğunu (alıcı kimliğini) sızdırmaz.
