@@ -4,7 +4,8 @@
 //!
 //! Vektörler resmi kaynaklardandır (FIPS 180, NIST GCM, RFC 8439, XChaCha taslağı, RFC 7748,
 //! RFC 5869, RFC 9106); kaotik katman ve Shamir için bu projenin sabit vektörleri kullanılır.
-//! Kuantum sonrası algoritmalar için üret → kullan → doğrula tutarlılık testi yapılır.
+//! Kuantum sonrası algoritmalar için hem tutarlılık (üret → kullan → doğrula) hem de resmî
+//! bilinen-cevap testi yapılır (ML-KEM-1024 ve ML-DSA-87 için NIST ACVP, HQC-256 için HQC KAT).
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 
@@ -153,6 +154,44 @@ pub fn run() -> Result<()> {
         let sig = sig_key.sign(b"self-test", b"kaotik")?;
         let vk = sig_key.verifying_key();
         check("hybrid signature", vk.verify(b"self-test", b"kaotik", &sig) && !vk.verify(b"self-tesT", b"kaotik", &sig))?;
+    }
+
+    // Kuantum sonrası ilkellerin resmî bilinen-cevapları (NIST ACVP / HQC KAT #0; tam kümeler
+    // tests/kat.rs içinde). Büyük çıktılar SHA-256 özetiyle karşılaştırılır.
+    {
+        use ml_kem::KeyExport;
+        let mut seed = [0u8; 64];
+        seed[..32].copy_from_slice(&hex("7c8871d318c2c067887104c7e51c86d10f91ce1ebbfdc1c05584468e878d1114"));
+        seed[32..].copy_from_slice(&hex("ef0634e59c78932b723a17fd4053a08b61ceaa9abef3b2b16e0d4babee33a2a0"));
+        let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed(seed.into());
+        check(
+            "ML-KEM-1024 keygen (ACVP)",
+            Sha256::digest(dk.encapsulation_key().to_bytes())[..]
+                == hex("0dd1df69dfe2385da4c63d10126fac981f52e36658bdc95e1c718c6a34294fc7")[..],
+        )?;
+
+        let xi: [u8; 32] = hex("8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8").try_into().expect("32");
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&xi.into());
+        check(
+            "ML-DSA-87 keygen (ACVP)",
+            Sha256::digest(sk.expanded_key().verifying_key().encode())[..]
+                == hex("50fd0cb1bdcec5db75098c5acfd140cd0cf09ebae89b761fab699e549b81f8ef")[..],
+        )?;
+
+        let seed: [u8; 32] = hex("cefc0d60050e04c3171859e54ba888d2f670e22ebe926b0b307a65264fbc08f8").try_into().expect("32");
+        let m = hex("3deca12f8963918f537c67f2571fffde4bb80684d826860c7515ce86e35571f5");
+        let salt: [u8; 16] = hex("fff32ba9c40be67657b1f25319c6e2af").try_into().expect("16");
+        let (ek, dk) = hqc_kem::hqc256::generate_key_deterministic(&seed);
+        let (ct, ss) = ek.encapsulate_deterministic(&m, &salt).map_err(|_| Error::Crypto("HQC".into()))?;
+        let mut h = Sha256::new();
+        h.update(ek.as_ref());
+        h.update(ct.as_ref());
+        h.update(ss.as_ref());
+        check(
+            "HQC-256 (official KAT)",
+            h.finalize()[..] == hex("1dd7c28d15aee6d14fe8800615a3aacd7f33187d9f30e9d97a36dee2637028fd")[..]
+                && dk.decapsulate(&ct).as_ref() == ss.as_ref(),
+        )?;
     }
     Ok(())
 }

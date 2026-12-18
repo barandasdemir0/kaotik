@@ -711,6 +711,7 @@ dependencies = [
  "pqcrypto-kyber",
  "pqcrypto-traits",
  "sha2 0.10.9",
+ "sha3 0.11.0",
  "slh-dsa",
  "subtle",
  "wasm-bindgen",
