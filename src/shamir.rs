@@ -102,11 +102,39 @@ fn combine_core(shares: &[(u8, &[u8])]) -> core::result::Result<Zeroizing<Vec<u8
     );
     let mut out = Zeroizing::new(vec![0u8; len]);
     for ((_, y), &l) in shares.iter().zip(basis.iter()) {
-        for (o, &b) in out.iter_mut().zip(y.iter()) {
-            *o ^= gf_mul(b, l);
-        }
+        mul_add(&mut out, y, l);
     }
     Ok(out)
+}
+
+/// `out[i] ^= y[i]·l` — 8 baytı bir u64'te işler (SWAR). Gizli `y` yalnızca and, xor, sabit
+/// kaydırma ve sabitle çarpmadan geçer; `l` (Lagrange katsayısı) x'lerden gelir, gizli değildir.
+/// Derleyicinin `gf_mul`'dan ürettiği SIMD karşılaştırma (`pcmpgtb`) yolu bazı işlemcilerde
+/// veriye bağlı süre gösterdiği için bu döngü bilerek skalerdir.
+fn mul_add(out: &mut [u8], y: &[u8], l: u8) {
+    #[inline(always)]
+    fn mul8(mut v: u64, l: u8) -> u64 {
+        const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const ONE: u64 = 0x0101_0101_0101_0101;
+        let mut p = 0u64;
+        for i in 0..8 {
+            p ^= v & 0u64.wrapping_sub(u64::from((l >> i) & 1));
+            // Her baytı x ile çarp: sola kaydır, taşan bitler için 0x1b ekle (bayt sınırını aşmaz).
+            v = ((v & LO7) << 1) ^ (((v >> 7) & ONE) * 0x1b);
+        }
+        p
+    }
+    let (ob, ot) = out.as_chunks_mut::<8>();
+    let (yb, yt) = y.as_chunks::<8>();
+    for (o, c) in ob.iter_mut().zip(yb) {
+        *o = (u64::from_le_bytes(*o) ^ mul8(u64::from_le_bytes(*c), l)).to_le_bytes();
+    }
+    let mut buf = Zeroizing::new([0u8; 8]);
+    buf[..yt.len()].copy_from_slice(yt);
+    let r = Zeroizing::new(mul8(u64::from_le_bytes(*buf), l).to_le_bytes());
+    for (o, &b) in ot.iter_mut().zip(r.iter()) {
+        *o ^= b;
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +158,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn swar_mul_add_matches_gf_mul() {
+        let y: Vec<u8> = (0..=255u8).chain(0..=20).collect();
+        for l in 0..=255u8 {
+            for n in [0usize, 1, 7, 8, 9, 16, 33, y.len()] {
+                let mut out: Vec<u8> = (0..n).map(|i| (i * 31) as u8).collect();
+                let want: Vec<u8> = out.iter().zip(&y).map(|(o, &b)| o ^ gf_mul(b, l)).collect();
+                mul_add(&mut out, &y[..n], l);
+                assert_eq!(out, want, "l={l} n={n}");
+            }
+        }
+    }
 
     #[test]
     fn split_parameter_bounds() {
