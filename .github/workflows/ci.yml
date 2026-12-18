@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Software TPM for the TPM-sealing test
         if: runner.os == 'Linux'
@@ -39,7 +39,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -49,7 +49,7 @@ jobs:
   reproducible:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Two builds in different paths must be byte-identical
         run: scripts/reproducible_build.sh
@@ -57,14 +57,14 @@ jobs:
   vendor-integrity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Verify vendored sources against vendor_hashes.txt
         run: scripts/vendor_hashes.sh --check
 
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -74,17 +74,18 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Use crates.io (cargo-audit is not vendored)
-        run: rm .cargo/config.toml
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      # audit-check eylemi hâlâ Node 20 kullanıyor; cargo-audit doğrudan çalıştırılır.
+      # Bilinen bir açık varsa çıkış kodu sıfırdan farklıdır ve iş kırmızı olur.
+      - name: Install cargo-audit (outside the vendored source)
+        run: cd "$RUNNER_TEMP" && cargo install cargo-audit --locked
+      - run: cargo audit
 
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
       - name: Use crates.io (fuzz deps are not vendored)
         run: rm .cargo/config.toml
@@ -99,7 +100,7 @@ jobs:
   timing:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
@@ -108,7 +109,7 @@ jobs:
   arm64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
@@ -123,7 +124,7 @@ jobs:
   kani:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       # Depo klasöründe `cargo install` vendored kaynağa (.cargo/config.toml) takılır: dışarıda kur.
       - name: Install Kani
