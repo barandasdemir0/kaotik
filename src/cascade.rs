@@ -850,6 +850,40 @@ mod bound_tests {
     }
 
     #[test]
+    fn verify_stream_checks_record_structure() {
+        let v11: &[u8] = include_bytes!("../tests/fixtures/msg.v11.kao");
+        let v10: &[u8] = include_bytes!("../tests/fixtures/msg.v10.kao");
+        assert!(crate::verify_file(v11).is_ok() && crate::verify_file(v10).is_ok());
+        // İki kayıtlı (ilki tam boy) gerçek v11 dosyası.
+        let mut big = Vec::new();
+        let opts = crate::frame::FrameOptions::default();
+        crate::encrypt_kaotik_labeled(std::io::Cursor::new(vec![1u8; KCHUNK + 10]), &mut big, "verify-test-pw-123!", opts)
+            .unwrap();
+        assert!(crate::verify_file(&big[..]).is_ok());
+        assert!(crate::verify_file(&big[..big.len() - 1]).is_err(), "truncated");
+        assert!(crate::verify_file(&[&big[..], &[0u8]].concat()[..]).is_err(), "trailing byte");
+        let hdr = 7 + SALT_LEN + 1;
+        let mut kdf = big.clone();
+        kdf[hdr - 1] ^= 0x7f;
+        assert!(crate::verify_file(&kdf[..]).is_err(), "KDF byte");
+        // Elle kurulmuş yapı: tam boy olmayan bir kayıttan sonra başka kayıt gelemez.
+        let rec = |n: usize| [&(n as u32).to_le_bytes()[..], &vec![0u8; n]].concat();
+        let synth = |recs: &[usize]| {
+            let mut f = big[..hdr].to_vec();
+            for &n in recs {
+                f.extend(rec(n));
+            }
+            f
+        };
+        assert!(crate::verify_file(&synth(&[100])[..]).is_ok());
+        assert!(crate::verify_file(&synth(&[KCHUNK + OVERHEAD, 100])[..]).is_ok());
+        assert!(crate::verify_file(&synth(&[100, 100])[..]).is_err(), "short record not last");
+        assert!(crate::verify_file(&synth(&[OVERHEAD - 1])[..]).is_err(), "below range");
+        assert!(crate::verify_file(&synth(&[KCHUNK + OVERHEAD + 1])[..]).is_err(), "above range");
+        assert!(crate::verify_file(&big[..hdr]).is_err(), "no records");
+    }
+
+    #[test]
     fn largest_padded_last_chunk_fits_the_record_limit() {
         // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
         let mut biggest = 0;
