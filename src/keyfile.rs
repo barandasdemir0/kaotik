@@ -980,6 +980,53 @@ fn rekey_legacy<R: Read, W: Write>(_: &HybridKemSecretKey, _: &[HybridKemPublicK
 mod tests {
     use super::*;
 
+    /// Kart ve gizli anahtar ayrıştırma: her bozukluk (magic, sürüm, uzunluk) tek başına reddedilir.
+    #[test]
+    fn key_file_headers_each_checked_alone() {
+        let v1: &[u8] = include_bytes!("../tests/fixtures/test.pub");
+        let v2: &[u8] = include_bytes!("../tests/fixtures/test4.pub");
+        let s1: &[u8] = include_bytes!("../tests/fixtures/test.key");
+        let s2: &[u8] = include_bytes!("../tests/fixtures/test4.key");
+        let pk1 = public_from_bytes(v1).unwrap();
+        let pk2 = public_from_bytes(v2).unwrap();
+        assert_eq!(secret_from_bytes(s1, None).unwrap().public_key().to_bytes(), pk1.to_bytes());
+        assert_eq!(secret_from_bytes(s2, None).unwrap().public_key().to_bytes(), pk2.to_bytes());
+        let bad = |b: &[u8], i: usize, x: u8| {
+            let mut v = b.to_vec();
+            v[i] ^= x;
+            v
+        };
+        for card in [v1, v2] {
+            assert!(public_from_bytes(&bad(card, 0, 1)).is_err(), "magic");
+            assert!(public_from_bytes(&bad(card, 4, 3)).is_err(), "version");
+            assert!(public_from_bytes(&card[..card.len() - 1]).is_err(), "short");
+            assert!(public_from_bytes(&[card, &[0]].concat()).is_err(), "long");
+        }
+        // Sürüm baytı öbür sürüme çevrilirse uzunluk tutmaz → ret.
+        assert!(public_from_bytes(&bad(v1, 4, 1 ^ 2)).is_err());
+        assert!(public_from_bytes(&bad(v2, 4, 2 ^ 1)).is_err());
+        for key in [s1, s2] {
+            assert!(secret_from_bytes(&bad(key, 0, 1), None).is_err(), "magic");
+            assert!(secret_from_bytes(&bad(key, 4, 3), None).is_err(), "version");
+            assert!(secret_from_bytes(&key[..key.len() - 1], None).is_err(), "short");
+            assert!(secret_from_bytes(&[key, &[0]].concat(), None).is_err(), "long");
+        }
+        assert!(secret_from_bytes(&bad(s1, 4, 1 ^ 2), None).is_err());
+        assert!(secret_from_bytes(&bad(s2, 4, 2 ^ 1), None).is_err());
+        // Açık anahtar kartı gizli anahtar diye, gizli anahtar kart diye okunmaz.
+        assert!(secret_from_bytes(v1, None).is_err() && public_from_bytes(s1).is_err());
+    }
+
+    #[test]
+    fn fingerprint_and_today_are_pinned() {
+        // Sabit test kartının parmak izi (README/kılavuzdaki biçim: 8 grup × 4 onaltılık).
+        let pk = public_from_bytes(include_bytes!("../tests/fixtures/test.pub")).unwrap();
+        assert_eq!(fingerprint(&pk), "E642-F025-F841-BC9C-A792-9514-5469-408B");
+        // 2025-01-01 = gün 20089; 2200 yılından önce.
+        let t = today_days();
+        assert!((20_089..84_000).contains(&t), "{t}");
+    }
+
     #[test]
     fn keyfile_roundtrip_wrong_key_and_tamper() {
         let sk = generate().unwrap();
