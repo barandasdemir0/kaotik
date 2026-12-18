@@ -809,6 +809,28 @@ mod bound_tests {
         assert_eq!(two, [2, 3]);
     }
 
+    /// Son kaydın yeri (tuz + tam kayıtlar) çok kayıtlı dosyada da doğru bulunmalı.
+    #[test]
+    fn stealth_probe_finds_the_last_record() {
+        let pw = "probe-test-password-123!";
+        let plain = vec![0x5au8; KCHUNK + 1000];
+        let mut file = Vec::new();
+        crate::encrypt_kaotik(std::io::Cursor::new(&plain), &mut file, pw).unwrap();
+        assert!(file.len() > SALT_LEN + STEALTH_RECORD, "two records");
+        let salt: [u8; SALT_LEN] = file[..SALT_LEN].try_into().unwrap();
+        let mut read_at = |ofs: u64, buf: &mut [u8]| {
+            buf.copy_from_slice(&file[ofs as usize..ofs as usize + buf.len()]);
+            Ok(())
+        };
+        let len = file.len() as u64;
+        assert!(StealthProbe::new(pw, salt).unwrap().last_record_ok(len, &mut read_at).unwrap());
+        assert!(!StealthProbe::new("wrong-password-123!!", salt).unwrap().last_record_ok(len, &mut read_at).unwrap());
+        // Bölge, son kayıt etiketlerden kısa kalacak biçimde kesilirse: false (hata değil).
+        let cut = (SALT_LEN + STEALTH_RECORD + OVERHEAD - 1) as u64;
+        assert!(!StealthProbe::new(pw, salt).unwrap().last_record_ok(cut, &mut read_at).unwrap());
+        assert!(!StealthProbe::new(pw, salt).unwrap().last_record_ok(5, &mut read_at).unwrap());
+    }
+
     #[test]
     fn largest_padded_last_chunk_fits_the_record_limit() {
         // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
