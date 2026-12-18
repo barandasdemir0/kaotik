@@ -42,6 +42,12 @@ check "inkâr: görünen"       empty.bin "$BIN" decrypt -i "$FX/msg.deniable.ka
 check "inkâr: gizli"         msg.bin env KAOTIK_PASSWORD='Hd7!qZ2#pM9vL4$xR8wT' "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"
 check "kaotik v12 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
 check "kaotik v11 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v11.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
+# Parola dosyadan / süreç ikamesinden (boyut bildirmeyen kaynak); ortamla birlikte verilirse ret.
+printf '%s\n' "$KAOTIK_PASSWORD" > "$OUT/pw"
+check "msg v12 --password-file"  msg.bin env -u KAOTIK_PASSWORD "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --password-file "$OUT/pw"
+mkfifo "$OUT/pwfifo"; (cat "$OUT/pw" > "$OUT/pwfifo" &)
+check "msg v12 --password-file FIFO" msg.bin env -u KAOTIK_PASSWORD "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --password-file "$OUT/pwfifo"
+if "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --password-file "$OUT/pw" >/dev/null 2>&1; then echo "FAIL file+env accepted"; fail=1; else echo "OK   file+env refused"; fi
 # Negatif: tek pay yetmemeli, yanlış anahtar açmamalı.
 if "$BIN" open -i "$FX/msg.v1.kpq" -o "$OUT/out" --key "$FX/test2.key" >/dev/null 2>&1; then echo "FAIL wrong key accepted"; fail=1; else echo "OK   wrong key rejected"; fi
 if "$BIN" open -i "$FX/msg.v2.kpq" -o "$OUT/out" --share "$FX/test3.share1" >/dev/null 2>&1; then echo "FAIL one share accepted"; fail=1; else echo "OK   one share rejected"; fi

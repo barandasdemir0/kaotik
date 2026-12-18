@@ -6,6 +6,9 @@ use std::io::Read;
 use std::ops::Deref;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Boyutu bilinmeyen kaynaklardan (boru, FIFO) okunabilecek en fazla bayt.
+const STREAM_MAX: usize = 1 << 20;
+
 /// Kilitli, büyümeyen gizli tampon.
 pub struct Locked {
     buf: Zeroizing<Vec<u8>>,
@@ -23,13 +26,21 @@ impl Locked {
     /// bellekte sıfırlanmamış kopya kalmaz.
     pub fn read_file(path: &str) -> std::io::Result<Self> {
         let mut f = std::fs::File::open(path)?;
-        let len = usize::try_from(f.metadata()?.len()).unwrap_or(usize::MAX);
+        let meta = f.metadata()?;
+        // Normal dosyada boyut bilinir. Boru / FIFO / süreç ikamesi (`<(...)`) boyut bildirmez
+        // (0 görünür): onlar için sabit bir üst sınır ayrılır.
+        let len = if meta.is_file() { usize::try_from(meta.len()).unwrap_or(usize::MAX) } else { STREAM_MAX };
         if len > 1 << 24 {
             return Err(std::io::Error::other("Key file too large"));
         }
         let mut v = Zeroizing::new(Vec::with_capacity(len + 1));
+        let cap = v.capacity();
         // Kapasite len+1: dosya tam okunurken ve EOF denenirken büyüme gerekmez.
         (&mut f).take(len as u64 + 1).read_to_end(&mut v)?;
+        debug_assert_eq!(v.capacity(), cap, "no reallocation");
+        if !meta.is_file() && v.len() > STREAM_MAX {
+            return Err(std::io::Error::other("Key file too large"));
+        }
         Ok(Self::new(v))
     }
 
@@ -104,5 +115,33 @@ mod tests {
         assert!(b.is_locked());
         drop(b);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Boyut bildirmeyen kaynak (FIFO, `<(...)` gibi): tamamı okunur, sınır aşılırsa hata.
+    #[cfg(unix)]
+    #[test]
+    fn reads_fifo_fully_and_bounds_it() {
+        let dir = std::env::temp_dir().join(format!("kaotik-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, data) in [("small", vec![7u8; 5000]), ("big", vec![1u8; STREAM_MAX + 1])] {
+            let path = dir.join(name);
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: geçerli, NUL ile biten yol.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let (p2, d2) = (path.clone(), data.clone());
+            let w = std::thread::spawn(move || {
+                use std::io::Write;
+                // Okuyucu erken kapanırsa (sınır aşımı) yazma hatası beklenir.
+                let _ = std::fs::OpenOptions::new().write(true).open(&p2).and_then(|mut f| f.write_all(&d2));
+            });
+            let r = Locked::read_file(path.to_str().unwrap());
+            if data.len() <= STREAM_MAX {
+                assert_eq!(&r.unwrap()[..], &data[..]);
+            } else {
+                assert!(r.is_err(), "over-limit stream must be refused");
+            }
+            w.join().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

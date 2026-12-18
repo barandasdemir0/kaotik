@@ -48,6 +48,10 @@ fn create_private(path: &str) -> io::Result<File> {
 #[command(version)]
 #[command(about = "Kaotik Sifreleme - platform-independent encryption (kaotik, aes, kyber)")]
 struct Cli {
+    /// Parolayı dosyadan oku (KAOTIK_PASSWORD yerine; sondaki satır sonu atılır). Ortamda ve
+    /// süreç listesinde iz bırakmaz; örn. `--password-file <(pass show kaotik)` ya da bir FIFO.
+    #[arg(long, global = true, value_name = "DOSYA")]
+    password_file: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -1384,7 +1388,7 @@ fn get_password(env_pass: Option<String>, arg_pass: Option<String>) -> kaotik::R
     if let Some(pwd) = env_pass.filter(|s| !s.is_empty()) {
         return Ok(pwd);
     }
-    let pwd = arg_pass.ok_or_else(|| kaotik::Error::Format("Missing --password or KAOTIK_PASSWORD".into()))?;
+    let pwd = arg_pass.ok_or_else(|| kaotik::Error::Format("Missing --password-file, KAOTIK_PASSWORD or --password".into()))?;
     eprintln!("Warning: --password on command line may be visible. Prefer {}.", PASSWORD_ENV);
     Ok(pwd)
 }
@@ -1465,25 +1469,56 @@ fn lock_params(strong: bool) -> kaotik::keystore::KdfParams {
     if strong { kaotik::keystore::KdfParams::strong() } else { kaotik::keystore::KdfParams::default() }
 }
 
-/// `KAOTIK_PASSWORD` açılışta bir kez okunur; ardından ortamdaki orijinal baytlar sıfırlanır ve
+/// Parola kaynağı: `--password-file` ya da `KAOTIK_PASSWORD`. Ortam değişkeni açılışta bir kez
+/// okunur; ardından ortam bloğundaki `KAOTIK_PASSWORD=<parola>` girdisi (ad dahil) sıfırlanır ve
 /// değişken silinir. Böylece parola süreç ömrü boyunca ortam bloğunda (bellek dökümü,
-/// `/proc/<pid>/environ`) düz metin kalmaz ve başlatılan alt süreçlere miras geçmez.
+/// `/proc/<pid>/environ`) kalmaz, parolalı çalıştırıldığı bile görünmez, alt süreçlere geçmez.
 static ENV_PASSWORD: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
 
-fn take_env_password() {
+fn take_env_password() -> Option<Zeroizing<String>> {
     let pw = std::env::var(PASSWORD_ENV).ok().map(Zeroizing::new);
     #[cfg(unix)]
-    // SAFETY: tek iş parçacıklı açılışta çağrılır (henüz başka iş parçacığı yok); getenv'in
-    // döndürdüğü işaretçi ortam bloğunda yazılabilir, NUL ile biten bir dizgedir.
-    unsafe {
-        let p = libc::getenv(c"KAOTIK_PASSWORD".as_ptr());
-        if !p.is_null() {
-            std::ptr::write_bytes(p, 0, libc::strlen(p));
+    let entry = {
+        const NAME: &[u8] = b"KAOTIK_PASSWORD=";
+        // SAFETY: tek iş parçacıklı açılışta çağrılır. getenv'in döndürdüğü değer, ortam bloğunda
+        // "AD=DEĞER" biçimli, NUL ile biten tek bir dizgenin içini gösterir; ad hemen öncesindedir
+        // (yine de bayt bayt doğrulanır).
+        unsafe {
+            let p = libc::getenv(c"KAOTIK_PASSWORD".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                let start = p.sub(NAME.len());
+                let named = std::slice::from_raw_parts(start.cast::<u8>(), NAME.len()) == NAME;
+                let (from, len) = if named { (start, NAME.len() + libc::strlen(p)) } else { (p, libc::strlen(p)) };
+                Some((from, len))
+            }
         }
-    }
-    // Tek iş parçacıklı açılış: başka iş parçacığı ortamı okumuyor.
+    };
+    // Önce girdiyi ortam tablosundan çıkar (tek iş parçacıklı açılış), sonra baytlarını sıfırla:
+    // tabloda boş bir girdi kalmaz.
     std::env::remove_var(PASSWORD_ENV);
-    let _ = ENV_PASSWORD.set(pw);
+    #[cfg(unix)]
+    if let Some((from, len)) = entry {
+        // SAFETY: unsetenv yalnızca tablodaki işaretçiyi kaldırır; dizgenin belleği yerinde ve
+        // yazılabilir kalır (ilk ortam bloğu ya da setenv ayırması).
+        unsafe { std::ptr::write_bytes(from, 0, len) };
+    }
+    pw
+}
+
+/// `--password-file`: parolayı dosyadan okur (kilitli bellekte). Sondaki tek satır sonu atılır.
+fn read_password_file(path: &str) -> kaotik::Result<Zeroizing<String>> {
+    let raw = kaotik::memlock::Locked::read_file(path)?;
+    let mut b: &[u8] = &raw;
+    if let Some(r) = b.strip_suffix(b"\n") {
+        b = r.strip_suffix(b"\r").unwrap_or(r);
+    }
+    let s = std::str::from_utf8(b).map_err(|_| kaotik::Error::Password("Password file is not valid UTF-8".into()))?;
+    if s.is_empty() {
+        return Err(kaotik::Error::Password("Password file is empty".into()));
+    }
+    Ok(Zeroizing::new(s.to_owned()))
 }
 
 fn env_password() -> Option<String> {
@@ -1492,15 +1527,23 @@ fn env_password() -> Option<String> {
 
 fn main() {
     harden_process();
-    take_env_password();
-    if let Err(e) = run() {
+    let env_pw = take_env_password();
+    if let Err(e) = run(env_pw) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
 }
 
-fn run() -> kaotik::Result<()> {
+fn run(env_pw: Option<Zeroizing<String>>) -> kaotik::Result<()> {
     let cli = Cli::parse();
+    let pw = match (&cli.password_file, env_pw) {
+        (Some(_), Some(_)) => {
+            return Err(kaotik::Error::Format("Use either --password-file or KAOTIK_PASSWORD, not both".into()))
+        }
+        (Some(path), None) => Some(read_password_file(path)?),
+        (None, env) => env,
+    };
+    let _ = ENV_PASSWORD.set(pw);
     // Bilinen-cevap testleri (~ms): bozuk ikili / donanım hatası şifrelemeyi sessizce bozamaz.
     kaotik::selftest::run()?;
     let state_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

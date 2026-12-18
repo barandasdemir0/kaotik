@@ -156,6 +156,17 @@ $env:KAOTIK_PASSWORD="GucluParola16!"
 kaotik encrypt --input belge.txt --output belge.kaos
 ```
 
+En iz bırakmayan yol parolayı dosyadan ya da süreç ikamesinden okumaktır (`--password-file`, her
+komutta geçerli). Ortam değişkeninde ve süreç listesinde hiç görünmez; sondaki satır sonu atılır:
+
+```bash
+kaotik --password-file <(pass show kaotik) decrypt -i belge.kaos -o belge.txt
+kaotik decrypt -i belge.kaos -o belge.txt --password-file ~/.config/kaotik/parola   # 0600 izinli dosya
+```
+
+`KAOTIK_PASSWORD` kullanılırsa program onu açılışta bir kez okur, ortamdaki kaydı sıfırlar ve
+siler; ama değişken onu başlatan kabukta kalır. İkisi birlikte verilirse program reddeder.
+
 ## 5. Güvenlik Pratikleri
 
 1. Aynı dosyada her zaman yeni şifreleme çalıştırın; metadata (salt/nonce) otomatik yenilenir.
@@ -165,11 +176,11 @@ kaotik encrypt --input belge.txt --output belge.kaos
 
 ## 6. Sorun Giderme
 
-### Hata: Missing --password or KAOTIK_PASSWORD
+### Hata: Missing --password-file, KAOTIK_PASSWORD or --password
 
 Çözüm:
 
-1. `--password` verin veya
+1. `--password-file <dosya>` verin (önerilen) veya
 2. `KAOTIK_PASSWORD` ortam değişkeni atayın.
 
 ### Hata: Not a ... format file
