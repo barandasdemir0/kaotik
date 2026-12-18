@@ -105,15 +105,20 @@ fn timing_chaotic_sbox() {
 #[ignore]
 fn timing_gf256() {
     let mut ab = (0u8, 0u8);
-    let pool: Vec<[u8; 2]> = (0..4096).map(|_| rand_bytes(2).try_into().unwrap()).collect();
+    // Hazırlık iki sınıfta da aynı: önceden üretilmiş havuzdan, sınıfla **adreslenen** (dalsız)
+    // bir okuma. Sınıfa göre dallanan hazırlık (ör. `if class { oku } else { 0 }`) zaman
+    // ölçümünün başına sızan bir boru hattı farkı üretip sahte sızıntı gösteriyordu.
+    let random: Vec<[u8; 2]> = (0..4096).map(|_| rand_bytes(2).try_into().unwrap()).collect();
+    let fixed: Vec<[u8; 2]> = random.iter().map(|r| [0, r[1]]).collect();
+    let pools = [fixed, random];
     let mut k = 0usize;
     let t = robust(|| welch_t(
         300_000,
         64,
         |class, s: &mut (u8, u8)| {
-            k = (k + 1) % pool.len();
-            let r = pool[k];
-            *s = if class { (r[0], r[1]) } else { (0, r[1]) };
+            k = (k + 1) % 4096;
+            let r = std::hint::black_box(&pools)[class as usize][k];
+            *s = (r[0], r[1]);
         },
         |s| {
             let (a, b) = std::hint::black_box(*s);
