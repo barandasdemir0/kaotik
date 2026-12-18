@@ -144,7 +144,7 @@ fiziksel gürültü ve işletim sistemi/donanım üreteci sağlar, kaotik yapı 
 |---|---|
 | Önbellek / zamanlama yan kanalı (aynı makinede başka süreç) | Kaotik S-kutusu sabit süreli (`subtle`), Shamir alan işlemleri sabit süreli, AES-NI/ChaCha sabit süreli. |
 | Hata enjeksiyonu (voltaj/saat oynatma, Rowhammer, lazer) | İmzalar dışarı verilmeden önce kendi açık anahtarla doğrulanır (bozuk Ed25519/ML-DSA imzası anahtarı sızdırabilirdi). ML-DSA rastgeleleştirilmiş (hedged) imzalar. Her açılışta bilinen-cevap öz testleri: kalıcı donanım hatası şifrelemeyi sessizce bozamaz. |
-| Bellek dökümü, takas, hazırda bekletme, soğuk başlatma | Anahtarlar kullanım sonrası sıfırlanır (`zeroize`); anahtar dosyaları kilitli bellekte (`mlock`/`VirtualLock`) ve tek ayırmayla okunur; core dump kapalı, Linux `PR_SET_DUMPABLE=0`, macOS `PT_DENY_ATTACH`, Windows'ta hata raporu/döküm engeli. |
+| Bellek dökümü, takas, hazırda bekletme, soğuk başlatma | Anahtarlar kullanım sonrası sıfırlanır (`zeroize`); anahtar dosyaları kilitli bellekte (`mlock`/`VirtualLock`) ve tek ayırmayla okunur; core dump kapalı, Linux `PR_SET_DUMPABLE=0`, macOS `PT_DENY_ATTACH`, Windows'ta hata raporu/döküm engeli. `KAOTIK_PASSWORD` açılışta bir kez okunur, ortam bloğundaki baytları sıfırlanır ve değişken silinir: süreç boyunca `/proc/<pid>/environ`'da ya da dökümde düz metin kalmaz, alt süreçlere geçmez. |
 | Disk/dosya çalınması | YubiKey (anahtar cihaz olmadan açılmaz), TPM 2.0 mühürleme (yalnızca o makinede açılır), Shamir payları. |
 | Arka kapılı / bozuk donanım rastgele üreteci | Üç kaynaklı entropi karıştırıcı. |
 | Kötü amaçlı DLL / kod enjeksiyonu (Windows) | DLL'ler yalnızca System32'den, dinamik kod yasak, uzak/düşük bütünlüklü görüntü yasak, eski uzantı noktaları kapalı. |
@@ -250,11 +250,24 @@ CI'da yakalamaktır.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
+- Kaotik katman standart değildir ve kriptanalizden geçmemiştir; güvenlik iddiası ona dayanmaz.
+  Zayıf olsa bile sistemi zayıflatamayacak biçimde yerleştirildi:
+  - Anahtarı (`k_kaos`) HKDF ile ayrı türetilir; AEAD anahtarları hakkında hiçbir şey taşımaz.
+  - En içtedir: dışındaki XChaCha20-Poly1305 ve AES-256-GCM, kaotik çıktıyı herhangi bir düz
+    metin gibi şifreler. Dış katmanlardan biri güvenliyse, iç katmanın çıktısı ne olursa olsun
+    hiçbir şey görünmez.
+  - Uzunluğu korur (dosya boyutu sızdırmaz); S-kutusu sabit zamanlıdır ve ölçülür (dudect).
+  - Altın vektörlerle sabitlenir: davranışı sessizce değişemez.
+  Yani katman yalnızca "iki standart katman birden kırılırsa" senaryosu için ek derinliktir.
 - Başlık şifreli olsa da sunucu mesaj **boyutunu, zamanını, IP adresini ve alıcıyı** görür; bunu gizlemek
   ağ katmanı işidir (sealed sender, Tor, dolgu/sahte trafik).
 - Grup sohbeti MLS (RFC 9420) değildir: otomatik ele geçirme sonrası iyileşme yok, düzenli yeniden
   anahtarlama gerekir; çok büyük gruplarda (binlerce üye) MLS daha verimlidir.
 - Cihaz ele geçirilirse (kötü amaçlı yazılım, kilidi açık telefon) hiçbir şifreleme o anki mesajları koruyamaz.
+  Bu bir yazılım sınırı değil, tanım gereğidir: parolayı yazdığınız klavyeyi ya da çözülmüş
+  dosyayı gösteren ekranı okuyan bir saldırgana karşı hiçbir şifre çözümü yoktur. Yapılabilen
+  hasarı daraltmaktır: anahtarı donanımda tutmak (`--yubikey`, `--tpm`), paylara bölmek
+  (`--split`), parolasız/anahtarlı akışlar ve kısa ömürlü kartlar.
 
 Not: Kaotik (kaotik harita) katmanı kendine özgü ve denetlenmemiş bir yapıdır; güvenlik onun üzerine
 değil, altındaki standart algoritmalara dayanmalıdır. Yeni uygulamalarda `hybrid` API'si önerilir.

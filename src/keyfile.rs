@@ -1299,6 +1299,30 @@ mod tests {
         assert!(matches!(KeyMaterial::from_bytes(b"KKEY....", None), Err(Error::Password(_))));
     }
 
+    /// v2 kartı (sabit dosya) v2 olarak tanınmalı: süre ve iptal özeti okunur. Tanıma
+    /// koşulu bozulsa kart v1 gibi (süresiz, iptal edilemez) açılırdı; bu test onu yakalar.
+    #[test]
+    fn v2_card_fixture_is_recognized_as_v2() {
+        let raw = include_bytes!("../tests/fixtures/test4.pub");
+        let cert = include_bytes!("../tests/fixtures/test4.revoke.cert");
+        let card = PublicCard::parse(raw).unwrap();
+        assert!(card.is_revoked_by(cert), "v2 card carries its revocation hash");
+        assert_ne!(card.fingerprint(), fingerprint(&card.pk), "v2 fingerprint covers the whole card");
+        let mut dated = raw.to_vec();
+        dated[5..9].copy_from_slice(&20_000u32.to_be_bytes());
+        let d = PublicCard::parse(&dated).unwrap();
+        assert_eq!(d.expires_days, 20_000);
+        assert!(d.is_expired(20_000) && !d.is_expired(19_999));
+        // Sürüm baytı ya da uzunluk tutmazsa v2 sayılmaz.
+        let mut wrong_ver = raw.to_vec();
+        wrong_ver[4] = CARD_V3;
+        assert!(PublicCard::parse(&wrong_ver).map(|c| c.expires_days == 0 && !c.is_revoked_by(cert)).unwrap_or(true));
+        assert!(PublicCard::parse(&raw[..raw.len() - 1]).map(|c| !c.is_revoked_by(cert)).unwrap_or(true));
+        // v3 kartı da aynı şekilde tanınır.
+        let v3 = PublicCard::parse(include_bytes!("../tests/fixtures/test4.v3.pub")).unwrap();
+        assert!(v3.pk.has_hqc() && v3.is_revoked_by(cert));
+    }
+
     #[test]
     fn public_card_parse_and_revocation_checks() {
         let km = KeyMaterial::from_seed(Zeroizing::new([3u8; 32]), 0);

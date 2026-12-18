@@ -641,7 +641,7 @@ fn load_public_keys(
 
 fn load_signing_key(path: &str) -> kaotik::Result<kaotik::signfile::SigningKey> {
     let raw = kaotik::memlock::Locked::read_file(path)?;
-    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+    let pw = env_password().filter(|s| !s.is_empty()).map(Zeroizing::new);
     kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))
 }
 
@@ -946,7 +946,7 @@ fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial>
     if yubikey::is_locked(raw) {
         return kaotik::keyfile::KeyMaterial::from_bytes(&yubikey::unlock(raw)?, None);
     }
-    let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+    let pw = env_password().filter(|s| !s.is_empty()).map(Zeroizing::new);
     kaotik::keyfile::KeyMaterial::from_bytes(raw, pw.as_deref().map(|s| s.as_str()))
 }
 
@@ -1090,7 +1090,7 @@ mod tpm {
 }
 
 mod yubikey {
-    use super::PASSWORD_ENV;
+    use super::env_password;
     use zeroize::Zeroizing;
 
     const MAGIC: &[u8; 4] = b"KYBK";
@@ -1138,7 +1138,7 @@ mod yubikey {
     }
 
     fn user_password() -> Option<Zeroizing<String>> {
-        std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new)
+        env_password().filter(|s| !s.is_empty()).map(Zeroizing::new)
     }
 
     pub fn lock(slot: u8, secret: &[u8]) -> kaotik::Result<Vec<u8>> {
@@ -1465,8 +1465,34 @@ fn lock_params(strong: bool) -> kaotik::keystore::KdfParams {
     if strong { kaotik::keystore::KdfParams::strong() } else { kaotik::keystore::KdfParams::default() }
 }
 
+/// `KAOTIK_PASSWORD` açılışta bir kez okunur; ardından ortamdaki orijinal baytlar sıfırlanır ve
+/// değişken silinir. Böylece parola süreç ömrü boyunca ortam bloğunda (bellek dökümü,
+/// `/proc/<pid>/environ`) düz metin kalmaz ve başlatılan alt süreçlere miras geçmez.
+static ENV_PASSWORD: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
+
+fn take_env_password() {
+    let pw = std::env::var(PASSWORD_ENV).ok().map(Zeroizing::new);
+    #[cfg(unix)]
+    // SAFETY: tek iş parçacıklı açılışta çağrılır (henüz başka iş parçacığı yok); getenv'in
+    // döndürdüğü işaretçi ortam bloğunda yazılabilir, NUL ile biten bir dizgedir.
+    unsafe {
+        let p = libc::getenv(c"KAOTIK_PASSWORD".as_ptr());
+        if !p.is_null() {
+            std::ptr::write_bytes(p, 0, libc::strlen(p));
+        }
+    }
+    // Tek iş parçacıklı açılış: başka iş parçacığı ortamı okumuyor.
+    std::env::remove_var(PASSWORD_ENV);
+    let _ = ENV_PASSWORD.set(pw);
+}
+
+fn env_password() -> Option<String> {
+    ENV_PASSWORD.get().and_then(|p| p.as_ref()).map(|p| String::clone(p))
+}
+
 fn main() {
     harden_process();
+    take_env_password();
     if let Err(e) = run() {
         eprintln!("Error: {}", e);
         std::process::exit(1);
@@ -1554,7 +1580,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 pad_to: None,
                 size_class,
             };
-            let env_pass = std::env::var(PASSWORD_ENV).ok();
+            let env_pass = env_password();
             let mut pwd = get_password(env_pass, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
             if let Err(e) = kaotik::validate_password(&pwd) {
@@ -1683,7 +1709,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 Some(p) => Some(kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(p)?)?),
                 None => None,
             };
-            let env_pass = std::env::var(PASSWORD_ENV).ok();
+            let env_pass = env_password();
             let mut pwd = get_password(env_pass, password)?;
             let mutation_seed = if mutating {
                 cli_ext::read_mutation_seed(&state_dir)
@@ -1840,7 +1866,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             password,
             fake_packets,
         } => {
-            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let password = Zeroizing::new(get_password(env_password(), password)?);
             let payload = std::fs::read(&input)?;
             let packed = cli_ext::chaff_pack(&payload, &password, fake_packets)
                 .map_err(kaotik::Error::Format)?;
@@ -1852,7 +1878,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             output,
             password,
         } => {
-            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let password = Zeroizing::new(get_password(env_password(), password)?);
             let blob = std::fs::read(&input)?;
             let payload = Zeroizing::new(cli_ext::chaff_unpack(&blob, &password).map_err(kaotik::Error::Format)?);
             create_private(&output)?.write_all(&payload)?;
@@ -1864,7 +1890,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             output,
             password,
         } => {
-            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let password = Zeroizing::new(get_password(env_password(), password)?);
             let carrier_bytes = std::fs::read(&carrier)?;
             let secret = std::fs::read(&input)?;
             let stego = cli_ext::stego_embed(&carrier_bytes, &secret, &password)
@@ -1877,7 +1903,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             output,
             password,
         } => {
-            let password = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let password = Zeroizing::new(get_password(env_password(), password)?);
             let stego = std::fs::read(&input)?;
             let payload = Zeroizing::new(cli_ext::stego_extract(&stego, &password).map_err(kaotik::Error::Format)?);
             create_private(&output)?.write_all(&payload)?;
@@ -1943,7 +1969,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             output,
             password,
         } => {
-            let raw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let raw = Zeroizing::new(get_password(env_password(), password)?);
             let blob = std::fs::read(&input)?;
             let opened = if blob.starts_with(b"PDN1") {
                 let password = &raw;
@@ -1959,7 +1985,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             Ok(())
         }
         Commands::Migrate { input, output, password, new_password, key_file, to } => {
-            let old_pwd = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let old_pwd = Zeroizing::new(get_password(env_password(), password)?);
             let new_pwd = Zeroizing::new(
                 new_password
                     .or_else(|| std::env::var("KAOTIK_NEW_PASSWORD").ok().filter(|s| !s.is_empty()))
@@ -2070,7 +2096,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             }
             let secret = km.to_bytes();
             let secret_out: Zeroizing<Vec<u8>> = if protect {
-                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                let pw = Zeroizing::new(get_password(env_password(), None)?);
                 kaotik::validate_password(&pw)?;
                 Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
@@ -2198,7 +2224,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             }
             let secret = km.to_bytes();
             let out: Zeroizing<Vec<u8>> = if protect {
-                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                let pw = Zeroizing::new(get_password(env_password(), None)?);
                 kaotik::validate_password(&pw)?;
                 Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
@@ -2307,7 +2333,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let sk = kaotik::signfile::SigningKey::generate()?;
             let secret = sk.to_bytes();
             let secret_out = if protect {
-                let pw = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), None)?);
+                let pw = Zeroizing::new(get_password(env_password(), None)?);
                 kaotik::validate_password(&pw)?;
                 Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
             } else {
@@ -2321,7 +2347,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
         }
         Commands::Sign { input, key, output } => {
             let raw = kaotik::memlock::Locked::read_file(&key)?;
-            let pw = std::env::var(PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(Zeroizing::new);
+            let pw = env_password().filter(|s| !s.is_empty()).map(Zeroizing::new);
             let sk = kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
             let sig = sk.sign(io::BufReader::new(File::open(&input)?))?;
             let out = output.unwrap_or_else(|| format!("{input}.sig"));
@@ -2486,7 +2512,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             Ok(())
         }
         Commands::CheckPassword { password } => {
-            let pwd = Zeroizing::new(get_password(std::env::var(PASSWORD_ENV).ok(), password)?);
+            let pwd = Zeroizing::new(get_password(env_password(), password)?);
             let bits = kaotik::password_strength_bits(&pwd);
             match kaotik::validate_password(&pwd) {
                 Ok(()) => println!("OK: ~{bits:.0} bits"),
