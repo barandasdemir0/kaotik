@@ -677,8 +677,7 @@ fn v4_header(recipients: &[HybridKemPublicKey], dek: &[u8; 32], threshold: Optio
             let start = hdr.len();
             let bstart = block.len();
             v4_stanza(pk, &p, &mut hdr, v5.then_some(&mut block))?;
-            // Dosya hiçbir zaman bilinen bir Kaotik etiketiyle başlamasın (okuyucu karıştırmasın).
-            if start > 0 || !crate::format::starts_with_known_magic(&hdr) {
+            if !must_reroll(start, &hdr) {
                 break;
             }
             hdr.truncate(start);
@@ -725,6 +724,12 @@ fn parse_part(b: &[u8]) -> Result<Part> {
 /// v4/v5 başlığını okur: verilen anahtarlarla kapsülleri dener, parçaları (eşikli dosyalar için)
 /// ekler. Dönüş: (dosya anahtarı, alıcı sayısı, eşik, v5 mi).
 #[allow(clippy::type_complexity)]
+/// Dosya hiçbir zaman bilinen bir Kaotik etiketiyle başlamasın (okuyucu karıştırmasın): yalnızca
+/// ilk kapsül dosyanın başıdır; o bir etiketle başlarsa yeniden üretilir.
+fn must_reroll(start: usize, hdr: &[u8]) -> bool {
+    start == 0 && crate::format::starts_with_known_magic(hdr)
+}
+
 fn read_v4<R: Read>(
     keys: &[&HybridKemSecretKey],
     parts: &[&[u8]],
@@ -1297,6 +1302,76 @@ mod tests {
             assert!(KeyMaterial::from_bytes(short, None).is_err());
         }
         assert!(matches!(KeyMaterial::from_bytes(b"KKEY....", None), Err(Error::Password(_))));
+    }
+
+    /// Kontroller kendi hata mesajlarıyla sabitlenir: aynı girdiyi daha aşağıda başka bir katman da
+    /// reddetse bile (Shamir, sağlama özeti) bu denetimin kendisi çalışmalı.
+    #[test]
+    fn explicit_checks_fire_with_their_own_errors() {
+        let fmt = |r: Result<()>| match r {
+            Err(Error::Format(m)) => m,
+            other => panic!("expected format error, got {other:?}"),
+        };
+        assert!(check_count(1).is_ok() && check_count(MAX_RECIPIENTS).is_ok());
+        assert!(fmt(check_count(0)).contains("At least one"));
+        assert!(fmt(check_count(MAX_RECIPIENTS + 1)).contains("Too many"));
+
+        let pk = generate().unwrap().public_key();
+        let three = vec![pk.clone(); 3];
+        for k in [0u8, 1, 4] {
+            assert!(fmt(v4_header(&three, &[0; 32], Some(k), false).map(drop)).contains("Threshold must be"), "k={k}");
+        }
+        assert!(v4_header(&three, &[0; 32], Some(3), false).is_ok());
+        let lots = vec![pk; 256];
+        assert!(fmt(v4_header(&lots, &[0; 32], Some(2), false).map(drop)).contains("Threshold must be"));
+
+        // Aynı pay iki kez verilmek k farklı pay sayılmaz; fazladan pay sorun değildir.
+        let km = KeyMaterial::from_seed(Zeroizing::new([9u8; 32]), 0);
+        let sh = split_key(&km, 2, 3).unwrap();
+        let km_fmt = |r: Result<KeyMaterial>| match r {
+            Err(Error::Format(m)) => m,
+            Err(e) => panic!("expected format error, got {e:?}"),
+            Ok(_) => panic!("expected an error"),
+        };
+        assert!(km_fmt(combine_key(&[&sh[0][..], &sh[0][..]])).contains("need 2 different shares, got 1"));
+        assert!(km_fmt(combine_key(&[&sh[1][..]])).contains("need 2 different shares, got 1"));
+        for set in [[0usize, 1, 2], [2, 0, 1], [1, 1, 2]] {
+            let s: Vec<&[u8]> = set.iter().map(|&i| &sh[i][..]).collect();
+            assert_eq!(combine_key(&s).unwrap().public_card(), km.public_card(), "{set:?}");
+        }
+
+        // Yalnızca dosyanın başı (ilk kapsül) bilinen bir etiketle başlayamaz.
+        assert!(must_reroll(0, b"KAOS\x00\x01"));
+        assert!(!must_reroll(V4_STANZA, b"KAOS\x00\x01"));
+        assert!(!must_reroll(0, &[0x5a; 8]));
+        assert!(!must_reroll(0, b"KAO"));
+    }
+
+    /// Okuyucu, alıcı sayısı alanı tutarsız kapsülleri reddeder (değiştirilmiş başlık).
+    #[test]
+    fn v4_reader_rejects_inconsistent_counts() {
+        let (a, b) = (generate().unwrap(), generate().unwrap());
+        let stanza = |pk: &HybridKemPublicKey, count: u16| {
+            let mut p = [0u8; V4_PAYLOAD];
+            p[0] = KIND_KEY;
+            p[1..3].copy_from_slice(&count.to_be_bytes());
+            p[5..].fill(0x11);
+            let mut out = Vec::new();
+            v4_stanza(pk, &p, &mut out, None).unwrap();
+            out
+        };
+        let filler = || {
+            let mut f = vec![0u8; V4_STANZA];
+            crate::crypto::random_bytes(&mut f).unwrap();
+            f
+        };
+        let read = |hdr: Vec<u8>| read_v4(&[&a, &b], &[], &mut &hdr[..]).map(|(_, n, _, _)| n);
+        // Tutarlı: ikisi de 3 der.
+        assert_eq!(read([stanza(&a.public_key(), 3), stanza(&b.public_key(), 3), filler()].concat()).unwrap(), 3);
+        // A 2 der, B 3 der (aynı suite): ret.
+        assert!(read([stanza(&a.public_key(), 2), stanza(&b.public_key(), 3), filler()].concat()).is_err());
+        // Konumu sayısından büyük kapsül (1. konumda count=1): ret.
+        assert!(read([filler(), stanza(&a.public_key(), 1), filler()].concat()).is_err());
     }
 
     /// v2 kartı (sabit dosya) v2 olarak tanınmalı: süre ve iptal özeti okunur. Tanıma
