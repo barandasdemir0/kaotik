@@ -1062,7 +1062,7 @@ mod tests {
         }
         let other = KeyMaterial::from_seed(Zeroizing::new([4u8; 32]), 0).revocation().unwrap();
         assert!(!card.is_revoked_by(&other));
-        assert!(card.check_usable(0, &[other.clone()]).is_ok());
+        assert!(card.check_usable(0, std::slice::from_ref(&other)).is_ok());
         assert!(card.check_usable(0, &[other, cert]).is_err());
     }
 
