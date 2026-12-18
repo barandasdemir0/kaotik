@@ -918,6 +918,39 @@ mod tests {
     }
 
     #[test]
+    fn reverse_layers_inverts_serial_and_parallel() {
+        // Paralel hat (PIPELINE_MIN üstü) ve seri yol aynı sonucu vermeli ve birbirini geri almalı.
+        let orig: Vec<u8> = (0..PIPELINE_MIN + 777).map(|i| (i * 131 % 251) as u8).collect();
+        let (secret, salt) = (b"reverse-test-secret", b"reverse-test-salt");
+        let mut a = orig.clone();
+        let mut b = orig.clone();
+        apply_layers(&mut a, secret, salt, true).unwrap();
+        apply_layers(&mut b, secret, salt, false).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, orig);
+        let mut c = a.clone();
+        reverse_layers(&mut a, secret, salt, true).unwrap();
+        reverse_layers(&mut c, secret, salt, false).unwrap();
+        assert_eq!(a, orig);
+        assert_eq!(c, orig);
+    }
+
+    #[test]
+    fn chaos_gen_state_is_wiped_on_drop() {
+        let p: [u64; 12] = core::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15 ^ i as u64);
+        let mut g = core::mem::ManuallyDrop::new(ChaosGen::new(&p));
+        let mut out = [0u64; 4];
+        g.fill(&mut out);
+        assert!(g.s.iter().any(|&w| w != 0));
+        // SAFETY: yıkıcı yalnızca bir kez çalışır; sonra yalnızca u64 dizileri okunur. Bellek
+        // ManuallyDrop içinde geçerli kalır ve yıkıcının bıraktığı bit deseni u64 için geçerlidir.
+        unsafe { core::mem::ManuallyDrop::drop(&mut g) };
+        let (pw, sw) = unsafe { (core::ptr::read(&g.p), core::ptr::read(&g.s)) };
+        assert_eq!(pw, [0; 12]);
+        assert_eq!(sw, [0; 12]);
+    }
+
+    #[test]
     fn layers_match_golden_vectors_and_invert() {
         for &(n, want) in GOLDEN {
             let mut d = input(n);
