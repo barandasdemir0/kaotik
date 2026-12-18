@@ -1018,6 +1018,28 @@ mod tests {
     }
 
     #[test]
+    fn key_material_v2_roundtrip_and_header_checks() {
+        let km = KeyMaterial::from_seed(Zeroizing::new([9u8; 32]), 20_500);
+        let b = km.to_bytes();
+        let back = KeyMaterial::from_bytes(&b, None).unwrap();
+        assert_eq!(back.expires_days(), 20_500);
+        assert_eq!(back.public_card(), km.public_card());
+        assert_eq!(&back.paper_payload().unwrap()[..], &km.paper_payload().unwrap()[..]);
+        // v2 başlığının her parçası ayrı ayrı: bozulursa v2 diye okunmaz (v1 de değil → hata).
+        for (i, x) in [(0usize, 1u8), (4, 1 ^ 2)] {
+            let mut v = b.to_vec();
+            v[i] ^= x;
+            assert!(KeyMaterial::from_bytes(&v, None).is_err(), "byte {i}");
+        }
+        assert!(KeyMaterial::from_bytes(&b[..b.len() - 1], None).is_err());
+        // Kısa girdi panik yapmaz; kilitli dosya parolasız açılmaz.
+        for short in [&b""[..], b"KK", b"KKE"] {
+            assert!(KeyMaterial::from_bytes(short, None).is_err());
+        }
+        assert!(matches!(KeyMaterial::from_bytes(b"KKEY....", None), Err(Error::Password(_))));
+    }
+
+    #[test]
     fn fingerprint_and_today_are_pinned() {
         // Sabit test kartının parmak izi (README/kılavuzdaki biçim: 8 grup × 4 onaltılık).
         let pk = public_from_bytes(include_bytes!("../tests/fixtures/test.pub")).unwrap();
