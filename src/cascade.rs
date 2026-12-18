@@ -831,6 +831,24 @@ mod bound_tests {
         assert!(!StealthProbe::new(pw, salt).unwrap().last_record_ok(5, &mut read_at).unwrap());
     }
 
+    /// Çerçeveli düz metin tam KCHUNK olunca dosya boş bir son kayıtla (yalnızca etiketler) biter;
+    /// bu geçerlidir. Etiketlerden kısa bir kuyruk ise panik değil, hata verir.
+    #[test]
+    fn empty_last_record_opens_and_short_tail_is_rejected() {
+        let pw = "empty-last-record-pw-1!";
+        let opts = crate::frame::FrameOptions { pad_to: Some(KCHUNK as u64), ..Default::default() };
+        let mut file = Vec::new();
+        crate::encrypt_kaotik_with(std::io::Cursor::new(b"tam bir parca"), &mut file, pw, opts).unwrap();
+        assert_eq!(file.len(), SALT_LEN + STEALTH_RECORD + OVERHEAD);
+        let mut out = Vec::new();
+        crate::decrypt_kaotik(std::io::Cursor::new(&file), &mut out, pw).unwrap();
+        assert_eq!(&out[..], b"tam bir parca");
+        for tail in [1, OVERHEAD - 1] {
+            let cut = &file[..SALT_LEN + STEALTH_RECORD + tail];
+            assert!(crate::decrypt_kaotik(std::io::Cursor::new(cut), &mut Vec::new(), pw).is_err(), "tail {tail}");
+        }
+    }
+
     #[test]
     fn largest_padded_last_chunk_fits_the_record_limit() {
         // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
