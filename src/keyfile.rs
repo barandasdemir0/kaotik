@@ -721,15 +721,15 @@ fn parse_part(b: &[u8]) -> Result<Part> {
     })
 }
 
-/// v4/v5 başlığını okur: verilen anahtarlarla kapsülleri dener, parçaları (eşikli dosyalar için)
-/// ekler. Dönüş: (dosya anahtarı, alıcı sayısı, eşik, v5 mi).
-#[allow(clippy::type_complexity)]
 /// Dosya hiçbir zaman bilinen bir Kaotik etiketiyle başlamasın (okuyucu karıştırmasın): yalnızca
 /// ilk kapsül dosyanın başıdır; o bir etiketle başlarsa yeniden üretilir.
 fn must_reroll(start: usize, hdr: &[u8]) -> bool {
     start == 0 && crate::format::starts_with_known_magic(hdr)
 }
 
+/// v4/v5 başlığını okur: verilen anahtarlarla kapsülleri dener, parçaları (eşikli dosyalar için)
+/// ekler. Dönüş: (dosya anahtarı, alıcı sayısı, eşik, v5 mi).
+#[allow(clippy::type_complexity)]
 fn read_v4<R: Read>(
     keys: &[&HybridKemSecretKey],
     parts: &[&[u8]],
