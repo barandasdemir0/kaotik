@@ -1368,9 +1368,12 @@ mod tests {
         // Sabit test kartının parmak izi (README/kılavuzdaki biçim: 8 grup × 4 onaltılık).
         let pk = public_from_bytes(include_bytes!("../tests/fixtures/test.pub")).unwrap();
         assert_eq!(fingerprint(&pk), "E642-F025-F841-BC9C-A792-9514-5469-408B");
-        // 2025-01-01 = gün 20089; 2200 yılından önce.
-        let t = today_days();
-        assert!((20_089..84_000).contains(&t), "{t}");
+        // Gün numarası şimdiki zamanı içeren günü verir (saniye/86400, kalan değil).
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let t = u64::from(today_days());
+        let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(t * SECONDS_PER_DAY <= after && before < (t + 1) * SECONDS_PER_DAY, "{t}");
+        assert!(t >= 20_089, "after 2025-01-01");
     }
 
     #[test]
