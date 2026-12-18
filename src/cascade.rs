@@ -706,3 +706,47 @@ pub(crate) fn verify_stream<R: Read>(mut r: R, version: u16) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn v9_body_limits() {
+        let pw = "v9-bounds-test-password";
+        let mut buf = Zeroizing::new(b"legacy v9 body".to_vec());
+        let hdr = encrypt_v9(pw, &mut buf).unwrap();
+        let file = |body: &[u8]| [&hdr[7..], body].concat();
+        let n = buf.len();
+        // Tam sınırda kabul, bir bayt fazlası "çok büyük".
+        assert_eq!(&decrypt_v9(&file(&buf)[..], pw, n).unwrap()[..], b"legacy v9 body");
+        let e = decrypt_v9(&file(&buf)[..], pw, n - 1).unwrap_err().to_string();
+        assert!(e.contains("too large"), "{e}");
+        // Etiketlerden kısa gövde: panik yok, doğrulama hatası (KDF'ye bile gidilmez).
+        for len in [0, 1, OVERHEAD - 1] {
+            let e = decrypt_v9(&file(&buf[..len])[..], pw, n).unwrap_err().to_string();
+            assert!(e.contains("Decryption failed"), "len {len}: {e}");
+        }
+        // Tam OVERHEAD uzunluğunda (boş düz metin) gövde ayrıştırılır, etiket tutmaz.
+        assert!(decrypt_v9(&file(&buf[..OVERHEAD])[..], pw, n).is_err());
+    }
+
+    #[test]
+    fn largest_padded_last_chunk_fits_the_record_limit() {
+        // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
+        let mut biggest = 0;
+        for _ in 0..400 {
+            let mut c = KChunk::new();
+            c.len = KCHUNK - 1;
+            add_padding(&mut c).unwrap();
+            biggest = biggest.max(c.len);
+        }
+        assert_eq!(biggest, KCHUNK + 256 + PAD_EXTRA_MAX * PAD_BLOCK, "extra = 8 should occur in 400 tries");
+        assert!(biggest <= MAX_LAST_PLAIN && MAX_LAST_PLAIN - biggest <= 2, "{biggest} vs {MAX_LAST_PLAIN}");
+        assert_eq!(MAX_RECORD, MAX_LAST_PLAIN + OVERHEAD);
+        assert!(record_range(false).contains(&(biggest + OVERHEAD)));
+        assert!(!record_range(false).contains(&(MAX_RECORD + 1)));
+        assert!(!record_range(false).contains(&(OVERHEAD + 3)));
+        assert!(record_range(true).contains(&OVERHEAD) && !record_range(true).contains(&(KCHUNK + OVERHEAD + 1)));
+    }
+}

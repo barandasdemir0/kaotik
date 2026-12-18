@@ -785,6 +785,30 @@ mod tests {
         assert!(validate_password("TestPassword123!@#").is_err());
     }
 
+    /// Sabit test dosyaları (`tests/fixtures`) kütüphaneyle açılır. Parça numarası ve son bayrağı
+    /// AAD'ye, nonce'lara ve kaos tuzuna ayrı ayrı bağlıdır; biri bozulsa da şifreleme/çözme kendi
+    /// içinde tutarlı kalır, yalnızca eski dosyalar bunu yakalar (CI'daki compat_check'e ek olarak).
+    #[test]
+    fn test_kaotik_fixtures_open() {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(TEST_PASSWORD.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let pw = format!("{TEST_PASSWORD}|CTX:{}A1!", &hex[..16]);
+        let msg: &[u8] = include_bytes!("../tests/fixtures/msg.bin");
+        let cases: [(&[u8], &[u8]); 6] = [
+            (include_bytes!("../tests/fixtures/msg.v10.kao"), msg),
+            (include_bytes!("../tests/fixtures/empty.v10.kao"), b""),
+            (include_bytes!("../tests/fixtures/msg.v11.kao"), msg),
+            (include_bytes!("../tests/fixtures/empty.v11.kao"), b""),
+            (include_bytes!("../tests/fixtures/msg.v12.kao"), msg),
+            (include_bytes!("../tests/fixtures/empty.v12.kao"), b""),
+        ];
+        for (i, (file, want)) in cases.iter().enumerate() {
+            let mut out = Vec::new();
+            decrypt_kaotik(Cursor::new(file), &mut out, &pw).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            assert_eq!(&out[..], *want, "case {i}");
+        }
+    }
+
     #[test]
     fn test_kaotik_roundtrip() {
         let plain = b"Hello, Kaotik encryption!";
