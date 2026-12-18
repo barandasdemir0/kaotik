@@ -384,7 +384,7 @@ fn limbs_to_bytes(n: &[u32]) -> Option<Vec<u8>> {
 fn bytes_to_limbs(b: &[u8]) -> Vec<u32> {
     let mut padded = b.to_vec();
     padded.resize(LIMBS * 4, 0);
-    padded.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().expect("4"))).collect()
+    padded.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// ML-KEM-1024 şifreli metnini tekdüze 1889 bayta çevirir.

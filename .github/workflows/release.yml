@@ -95,7 +95,7 @@ jobs:
           merge-multiple: true
       - name: SBOM (CycloneDX)
         run: |
-          cargo install cargo-cyclonedx --locked
+          (cd "$RUNNER_TEMP" && cargo install cargo-cyclonedx --locked) # vendored kaynak dışında kur
           cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
           python3 -c "import json;d=json.load(open('kaotik-sbom.json'));assert d['bomFormat']=='CycloneDX';print(len(d['components']),'components')"
       - name: Checksums (not signed, not published)
@@ -121,7 +121,7 @@ jobs:
           merge-multiple: true
       - name: SBOM (CycloneDX)
         run: |
-          cargo install cargo-cyclonedx --locked
+          (cd "$RUNNER_TEMP" && cargo install cargo-cyclonedx --locked) # vendored kaynak dışında kur
           cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
           mv kaotik-sbom.json "dist/kaotik-${REL}-sbom.cdx.json"
       - name: Checksums

@@ -467,7 +467,7 @@ fn wrap_for(pk: &HybridKemPublicKey, dek: &[u8; 32], label: &[u8], out: &mut Vec
 fn unwrap_any(sk: &HybridKemSecretKey, stanzas: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     use chacha20poly1305::aead::{AeadInOut, KeyInit};
     let bad = || Error::Crypto("Decryption failed".into());
-    for st in stanzas.chunks_exact(STANZA_LEN) {
+    for st in stanzas.as_chunks::<STANZA_LEN>().0 {
         let (ct, rest) = st.split_at(KEM_CIPHERTEXT_LEN);
         let (wrapped, tag) = rest.split_at(32);
         // Yanlış alıcıda ML-KEM örtük ret: rastgele sır → sarmayı açamaz → sonraki.
@@ -852,7 +852,7 @@ pub fn open_with<R: Read, W: Write>(
         if fi.signer.is_some() {
             let mine: Vec<[u8; 32]> =
                 keys.iter().map(|k| crate::frame::recipient_id(&k.public_key().to_bytes())).collect();
-            info.signed_for_me = Some(fi.ctx.chunks_exact(32).any(|c| mine.iter().any(|m| m[..] == *c)));
+            info.signed_for_me = Some(fi.ctx.as_chunks::<32>().0.iter().any(|c| mine.iter().any(|m| m == c)));
         }
         info.signer = fi.signer;
         return Ok(info);
@@ -888,7 +888,7 @@ fn open_legacy<R: Read, W: Write>(sk: &HybridKemSecretKey, mut r: R, w: W) -> Re
             let (_, fi) = fw.finish()?;
             if fi.signer.is_some() {
                 let me = crate::frame::recipient_id(&sk.public_key().to_bytes());
-                info.signed_for_me = Some(fi.ctx.chunks_exact(32).any(|c| c == me));
+                info.signed_for_me = Some(fi.ctx.as_chunks::<32>().0.contains(&me));
             }
             info.signer = fi.signer;
             info.meta = fi.meta;

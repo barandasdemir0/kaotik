@@ -15,7 +15,7 @@ fn main() {
     let mut out = std::io::stdout().lock();
     loop {
         gen.fill(&mut words);
-        for (d, w) in bytes.chunks_exact_mut(8).zip(&words) {
+        for (d, w) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(&words) {
             d.copy_from_slice(&w.to_le_bytes());
         }
         if out.write_all(&bytes).is_err() {

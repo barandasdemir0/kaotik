@@ -129,7 +129,7 @@ impl SeqDigest {
         use sha2::Digest;
         for part in seq.chunks(512) {
             let bytes = &mut self.buf[..part.len() * 8];
-            for (dst, v) in bytes.chunks_exact_mut(8).zip(part) {
+            for (dst, v) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(part) {
                 dst.copy_from_slice(&v.to_le_bytes());
             }
             self.layer.update(&*bytes);
@@ -540,10 +540,8 @@ fn substitute_best(data: &mut [u8], table: &[u8; 256]) {
 fn substitute_portable(data: &mut [u8], table: &[u8; 256]) {
     use subtle::{ConditionallySelectable, ConstantTimeEq};
     let mut words = Zeroizing::new([0u64; 32]);
-    for (w, c) in words.iter_mut().zip(table.chunks_exact(8)) {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(c);
-        *w = u64::from_le_bytes(a);
+    for (w, c) in words.iter_mut().zip(table.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(*c);
     }
     for b in data.iter_mut() {
         let hi = *b >> 3;
@@ -566,11 +564,10 @@ mod simd {
     /// `f`'yi `W` baytlık bloklara uygular; artığı sıfır dolgulu tamponla işler.
     #[inline(always)]
     fn blocks<const W: usize>(data: &mut [u8], mut f: impl FnMut(&mut [u8; W])) {
-        let mut it = data.chunks_exact_mut(W);
-        for c in &mut it {
-            f(c.try_into().expect("W"));
+        let (full, rest) = data.as_chunks_mut::<W>();
+        for c in full {
+            f(c);
         }
-        let rest = it.into_remainder();
         if !rest.is_empty() {
             let mut buf = [0u8; W];
             buf[..rest.len()].copy_from_slice(rest);

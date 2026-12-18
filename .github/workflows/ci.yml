@@ -101,6 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
 
   # ARM64 (NEON S-kutusu yolu ve kaotik altın vektörler) qemu altında.
@@ -123,6 +124,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: model-checking/kani-github-action@v1
-        with:
-          args: --output-format terse
+      - uses: dtolnay/rust-toolchain@stable
+      # Depo klasöründe `cargo install` vendored kaynağa (.cargo/config.toml) takılır: dışarıda kur.
+      - name: Install Kani
+        run: cd "$RUNNER_TEMP" && cargo install --locked kani-verifier && cargo kani setup
+      - run: cargo kani --output-format terse
