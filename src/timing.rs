@@ -133,15 +133,18 @@ fn timing_shamir_combine() {
     // Sabit sınıf: bir kez seçilen rastgele paylar (dudect "fixed vs random"). Tamamen sıfır
     // girdi kullanılmaz: sıfır verinin işlemcideki güç/frekans etkisi (Hertzbleed türü) koddan
     // bağımsızdır ve bazı CI işlemcilerinde ~%0,3'lük sahte fark gösterir.
+    // Sabit havuz rastgele havuzla aynı boyutta ve ayrı ayrı ayrılmış kopyalardır: iki sınıfın
+    // hazırlıkta okuduğu bellek deseni (önbellek izi) aynı olur, yalnızca içerik farklıdır.
     let fixed: Vec<Vec<u8>> = (0..3).map(|_| rand_bytes(32)).collect();
+    let fixed_pool: Vec<Vec<u8>> = (0..pool.len()).map(|j| fixed[j % 3].clone()).collect();
     let mut k = 0usize;
     let t = robust(|| welch_t(
         100_000,
         1,
         |class, s: &mut Vec<(u8, Vec<u8>)>| {
+            k = (k + 3) % (pool.len() - pool.len() % 3); // k ≡ 0 (mod 3): pay i ↔ fixed[i]
             for (i, (_, v)) in s.iter_mut().enumerate() {
-                k = (k + 1) % pool.len();
-                v.copy_from_slice(if class { &pool[k] } else { &fixed[i] });
+                v.copy_from_slice(if class { &pool[k + i] } else { &fixed_pool[k + i] });
             }
         },
         |s| {
