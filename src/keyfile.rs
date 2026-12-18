@@ -1335,6 +1335,11 @@ mod tests {
         };
         assert!(km_fmt(combine_key(&[&sh[0][..], &sh[0][..]])).contains("need 2 different shares, got 1"));
         assert!(km_fmt(combine_key(&[&sh[1][..]])).contains("need 2 different shares, got 1"));
+        // k pay toplandıktan sonra gelen pay kullanılmaz: bozuk olsa bile sonucu etkilemez.
+        let mut bad = sh[2].to_vec();
+        bad[SHARE_HDR] ^= 0x5a;
+        assert_eq!(combine_key(&[&sh[0][..], &sh[1][..], &bad[..]]).unwrap().public_card(), km.public_card());
+        assert!(combine_key(&[&bad[..], &sh[1][..]]).is_err(), "a corrupted share that is used is caught");
         for set in [[0usize, 1, 2], [2, 0, 1], [1, 1, 2]] {
             let s: Vec<&[u8]> = set.iter().map(|&i| &sh[i][..]).collect();
             assert_eq!(combine_key(&s).unwrap().public_card(), km.public_card(), "{set:?}");
