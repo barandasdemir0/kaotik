@@ -1040,6 +1040,33 @@ mod tests {
     }
 
     #[test]
+    fn public_card_parse_and_revocation_checks() {
+        let km = KeyMaterial::from_seed(Zeroizing::new([3u8; 32]), 0);
+        let card = PublicCard::parse(&km.public_card()).unwrap();
+        let v1 = PublicCard::parse(include_bytes!("../tests/fixtures/test.pub")).unwrap();
+        assert_eq!(v1.expires_days, 0);
+        let cert = km.revocation().unwrap();
+        assert_eq!(cert.len(), 37);
+        assert!(card.is_revoked_by(&cert));
+        assert!(!v1.is_revoked_by(&cert), "v1 cards have no revocation hash");
+        // Doğru gizli değerle bile başlığı bozuk sertifika iptal etmez; kısa girdi panik yapmaz.
+        for (i, x) in [(0usize, 1u8), (4, 2)] {
+            let mut c = cert.clone();
+            c[i] ^= x;
+            assert!(!card.is_revoked_by(&c), "byte {i}");
+        }
+        assert!(!card.is_revoked_by(&[&cert[..], &[0]].concat()));
+        assert!(!card.is_revoked_by(&cert[..36]));
+        for short in [&b""[..], b"KREV", b"KREV\x01"] {
+            assert!(!card.is_revoked_by(short));
+        }
+        let other = KeyMaterial::from_seed(Zeroizing::new([4u8; 32]), 0).revocation().unwrap();
+        assert!(!card.is_revoked_by(&other));
+        assert!(card.check_usable(0, &[other.clone()]).is_ok());
+        assert!(card.check_usable(0, &[other, cert]).is_err());
+    }
+
+    #[test]
     fn fingerprint_and_today_are_pinned() {
         // Sabit test kartının parmak izi (README/kılavuzdaki biçim: 8 grup × 4 onaltılık).
         let pk = public_from_bytes(include_bytes!("../tests/fixtures/test.pub")).unwrap();
