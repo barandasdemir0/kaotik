@@ -708,4 +708,44 @@ mod tests {
         let sk2 = HybridSigningKey::from_bytes(&sk.to_bytes()).unwrap();
         assert!(vk.verify(b"x", b"", &sk2.sign(b"x", b"").unwrap()));
     }
+
+    /// Sınırlar tam: boş düz metin (tam SEAL_OVERHEAD / KEM_CIPHERTEXT_LEN + SEAL_OVERHEAD) açılır,
+    /// bir bayt kısası panik değil hata verir; 255 baytlık bağlam geçerli, 256 reddedilir;
+    /// yanlış uzunluktaki imza panik değil `false`; ana tohumsuz anahtarda HQC yoktur.
+    #[test]
+    fn length_boundaries_are_exact() {
+        let key = generate_key().unwrap();
+        let e = seal(&key, b"", b"a").unwrap();
+        assert_eq!(e.len(), SEAL_OVERHEAD);
+        assert!(open(&key, &e, b"a").unwrap().is_empty());
+        for n in 0..SEAL_OVERHEAD {
+            assert!(open(&key, &e[..n], b"a").is_err());
+        }
+        let mut short = e[..SEAL_OVERHEAD - 1].to_vec();
+        short[0] = SEAL_VERSION;
+        assert!(open(&key, &short, b"a").is_err());
+
+        let sk = HybridKemSecretKey::from_master_seed(&[3u8; 32]);
+        let st = seal_to(&sk.public_key(), b"", b"b").unwrap();
+        assert_eq!(st.len(), KEM_CIPHERTEXT_LEN + SEAL_OVERHEAD);
+        assert!(open_from(&sk, &st, b"b").unwrap().is_empty());
+        for n in [0, 1, KEM_CIPHERTEXT_LEN - SEAL_OVERHEAD, KEM_CIPHERTEXT_LEN - 1, KEM_CIPHERTEXT_LEN, st.len() - 1] {
+            assert!(open_from(&sk, &st[..n], b"b").is_err(), "len {n}");
+        }
+        assert!(!HybridKemSecretKey::generate().unwrap().has_hqc());
+
+        let sg = HybridSigningKey::generate().unwrap();
+        let vk = sg.verifying_key();
+        let ctx = [9u8; 255];
+        let sig = sg.sign(b"m", &ctx).unwrap();
+        assert!(vk.verify(b"m", &ctx, &sig));
+        assert!(sg.sign(b"m", &[9u8; 256]).is_err());
+        assert!(!vk.verify(b"m", &[9u8; 256], &sig));
+        for n in [0, 10, 63, 64, SIGNATURE_LEN - 1] {
+            assert!(!vk.verify(b"m", &ctx, &sig[..n]), "sig len {n}");
+        }
+        let mut long = sig.clone();
+        long.push(0);
+        assert!(!vk.verify(b"m", &ctx, &long));
+    }
 }
