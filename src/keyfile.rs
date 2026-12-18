@@ -1463,6 +1463,169 @@ mod tests {
         secret_from_bytes(&std::fs::read(p).unwrap(), None).unwrap()
     }
 
+    /// Başlık manipülasyonu: kapsül sırası/sayısı, alıcılar arası sayı uyuşmazlığı, yük alanları.
+    #[test]
+    fn v4_header_structure_is_enforced() {
+        let (a, b) = (generate().unwrap(), generate().unwrap());
+        let data = b"header structure".to_vec();
+        let mut one = Vec::new();
+        seal_with(&[b.public_key()], SealOptions::default(), &data[..], &mut one).unwrap();
+        // Başa sahte kapsül: b'nin kapsülü 1. sırada ama "1 alıcı" diyor → reddedilir.
+        let mut fake = vec![0u8; V4_STANZA];
+        crate::crypto::random_bytes(&mut fake).unwrap();
+        let shifted = [&fake[..], &one[..]].concat();
+        assert!(open_full(&b, &shifted[..], Vec::new()).is_err());
+        assert!(open_part(&b, &shifted[..]).is_err());
+        // İki alıcılı dosyada a ve b farklı sayılar görürse (a: 2, b'nin kapsülü 1'den alınmış) hata.
+        let mut two = Vec::new();
+        seal_with(&[a.public_key(), b.public_key()], SealOptions::default(), &data[..], &mut two).unwrap();
+        let mixed = [&two[..V4_STANZA], &one[..V4_STANZA], &two[2 * V4_STANZA..]].concat();
+        assert!(open_with(&[&a, &b], &[], &mixed[..], Vec::new()).is_err());
+        // Yük alanları: her geçersiz alan tek başına reddedilir.
+        let pk = a.public_key();
+        let try_payload = |p: [u8; V4_PAYLOAD]| {
+            let mut st = Vec::new();
+            v4_stanza(&pk, &p, &mut st, None).unwrap();
+            v4_try(&a, &st).is_some()
+        };
+        let mut good = [0u8; V4_PAYLOAD];
+        good[0] = KIND_KEY;
+        good[2] = 1;
+        assert!(try_payload(good));
+        for (i, v) in [(0, 3u8), (3, 1), (4, 1), (1, 0x04), (2, 0)] {
+            let mut p = good;
+            if (i, v) == (1, 0x04) {
+                p[1] = 0x04; // 1025 alıcı > MAX_RECIPIENTS
+                p[2] = 1;
+            } else {
+                p[i] = v;
+            }
+            assert!(!try_payload(p), "key payload field {i}={v}");
+        }
+        let mut share = [0u8; V4_PAYLOAD];
+        share[0] = KIND_SHARE;
+        share[2] = 3;
+        share[3] = 2;
+        share[4] = 1;
+        assert!(try_payload(share));
+        for (i, v) in [(3, 1u8), (3, 4), (4, 0)] {
+            let mut p = share;
+            p[i] = v;
+            assert!(!try_payload(p), "share payload field {i}={v}");
+        }
+    }
+
+    /// Etiketsiz dosyanın 5. baytı 1–3 olabilir (eski sürüm numarası gibi): ilk 4 bayt "KPQF"
+    /// değilse yine v4 olarak açılmalı ve rekey edilebilmeli.
+    #[test]
+    fn v4_with_version_like_fifth_byte_opens() {
+        let (a, b) = (generate().unwrap(), generate().unwrap());
+        let data = b"fifth byte".to_vec();
+        let ct = loop {
+            let mut ct = Vec::new();
+            seal_with(&[a.public_key()], SealOptions::default(), &data[..], &mut ct).unwrap();
+            if (1..=3).contains(&ct[4]) {
+                break ct;
+            }
+        };
+        let mut pt = Vec::new();
+        open_full(&a, &ct[..], &mut pt).unwrap();
+        assert_eq!(pt, data);
+        let mut re = Vec::new();
+        rekey(&a, &[b.public_key()], &ct[..], &mut re).unwrap();
+        let mut pt = Vec::new();
+        open_full(&b, &re[..], &mut pt).unwrap();
+        assert_eq!(pt, data);
+    }
+
+    #[test]
+    fn recipient_limits_and_threshold_bounds() {
+        let a = generate().unwrap();
+        let pk = a.public_key();
+        assert!(seal_with(&[], SealOptions::default(), &b"x"[..], Vec::new()).is_err());
+        let many = vec![pk.clone(); MAX_RECIPIENTS + 1];
+        assert!(seal_with(&many, SealOptions::default(), &b"x"[..], Vec::new()).is_err());
+        assert!(v4_header(&many, &[0; 32], None, false).is_err());
+        let three = vec![pk.clone(); 3];
+        for k in [0u8, 1, 4] {
+            assert!(seal_with(&three, SealOptions { threshold: Some(k), ..Default::default() }, &b"x"[..], Vec::new()).is_err(), "k={k}");
+        }
+        let lots = vec![pk.clone(); 256];
+        assert!(v4_header(&lots, &[0; 32], Some(2), false).is_err());
+        assert!(seal_with(&three, SealOptions { threshold: Some(2), labeled: true, ..Default::default() }, &b"x"[..], Vec::new()).is_err());
+        // seal_to_many dolgular (PADMÉ): dolgulu seal_with ile aynı boy, dolgusuzdan büyük.
+        let data = vec![7u8; 69_001];
+        let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
+        seal_to_many(&[pk.clone()], &data[..], &mut x).unwrap();
+        seal_with(&[pk.clone()], SealOptions { pad: true, ..Default::default() }, &data[..], &mut y).unwrap();
+        seal_with(&[pk], SealOptions::default(), &data[..], &mut z).unwrap();
+        assert_eq!(x.len(), y.len());
+        assert!(z.len() < x.len());
+    }
+
+    /// Eşik parçaları: başka dosyanın parçası ya da `n`'si değiştirilmiş parça açıkça reddedilir.
+    #[test]
+    fn threshold_parts_bound_to_header_and_count() {
+        let keys: Vec<_> = (0..3).map(|_| generate().unwrap()).collect();
+        let pks: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
+        let opts = || SealOptions { threshold: Some(2), ..Default::default() };
+        let (mut ct, mut other) = (Vec::new(), Vec::new());
+        seal_with(&pks, opts(), &b"one"[..], &mut ct).unwrap();
+        seal_with(&pks, opts(), &b"two"[..], &mut other).unwrap();
+        let part = open_part(&keys[1], &ct[..]).unwrap();
+        let foreign = open_part(&keys[1], &other[..]).unwrap();
+        let msg = |r: Result<OpenInfo>| match r {
+            Err(Error::Format(m)) => m,
+            other => panic!("expected format error, got {:?}", other.map(|i| i.version)),
+        };
+        assert!(msg(open_with(&[&keys[2]], &[&foreign[..]], &ct[..], Vec::new())).contains("different file"));
+        let mut wrong_n = part.to_vec();
+        wrong_n[38] ^= 1;
+        assert!(msg(open_with(&[&keys[2]], &[&wrong_n[..]], &ct[..], Vec::new())).contains("different file"));
+        for (i, x) in [(0usize, 1u8), (4, 2)] {
+            let mut b = part.to_vec();
+            b[i] ^= x;
+            assert!(parse_part(&b).is_err(), "byte {i}");
+        }
+        assert!(parse_part(&part[..PART_LEN - 1]).is_err());
+        let mut pt = Vec::new();
+        open_with(&[&keys[2]], &[&part[..]], &ct[..], &mut pt).unwrap();
+        assert_eq!(pt, b"one");
+    }
+
+    /// Eski v1/v2 dosyalarda boyut sayacı ve flush iletimi; v3 rekey etiketli v3 kalır.
+    #[test]
+    fn legacy_counts_flush_and_v3_rekey_stays_v3() {
+        struct W(Vec<u8>, bool);
+        impl Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.1 = true;
+                Ok(())
+            }
+        }
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        let msg = std::fs::read(format!("{dir}msg.bin")).unwrap();
+        let sk = fixture_key("test.key");
+        for f in ["msg.v1.kpq", "msg.v2.kpq"] {
+            let ct = std::fs::read(format!("{dir}{f}")).unwrap();
+            let mut w = W(Vec::new(), false);
+            let info = open_full(&sk, &ct[..], &mut w).unwrap();
+            assert_eq!((info.data_len, w.0 == msg, w.1), (msg.len() as u64, true, true), "{f}");
+        }
+        let v3 = std::fs::read(format!("{dir}msg.v3.kpq")).unwrap();
+        let fresh = generate().unwrap();
+        let mut re = Vec::new();
+        rekey(&sk, &[fresh.public_key()], &v3[..], &mut re).unwrap();
+        assert_eq!(&re[..5], b"KPQF\x03");
+        let mut pt = Vec::new();
+        assert_eq!(open_full(&fresh, &re[..], &mut pt).unwrap().version, VERSION_V3);
+        assert_eq!(pt, msg);
+    }
+
     #[test]
     fn old_formats_still_open_and_rekey_to_v3() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
