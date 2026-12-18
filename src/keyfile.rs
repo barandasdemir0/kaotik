@@ -1066,6 +1066,43 @@ mod tests {
         assert!(card.check_usable(0, &[other, cert]).is_err());
     }
 
+    /// Eski sürümün ürettiği paylar açılır (pay biçimi ve açık anahtar özeti sabit kalmalı) ve
+    /// birleştirmedeki her denetim tek başına çalışır.
+    #[test]
+    fn share_fixtures_and_combine_checks() {
+        let s1: &[u8] = include_bytes!("../tests/fixtures/test3.share1");
+        let s2: &[u8] = include_bytes!("../tests/fixtures/test3.share2");
+        let pk = public_from_bytes(include_bytes!("../tests/fixtures/test3.pub")).unwrap();
+        let sk = combine_shares(&[s1, s2]).unwrap();
+        assert_eq!(sk.public_key().to_bytes(), pk.to_bytes());
+        assert_eq!(&s1[23..SHARE_HDR], &share_pk_hash(&pk)[..]);
+        // Tek pay yetmez; aynı pay iki kez de yetmez.
+        assert!(combine_shares(&[s1]).is_err());
+        assert!(combine_shares(&[s1, s1]).is_err());
+        // v2 anahtar payları (farklı uzunluk) ile karışmaz.
+        let km = KeyMaterial::from_seed(Zeroizing::new([8u8; 32]), 0);
+        let v2 = split_key(&km, 2, 3).unwrap();
+        assert_eq!(combine_key(&[&v2[0], &v2[2]]).unwrap().public_card(), km.public_card());
+        assert!(combine_key(&[s1, &v2[1]]).is_err());
+        assert!(combine_key(&[&v2[1], s1]).is_err());
+        // İkinci payın her alanı ayrı ayrı: magic, sürüm, eşik, takım, uzunluk.
+        for (i, x) in [(0usize, 1u8), (4, 2), (5, 1), (7, 1), (30, 1)] {
+            let mut b = s2.to_vec();
+            b[i] ^= x;
+            assert!(combine_shares(&[s1, &b]).is_err(), "byte {i}");
+        }
+        assert!(combine_shares(&[s1, &s2[..s2.len() - 1]]).is_err());
+        // İlk payın başlığı bozuksa da.
+        let mut b = s1.to_vec();
+        b[4] ^= 2;
+        assert!(combine_shares(&[&b, s2]).is_err());
+        // Pay verisi bozulursa sağlama yakalar.
+        let mut b = s2.to_vec();
+        let last = b.len() - 1;
+        b[last] ^= 1;
+        assert!(combine_shares(&[s1, &b]).is_err());
+    }
+
     #[test]
     fn fingerprint_and_today_are_pinned() {
         // Sabit test kartının parmak izi (README/kılavuzdaki biçim: 8 grup × 4 onaltılık).
