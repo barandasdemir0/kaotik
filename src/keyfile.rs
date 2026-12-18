@@ -1556,8 +1556,8 @@ mod tests {
         // seal_to_many dolgular (PADMÉ): dolgulu seal_with ile aynı boy, dolgusuzdan büyük.
         let data = vec![7u8; 69_001];
         let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
-        seal_to_many(&[pk.clone()], &data[..], &mut x).unwrap();
-        seal_with(&[pk.clone()], SealOptions { pad: true, ..Default::default() }, &data[..], &mut y).unwrap();
+        seal_to_many(std::slice::from_ref(&pk), &data[..], &mut x).unwrap();
+        seal_with(std::slice::from_ref(&pk), SealOptions { pad: true, ..Default::default() }, &data[..], &mut y).unwrap();
         seal_with(&[pk], SealOptions::default(), &data[..], &mut z).unwrap();
         assert_eq!(x.len(), y.len());
         assert!(z.len() < x.len());
