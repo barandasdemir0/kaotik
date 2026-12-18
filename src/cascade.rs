@@ -731,6 +731,56 @@ mod bound_tests {
         assert!(decrypt_v9(&file(&buf[..OVERHEAD])[..], pw, n).is_err());
     }
 
+    fn chunks(lens: &[usize]) -> Vec<KChunk> {
+        lens.iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let mut c = KChunk::new();
+                for (j, b) in c.buf[..n].iter_mut().enumerate() {
+                    *b = (i * 31 + j * 7) as u8;
+                }
+                c.len = n;
+                c.index = i as u64;
+                c.last = i + 1 == lens.len();
+                c
+            })
+            .collect()
+    }
+
+    /// Gruplu kaotik katman (2, 3, 4 eşit uzunluk ve eşit olmayan grup) ve toplu işleme, parça
+    /// parça işlemeyle bayt bayt aynı olmalı; katmanlar gerçekten uygulanmış olmalı.
+    #[test]
+    fn grouped_chaos_and_batches_match_single_chunks() {
+        let ctx = Ctx::new("group-test-password", [7u8; SALT_LEN], format::VERSION_KAOTIK_STEALTH).unwrap();
+        for lens in [&[3000usize, 3000][..], &[3000; 3], &[3000; 4], &[3000, 3000, 1000]] {
+            let orig = chunks(lens);
+            let mut g = chunks(lens);
+            chaos_group(&ctx, &mut g, true).unwrap();
+            for (c, o) in g.iter().zip(&orig) {
+                let mut one = o.buf[..o.len].to_vec();
+                chaotic::apply_layers(&mut one, &*ctx.chaos, &ctx.chaos_salt(o.index, o.last), false).unwrap();
+                assert_eq!(&c.buf[..c.len], &one[..], "{lens:?}");
+                assert_ne!(&c.buf[..c.len], &o.buf[..o.len]);
+            }
+            chaos_group(&ctx, &mut g, false).unwrap();
+            for (c, o) in g.iter().zip(&orig) {
+                assert_eq!(&c.buf[..c.len], &o.buf[..o.len], "{lens:?}");
+            }
+        }
+        // Toplu şifreleme = tek tek seal_chunk; toplu çözme geri alır.
+        let lens = [2000usize; 17];
+        let mut batch = chunks(&lens);
+        run_batch(&ctx, &mut batch, true).unwrap();
+        for (c, mut o) in batch.iter().zip(chunks(&lens)) {
+            seal_chunk(&ctx, &mut o, false).unwrap();
+            assert_eq!(&c.buf[..c.len], &o.buf[..o.len]);
+        }
+        run_batch(&ctx, &mut batch, false).unwrap();
+        for (c, o) in batch.iter().zip(chunks(&lens)) {
+            assert_eq!(&c.buf[..c.len], &o.buf[..o.len]);
+        }
+    }
+
     #[test]
     fn largest_padded_last_chunk_fits_the_record_limit() {
         // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
