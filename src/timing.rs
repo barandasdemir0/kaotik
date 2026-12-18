@@ -142,14 +142,19 @@ fn timing_shamir_combine() {
     // hazırlıkta okuduğu bellek deseni (önbellek izi) aynı olur, yalnızca içerik farklıdır.
     let fixed: Vec<Vec<u8>> = (0..3).map(|_| rand_bytes(32)).collect();
     let fixed_pool: Vec<Vec<u8>> = (0..pool.len()).map(|j| fixed[j % 3].clone()).collect();
+    // Hazırlık dalsızdır: sınıfa göre dallanan hazırlık, yanlış tahmin edilen dalın etkisini
+    // ölçüm penceresine taşır (GF(2⁸) testinde Xeon'da, burada AMD EPYC'de görüldü).
+    let pools = [fixed_pool, pool];
+    let n = pools[0].len() - pools[0].len() % 3;
     let mut k = 0usize;
     let t = robust(|| welch_t(
         100_000,
         1,
         |class, s: &mut Vec<(u8, Vec<u8>)>| {
-            k = (k + 3) % (pool.len() - pool.len() % 3); // k ≡ 0 (mod 3): pay i ↔ fixed[i]
+            k = (k + 3) % n; // k ≡ 0 (mod 3): pay i ↔ fixed[i]
+            let src = &std::hint::black_box(&pools)[class as usize];
             for (i, (_, v)) in s.iter_mut().enumerate() {
-                v.copy_from_slice(if class { &pool[k + i] } else { &fixed_pool[k + i] });
+                v.copy_from_slice(&src[k + i]);
             }
         },
         |s| {
