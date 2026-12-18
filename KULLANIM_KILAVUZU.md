@@ -74,6 +74,14 @@ kaotik open -i dosya.kpq -o dosya --key ben.key # YubiKey'e dokunmanız istenebi
 YubiKey'in içindeki anahtar dışarı hiç çıkmaz; `ben.key` çalınsa bile cihaz olmadan açılamaz.
 YubiKey kaybolursa açılamaz: önce `kaotik split` ile paylar halinde yedek alın.
 
+**Üç matematik ailesi:** yeni anahtarların kartı (v3) X25519 + ML-KEM-1024 + HQC-256 taşır;
+bu karta `seal` otomatik olarak v5 yazar. Eski (v2) bir anahtarınız varsa aynı tohumdan v3 kart
+üretip paylaşın: `kaotik card --key ben.key -o ben.pub`. Alıcılardan biri eski kartlıysa dosya v4
+(iki aile) olur. `kaotik info ben.pub` kartın kaç aile taşıdığını gösterir.
+
+**Parola yazmak gözlemlenebilir** (kamera, klavye sesi, yapay zekâyla el hareketi analizi).
+Parolasız akış (`keygen` + `seal`/`open`) bu riski tamamen kaldırır. Ayrıntı: GUVENLIK_MODELI.md, "Gözetleme saldırıları".
+
 ### 2.1 Şifreleme
 
 Kaotik mod (varsayılan):
@@ -92,6 +100,15 @@ Kyber modu:
 
 ```bash
 kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "mavi-kedi-yagmur-kalem-orman" --key-out benim.key
+```
+
+**Güçlü parola koruması (`--strong-kdf`):** Argon2id 2 GiB bellekle çalışır (RFC 9106 birinci
+öneri); her parola tahmini standart profilin 32 katı bellek ister. Dosya dışarıdan aynı görünür
+ve profil dosyada yazmaz; çözerken de `--strong-kdf` verin. Açılış bu makinede ~3,5 s sürer.
+
+```bash
+kaotik encrypt -i gizli.pdf -o gizli.kao --strong-kdf
+kaotik decrypt -i gizli.kao -o gizli.pdf --strong-kdf
 ```
 
 ### 2.2 Çözme

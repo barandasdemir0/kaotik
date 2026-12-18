@@ -157,7 +157,7 @@ Varsayım: saldırganın elinde güçlü, siber güvenliğe özelleşmiş yapay 
 | Yapay zekânın yapabildiği | Kaotik'teki karşılık |
 |---------------------------|----------------------|
 | Kodda açık bulmayı hızlandırmak (bu depodaki kritik parola atlatma açığı da böyle bulundu) | Aynı araçları **önce biz** kullanırız: düzenli yapay zekâ destekli denetim, fuzz (CI), haftalık `cargo audit`, Rust bellek güvenliği, özel/denetlenmemiş kodu azaltmak. |
-| İnsan alışkanlıklarını öğrenip parola tahmin etmek (PassGAN türü) | Kalıp farkındalıklı güç ölçümü (≥64 bit, `kaotik check-password`) + Argon2id (64–256 MiB): her tahmin fiziksel bellek ve zaman ister; yapay zekâ bunu ucuzlatamaz. |
+| İnsan alışkanlıklarını öğrenip parola tahmin etmek (PassGAN türü) | Kalıp farkındalıklı güç ölçümü (≥64 bit, `kaotik check-password`) + Argon2id (64 MiB; `--strong-kdf` ile 2 GiB): her tahmin fiziksel bellek ve zaman ister; yapay zekâ bunu ucuzlatamaz. |
 | Güç/zaman izlerinden derin öğrenmeyle anahtar sızdırmak (yan kanal) | Sabit zamanlı karşılaştırmalar, `ct_check`, standart sabit zamanlı kütüphaneler. Fiziksel erişimli saldırılar (güç ölçümü) kapsam dışıdır. |
 | Kriptanalizde yeni fikir üretmek | Matematik ilkellerinde (AES-256, XChaCha20, ML-KEM-1024, ML-DSA-87, SHA-2) bilinen güvenlik payı çok büyüktür; yine de **hibrit** tasarım tek bir problemin çözülmesine karşı sigortadır. Eski formatlar için `kaotik migrate` vardır. |
 
@@ -168,12 +168,40 @@ Risk, gizli anahtar dosyasının korunmasına (yedek, disk şifreleme, OS anahta
 Yapay zekâ, 2^128 / 2^256 boyutundaki anahtar uzayını aramayı hızlandıramaz; tehlike neredeyse
 her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
 
+### Gözetleme saldırıları: parolanın yazılışını izlemek
+
+2026 sonunda yayımlanan genel amaçlı yapay zekâ modellerinin, dışarıdan görünmeyen bir bardaktaki
+zarı ya da kâğıt öğütücüden geçen sayfaları el/nesne hareketlerinden doğru çıkarabildiği
+gösterildi. Aynı yetenek **parola yazan bir eli**, klavye sesini ya da ekrandaki yansımayı
+çözümlemeye de uygulanabilir. Bu, matematiği değil **parolayı** hedef alır; hiçbir şifreleme,
+gözlemlenen parolayı koruyamaz.
+
+| Önlem | Ne sağlar |
+|---|---|
+| **Parolasız kullanım:** `kaotik keygen` + `seal` / `open` | Yazılan bir sır yok; gözlemlenecek bir şey yok. Anahtar 256 bit rastgeledir. |
+| `keygen --yubikey` | Anahtar dosyası cihaz takılı olmadan açılmaz: parola gözlemlense bile tek başına yetmez. |
+| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. |
+| Eşikli açma (`seal --threshold K`) | K ayrı kişinin anahtarı gerekir: tek kişinin gözlemlenmesi yetmez. |
+
+Parola şartsa: kamerasız ve tek başına bir yerde yazın, klavyeyi kapatın (el hareketi), parolayı
+uzun ve rastgele seçin (`kaotik check-password`) ve onu bir YubiKey ile birleştirin.
+
+### Üç matematik ailesi (seal v5)
+
+Yeni anahtarların kartı (v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
+**ML-KEM-1024** (modül kafesleri, FIPS 203) ve **HQC-256** (yarı-döngüsel hata düzelten kodlar,
+FIPS 207). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
+gelecekte kafes problemlerini çözen bir kuantum algoritması ya da yapay zekâ destekli bir
+kriptanaliz bulsa bile, birbirinden tamamen farklı **kod tabanlı** problemi de çözmesi gerekir.
+Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
+
 ### Etiketsiz biçimler (dosyanın türü bile gizli)
 
 | Biçim | Dışarıdan görünen |
 |---|---|
 | Parolalı v12 (`encrypt`) | yalnızca boyut. Tuz rastgele, kayıtlar sabit uzunlukta, uzunluk alanı yok |
 | Anahtarlı v4 (`seal`) | yalnızca boyut. Elligator 2 (X25519) + Kemeleon (ML-KEM-1024), alıcı/eşik sayısı yok |
+| Anahtarlı v5 (`seal`, v3 kartlar) | yalnızca boyut. v4 + HQC-256 şifreli metinleri (rastgele görünür; dolgu bitleri rastgele) |
 | İnkâr edilebilir | yalnızca boyut. İki yarı aynı boyda; ikinci yarı gizli içerik ya da rastgele |
 | `.krep`, `.ktl`, imza, anahtar dosyaları | etiketli (bilinçli: biçimleri gereği açık bilgi taşırlar) |
 
@@ -205,8 +233,10 @@ CI'da yakalamaktır.
 
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
-- `ml-kem`, `ml-dsa`, `slh-dsa` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` sürüm adayı (rc).
-  Hibrit tasarım bu yüzden var: biri hatalıysa klasik bileşen korur.
+- `ml-kem`, `ml-dsa`, `slh-dsa`, `hqc-kem` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` ve
+  `hqc-kem` sürüm adayı (rc, sürümleri sabitlendi). Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
+- "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
+  mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
 - Başlık şifreli olsa da sunucu mesaj **boyutunu, zamanını, IP adresini ve alıcıyı** görür; bunu gizlemek
   ağ katmanı işidir (sealed sender, Tor, dolgu/sahte trafik).

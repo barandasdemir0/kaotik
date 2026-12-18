@@ -63,12 +63,23 @@ const V12_LABELS: [&[u8]; 3] = [
     b"kaotik v12 stealth cascade: aes-256-gcm",
 ];
 
+/// v12 güçlü profil (2 GiB Argon2id): ayrı etiketler, aynı dosya düzeni. Dosyada profil yazmaz.
+const V12S_LABELS: [&[u8]; 3] = [
+    b"kaotik v12 stealth cascade strong-kdf: chaos layers",
+    b"kaotik v12 stealth cascade strong-kdf: xchacha20-poly1305",
+    b"kaotik v12 stealth cascade strong-kdf: aes-256-gcm",
+];
+
 /// v12 (gizli) kayıt boyu: son olmayan her kayıt tam bu boydadır; son kayıt her zaman daha kısadır
 /// (çerçeveli düz metinde son parça < KCHUNK). Bu yüzden dosyada uzunluk alanı gerekmez.
 pub(crate) const STEALTH_RECORD: usize = KCHUNK + OVERHEAD;
 
 fn derive_keys(password: &str, salt: &[u8; SALT_LEN], labels: [&[u8]; 3]) -> Result<Keys> {
-    let master = Zeroizing::new(crypto::derive_key(password, salt, crypto::KDF_ARGON2)?);
+    let master = Zeroizing::new(if labels == V12S_LABELS {
+        crypto::derive_key_argon2_strong(password, salt)?
+    } else {
+        crypto::derive_key(password, salt, crypto::KDF_ARGON2)?
+    });
     let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(salt), &*master);
     let expand = |label: &[u8]| -> Result<Zeroizing<[u8; KEY_LEN]>> {
         let mut k = Zeroizing::new([0u8; KEY_LEN]);
@@ -213,9 +224,14 @@ struct Ctx {
 
 impl Ctx {
     fn new(password: &str, salt: [u8; SALT_LEN], version: u16) -> Result<Self> {
+        Self::with_profile(password, salt, version, false)
+    }
+
+    fn with_profile(password: &str, salt: [u8; SALT_LEN], version: u16, strong: bool) -> Result<Self> {
         use aes_gcm::aead::KeyInit as _;
         use chacha20poly1305::aead::KeyInit;
         let labels = match version {
+            format::VERSION_KAOTIK_STEALTH if strong => V12S_LABELS,
             format::VERSION_KAOTIK_STEALTH => V12_LABELS,
             format::VERSION_KAOTIK_FRAMED => V11_LABELS,
             _ => V10_LABELS,
@@ -447,6 +463,8 @@ pub(crate) enum Layout {
     /// v12 (varsayılan): dosya yalnızca `tuz || kayıtlar`. Etiket, sürüm, uzunluk alanı yok:
     /// dosyanın tamamı rastgele bayttan ayırt edilemez.
     Stealth,
+    /// v12, güçlü Argon2id profili (2 GiB). Dışarıdan [`Layout::Stealth`] ile aynıdır.
+    StealthStrong,
 }
 
 /// `opts` ile çerçevelenmiş düz metni şifreler. `None` → eski v10 (yalnızca testlerde).
@@ -475,13 +493,13 @@ fn stealth_salt() -> Result<[u8; SALT_LEN]> {
 
 fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, layout: Layout) -> Result<()> {
     let framed = layout != Layout::V10;
-    let stealth = layout == Layout::Stealth;
+    let stealth = matches!(layout, Layout::Stealth | Layout::StealthStrong);
     let (version, salt) = match layout {
         Layout::V10 => (format::VERSION_KAOTIK_STREAM, crypto::gen_salt()?),
         Layout::V11 => (format::VERSION_KAOTIK_FRAMED, crypto::gen_salt()?),
-        Layout::Stealth => (format::VERSION_KAOTIK_STEALTH, stealth_salt()?),
+        Layout::Stealth | Layout::StealthStrong => (format::VERSION_KAOTIK_STEALTH, stealth_salt()?),
     };
-    let ctx = Ctx::new(password, salt, version)?;
+    let ctx = Ctx::with_profile(password, salt, version, layout == Layout::StealthStrong)?;
     if stealth {
         w.write_all(&salt)?;
     } else {
@@ -524,12 +542,13 @@ pub(crate) fn decrypt_stealth<R: Read, W: Write>(
     mut r: R,
     w: W,
     password: &str,
+    strong: bool,
 ) -> Result<crate::frame::FrameInfo> {
     let mut salt = [0u8; SALT_LEN];
     if fill(&mut r, &mut salt)? != SALT_LEN {
         return Err(Error::Crypto("Decryption failed".into()));
     }
-    StealthProbe::new(password, salt)?.decrypt(r, w)
+    StealthProbe::with_profile(password, salt, strong)?.decrypt(r, w)
 }
 
 /// Gizli dosyada yalnızca **son** kaydı çözmeyi dener: `[start, start+len)` aralığının bu parola
@@ -540,8 +559,8 @@ pub(crate) struct StealthProbe {
 }
 
 impl StealthProbe {
-    pub(crate) fn new(password: &str, salt: [u8; SALT_LEN]) -> Result<Self> {
-        Ok(Self { ctx: Ctx::new(password, salt, format::VERSION_KAOTIK_STEALTH)? })
+    pub(crate) fn with_profile(password: &str, salt: [u8; SALT_LEN], strong: bool) -> Result<Self> {
+        Ok(Self { ctx: Ctx::with_profile(password, salt, format::VERSION_KAOTIK_STEALTH, strong)? })
     }
 
     /// `region_len`: tuz dahil bölge uzunluğu. `read_at(ofs, buf)`: bölge içi okuma.
@@ -823,12 +842,12 @@ mod bound_tests {
             Ok(())
         };
         let len = file.len() as u64;
-        assert!(StealthProbe::new(pw, salt).unwrap().last_record_ok(len, &mut read_at).unwrap());
-        assert!(!StealthProbe::new("wrong-password-123!!", salt).unwrap().last_record_ok(len, &mut read_at).unwrap());
+        assert!(StealthProbe::with_profile(pw, salt, false).unwrap().last_record_ok(len, &mut read_at).unwrap());
+        assert!(!StealthProbe::with_profile("wrong-password-123!!", salt, false).unwrap().last_record_ok(len, &mut read_at).unwrap());
         // Bölge, son kayıt etiketlerden kısa kalacak biçimde kesilirse: false (hata değil).
         let cut = (SALT_LEN + STEALTH_RECORD + OVERHEAD - 1) as u64;
-        assert!(!StealthProbe::new(pw, salt).unwrap().last_record_ok(cut, &mut read_at).unwrap());
-        assert!(!StealthProbe::new(pw, salt).unwrap().last_record_ok(5, &mut read_at).unwrap());
+        assert!(!StealthProbe::with_profile(pw, salt, false).unwrap().last_record_ok(cut, &mut read_at).unwrap());
+        assert!(!StealthProbe::with_profile(pw, salt, false).unwrap().last_record_ok(5, &mut read_at).unwrap());
     }
 
     /// Çerçeveli düz metin tam KCHUNK olunca dosya boş bir son kayıtla (yalnızca etiketler) biter;

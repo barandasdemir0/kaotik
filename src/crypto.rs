@@ -34,9 +34,33 @@ pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
 /// Argon2id; çalışma belleği (m_cost KiB, paroladan türetilmiş ara bloklar) bizim tarafımızdan
 /// ayrılır ve iş bitince **sıfırlanır** (crate'in kendi `hash_password_into`'su sıfırlamadan bırakır).
 pub(crate) fn argon2id_into(a: &argon2::Argon2<'_>, password: &[u8], salt: &[u8], out: &mut [u8]) -> Result<()> {
-    let mut blocks = zeroize::Zeroizing::new(vec![argon2::Block::default(); a.params().block_count()]);
+    // Büyük profillerde (GiB) bellek yetmezse süreç çökmesin, hata dönsün.
+    let n = a.params().block_count();
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| Error::Crypto(format!("Not enough memory for Argon2id ({} MiB)", n / 1024)))?;
+    v.resize(n, argon2::Block::default());
+    let mut blocks = zeroize::Zeroizing::new(v);
     a.hash_password_into_with_memory(password, salt, out, &mut blocks[..])
         .map_err(|e| Error::Crypto(e.to_string()))
+}
+
+/// Güçlü profil: RFC 9106 §4'ün birinci önerisi (Argon2id, 2 GiB, t = 1, p = 4). Her parola
+/// tahmini 2 GiB bellek ister; standart profilin (64 MiB) 32 katı.
+pub const STRONG_M_KIB: u32 = 2 * 1024 * 1024;
+
+/// Güçlü profille anahtar türetme ([`STRONG_M_KIB`]).
+pub fn derive_key_argon2_strong(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
+    use argon2::{Algorithm, Argon2, ParamsBuilder, Version};
+    let params = ParamsBuilder::new()
+        .m_cost(STRONG_M_KIB)
+        .t_cost(1)
+        .p_cost(4)
+        .build()
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let mut key = [0u8; KEY_LEN];
+    argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
+    Ok(key)
 }
 
 /// kdf: 0 = PBKDF2, 1 = Argon2id. Eski dosyalar için geri uyumlu.

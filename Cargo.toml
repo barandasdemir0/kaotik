@@ -43,6 +43,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 wasm-bindgen = { version = "0.2.100", optional = true }
 clap_complete = "4.5"
 clap_mangen = "0.2"
+hqc-kem = "=0.1.0-rc.3"
 
 # CLI süreç sertleştirmesi (core dump kapatma, Linux'ta PR_SET_DUMPABLE). Zaten bağımlılık ağacında.
 [target.'cfg(unix)'.dependencies]

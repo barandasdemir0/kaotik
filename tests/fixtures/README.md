@@ -10,14 +10,17 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `*.v10.kao` | kaotik v10 (parçalı kaskad) | bu sürüm |
 | `*.v11.kao` | kaotik v11 (çerçeveli, PADMÉ; `msg` `test.sigkey` ile imzalı) | bu sürüm |
 | `*.v12.kao` | kaotik v12 **etiketsiz** (rastgeleden ayırt edilemez; `msg` imzalı) | bu sürüm |
+| `msg.v12s.kao` | kaotik v12, güçlü Argon2id profili (2 GiB, `encrypt --strong-kdf`; çözerken de `--strong-kdf`) | bu sürüm |
 | `msg.deniable.kao` | inkâr edilebilir: görünen `empty.bin` (ortak parola), gizli `msg.bin` (parola `Hd7!qZ2#pM9vL4$xR8wT`) | bu sürüm |
 | `msg.v4.kpq` | `seal` v4 etiketsiz (Elligator 2 + Kemeleon), `test2`/`test`, `test.sigkey` ile imzalı | bu sürüm |
+| `msg.v5.kpq` | `seal` v5 etiketsiz, üç aile (X25519 + ML-KEM-1024 + HQC-256), `test4.v3.pub`'ye, `test.sigkey` ile imzalı | bu sürüm |
 | `msg.thr.kpq` | `seal` v4 eşikli 2/3: `test`, `test2`, `test4` | bu sürüm |
 | `msg.v1.kpq` | `seal`, tek alıcı (`test.key`) | önceki sürüm |
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |
 | `msg.v3.kpq` | `seal` v3, iki alıcı (`test2.key`, `test.key`), `test.sigkey` ile imzalı | bu sürüm |
 | `test.sigkey/.sigpub` | üçlü imza test anahtarı | bu sürüm |
-| `test4.key/.pub/.words` | v2 (tohumlu) anahtar, kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
+| `test4.key/.pub/.words` | v2 (tohumlu) anahtar, v2 kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
+| `test4.v3.pub` | aynı anahtarın v3 kartı (HQC-256 dahil; `kaotik card` / `paper-restore` çıktısı) | bu sürüm |
 | `test4.revoke.cert` | `test4` için iptal sertifikası (yanına konmaz; `--revoked` ile denenir) | bu sürüm |
 | `test3.share1/2` | 2/3 Shamir payları (3. pay bilerek yok) | bu sürüm |
 | `test.pub.cert` | `test.pub` kartının `test.sigkey` (ana anahtar) ile onayı | bu sürüm |

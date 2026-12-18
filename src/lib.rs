@@ -156,6 +156,20 @@ pub fn encrypt_kaotik_with<R: Read, W: Write>(
     cascade::encrypt_stream(reader, writer, password, Some(opts), cascade::Layout::Stealth)
 }
 
+/// [`encrypt_kaotik_with`], **güçlü** Argon2id profiliyle: 2 GiB bellek, t = 1, p = 4 (RFC 9106
+/// §4 birinci öneri). Her parola tahmini standart profilin (64 MiB) 32 katı bellek ister. Dosya
+/// düzeni v12 ile aynıdır ve profil dosyada yazmaz: dışarıdan ayırt edilemez; çözücü önce standart,
+/// sonra güçlü profili dener. Bellek yetmezse hata döner.
+pub fn encrypt_kaotik_strong<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    password: &str,
+    opts: frame::FrameOptions,
+) -> Result<()> {
+    validate_password(password)?;
+    cascade::encrypt_stream(reader, writer, password, Some(opts), cascade::Layout::StealthStrong)
+}
+
 /// Eski etiketli v11 biçiminde yazar (yalnızca uyumluluk testleri ve `--labeled` için).
 pub fn encrypt_kaotik_labeled<R: Read, W: Write>(
     reader: R,
@@ -174,9 +188,28 @@ pub fn decrypt_kaotik<R: Read, W: Write>(reader: R, writer: W, password: &str) -
 
 /// Kaotik mod dosyasını çözer; v11'de çerçeve bilgisini (imza doğrulanmış, üst bilgi) döndürür.
 pub fn decrypt_kaotik_full<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    password: &str,
+) -> Result<Option<frame::FrameInfo>> {
+    decrypt_kaotik_profile(reader, writer, password, false)
+}
+
+/// [`decrypt_kaotik_full`], v12 dosyası [`encrypt_kaotik_strong`] ile yazıldıysa. Profil dosyada
+/// yazmaz; parolayla birlikte bilinmesi gerekir. Etiketli eski biçimlerde bayrağın etkisi yoktur.
+pub fn decrypt_kaotik_full_strong<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    password: &str,
+) -> Result<Option<frame::FrameInfo>> {
+    decrypt_kaotik_profile(reader, writer, password, true)
+}
+
+fn decrypt_kaotik_profile<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     password: &str,
+    strong: bool,
 ) -> Result<Option<frame::FrameInfo>> {
     let start = Instant::now();
     let result = (|| {
@@ -194,7 +227,7 @@ pub fn decrypt_kaotik_full<R: Read, W: Write>(
         }
         if got < 4 || &head[..4] != format::MAGIC {
             let r = std::io::Cursor::new(&head[..got]).chain(&mut reader);
-            return cascade::decrypt_stealth(r, &mut writer, password).map(Some);
+            return cascade::decrypt_stealth(r, &mut writer, password, strong).map(Some);
         }
         if got < 7 {
             return Err(Error::Format("Truncated header".into()));
@@ -256,9 +289,27 @@ fn read_at<R: Read + std::io::Seek>(r: &mut R, ofs: u64, buf: &mut [u8]) -> Resu
 /// Hangi düzenin geçerli olduğu, yalnızca adayın **son kaydı** doğrulanarak seçilir: hiçbir düz
 /// metin, kimliği doğrulanmadan yazılmaz.
 pub fn decrypt_kaotik_seekable<R: Read + std::io::Seek, W: Write>(
+    r: R,
+    w: W,
+    password: &str,
+) -> Result<Option<frame::FrameInfo>> {
+    decrypt_seekable_profile(r, w, password, false)
+}
+
+/// [`decrypt_kaotik_seekable`], güçlü profille yazılmış ([`encrypt_kaotik_strong`]) v12 dosyalar için.
+pub fn decrypt_kaotik_seekable_strong<R: Read + std::io::Seek, W: Write>(
+    r: R,
+    w: W,
+    password: &str,
+) -> Result<Option<frame::FrameInfo>> {
+    decrypt_seekable_profile(r, w, password, true)
+}
+
+fn decrypt_seekable_profile<R: Read + std::io::Seek, W: Write>(
     mut r: R,
     mut w: W,
     password: &str,
+    strong: bool,
 ) -> Result<Option<frame::FrameInfo>> {
     use std::io::SeekFrom;
     let start_pos = r.stream_position()?;
@@ -270,7 +321,7 @@ pub fn decrypt_kaotik_seekable<R: Read + std::io::Seek, W: Write>(
         r.seek(SeekFrom::Start(start_pos))?;
         &head == format::MAGIC
     } {
-        return decrypt_kaotik_full(r, w, password);
+        return decrypt_kaotik_profile(r, w, password, strong);
     }
     let start = Instant::now();
     let result = (|| {
@@ -281,25 +332,29 @@ pub fn decrypt_kaotik_seekable<R: Read + std::io::Seek, W: Write>(
         if total < salt_len {
             return Err(bad());
         }
-        read_at(&mut r, start_pos, &mut salt)?;
-        let p0 = cascade::StealthProbe::new(password, salt)?;
-        // 1) Tek parça dosya.
-        if p0.last_record_ok(total, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
-            r.seek(SeekFrom::Start(start_pos + salt_len))?;
-            return p0.decrypt((&mut r).take(total - salt_len), &mut w);
-        }
-        // 2) İnkâr edilebilir dosya: iki eşit yarı.
-        if total % 2 == 0 && total / 2 >= salt_len + cascade::OVERHEAD as u64 {
-            let half = total / 2;
-            if p0.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
+        // Profil dosyada yazmaz: çağıran bilir (parola gibi). Kendiliğinden güçlü profil denenmez:
+        // her yanlış parolada 2 GiB ayırmak küçük cihazlarda süreci öldürebilir.
+        {
+            read_at(&mut r, start_pos, &mut salt)?;
+            let p0 = cascade::StealthProbe::with_profile(password, salt, strong)?;
+            // 1) Tek parça dosya.
+            if p0.last_record_ok(total, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
                 r.seek(SeekFrom::Start(start_pos + salt_len))?;
-                return p0.decrypt((&mut r).take(half - salt_len), &mut w);
+                return p0.decrypt((&mut r).take(total - salt_len), &mut w);
             }
-            read_at(&mut r, start_pos + half, &mut salt)?;
-            let p1 = cascade::StealthProbe::new(password, salt)?;
-            if p1.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + half + o, b))? {
-                r.seek(SeekFrom::Start(start_pos + half + salt_len))?;
-                return p1.decrypt((&mut r).take(half - salt_len), &mut w);
+            // 2) İnkâr edilebilir dosya: iki eşit yarı.
+            if total % 2 == 0 && total / 2 >= salt_len + cascade::OVERHEAD as u64 {
+                let half = total / 2;
+                if p0.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
+                    r.seek(SeekFrom::Start(start_pos + salt_len))?;
+                    return p0.decrypt((&mut r).take(half - salt_len), &mut w);
+                }
+                read_at(&mut r, start_pos + half, &mut salt)?;
+                let p1 = cascade::StealthProbe::with_profile(password, salt, strong)?;
+                if p1.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + half + o, b))? {
+                    r.seek(SeekFrom::Start(start_pos + half + salt_len))?;
+                    return p1.decrypt((&mut r).take(half - salt_len), &mut w);
+                }
             }
         }
         Err(bad())
@@ -783,6 +838,38 @@ mod tests {
         assert!(validate_password(TEST_PASSWORD).is_ok());
         assert!(validate_password("short").is_err());
         assert!(validate_password("TestPassword123!@#").is_err());
+    }
+
+    /// Güçlü Argon2id profili: aynı etiketsiz düzen, ayrı anahtarlar. Profil verilmeden açılmaz
+    /// (ve tersi); doğru profille hem akış hem konumlanabilir çözücü açar.
+    #[test]
+    fn test_strong_kdf_profile() {
+        use std::io::Cursor;
+        let data = b"strong argon2id profile".repeat(100);
+        let opts = || frame::FrameOptions { pad: true, ..Default::default() };
+        let mut strong = Vec::new();
+        encrypt_kaotik_strong(&data[..], &mut strong, TEST_PASSWORD, opts()).unwrap();
+        let mut normal = Vec::new();
+        encrypt_kaotik_with(&data[..], &mut normal, TEST_PASSWORD, opts()).unwrap();
+        assert!(!format::starts_with_known_magic(&strong));
+        assert_eq!(strong.len(), normal.len(), "same layout and size");
+        let mut out = Vec::new();
+        decrypt_kaotik_full_strong(Cursor::new(&strong), &mut out, TEST_PASSWORD).unwrap();
+        assert_eq!(out, data);
+        let mut out = Vec::new();
+        decrypt_kaotik_seekable_strong(Cursor::new(&strong), &mut out, TEST_PASSWORD).unwrap();
+        assert_eq!(out, data);
+        assert!(decrypt_kaotik_full(Cursor::new(&strong), &mut Vec::new(), TEST_PASSWORD).is_err());
+        assert!(decrypt_kaotik_seekable(Cursor::new(&strong), &mut Vec::new(), TEST_PASSWORD).is_err());
+        assert!(decrypt_kaotik_seekable_strong(Cursor::new(&normal), &mut Vec::new(), TEST_PASSWORD).is_err());
+        assert!(decrypt_kaotik_full_strong(Cursor::new(&strong), &mut Vec::new(), "Wrong-Password-For-Test-99!x").is_err());
+        // Etiketli eski biçimlerde bayrağın etkisi yok.
+        let mut out = Vec::new();
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(TEST_PASSWORD.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let pw = format!("{TEST_PASSWORD}|CTX:{}A1!", &hex[..16]);
+        decrypt_kaotik_full_strong(Cursor::new(include_bytes!("../tests/fixtures/msg.v11.kao")), &mut out, &pw).unwrap();
+        assert_eq!(out, include_bytes!("../tests/fixtures/msg.bin"));
     }
 
     /// Sabit test dosyaları (`tests/fixtures`) kütüphaneyle açılır. Parça numarası ve son bayrağı

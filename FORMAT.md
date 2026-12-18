@@ -13,7 +13,7 @@ belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve
 2. [Çerçeve katmanı (düz metin tarafı)](#2-çerçeve-katmanı)
 3. [Parolalı dosya: kaotik v12 (etiketsiz)](#3-parolalı-dosya-kaotik-v12)
 4. [İnkâr edilebilir dosya](#4-inkâr-edilebilir-dosya)
-5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4)
+5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4) ve [seal v5 (üç aile)](#5b-anahtarlı-dosya-seal-v5-üç-matematik-ailesi)
 6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika)
 7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
 8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
@@ -45,6 +45,13 @@ Maliyet biçimin parçasıdır; dosyada yazmaz.
 | `k_kaos` | `kaotik v12 stealth cascade: chaos layers` |
 | `k_xchacha` | `kaotik v12 stealth cascade: xchacha20-poly1305` |
 | `k_aes` | `kaotik v12 stealth cascade: aes-256-gcm` |
+
+**Güçlü profil** (`encrypt --strong-kdf`, `encrypt_kaotik_strong`): RFC 9106 §4'ün birinci önerisi,
+`master = Argon2id(P', salt, m = 2097152 KiB (2 GiB), t = 1, p = 4, çıktı 32, sürüm 0x13)`; etiketler
+`kaotik v12 stealth cascade strong-kdf: chaos layers` / `…: xchacha20-poly1305` / `…: aes-256-gcm`.
+Dosya düzeni (§3) aynıdır ve profil dosyada **yazmaz**: dışarıdan iki profil ayırt edilemez.
+Çözücü profili kendiliğinden denemez (her yanlış parolada 2 GiB ayırmamak için); kullanıcı çözerken
+`--strong-kdf` verir.
 
 ## 2. Çerçeve katmanı
 
@@ -201,7 +208,65 @@ AAD    = "kaotik stealth stream v1" || önek || "kaotik seal v4"
 kayıt  = XChaCha20-Poly1305(DEK, nonce, AAD, parça) || etiket
 ```
 
+## 5b. Anahtarlı dosya: seal v5 (üç matematik ailesi)
+
+Tüm alıcıların kartı v3 ise (HQC-256 açık anahtarı taşır) `seal` v5 yazar; aksi hâlde v4.
+v5 de etiketsizdir ve rastgele bayttan ayırt edilemez. Saldırganın **eliptik eğri** (X25519),
+**kafes** (ML-KEM-1024) ve **hata düzelten kod** (HQC-256, FIPS 207) problemlerinin üçünü birden
+kırması gerekir.
+
+```
+dosya     = stanza_1 || … || stanza_n || hqc_1 || … || hqc_n || akış
+stanza_i  = §5 ile aynı düzen (1974 bayt), sarma etiketi "kpqf5 wrap", yükün değer alanı maskeli
+hqc_i     = ct_q(14421) || denetim(16)                                       (14437 bayt)
+```
+
+Stanzalar v4 ile aynı yerlerde durur: okuyucu her stanza için **tek** hibrit çözme yapar ve
+önce `"kpqf4 wrap"`, sonra `"kpqf5 wrap"` sarmasını dener. v5 eşleşirse `n` stanzadan sonra
+`n` HQC girdisi okunur; kendi sırasındaki (`i`) girdi kullanılır. Eski (v4) okuyucu v5 dosyada
+hiçbir stanzayı açamaz.
+
+`derive(sır, etiket, bağlam) = HKDF-SHA512(salt = SUITE, IKM = sır).Expand(info = u32 BE |etiket| || etiket || bağlam, 32)`.
+
+**Kapsülleme** (alıcı başına):
+1. §5'teki gizli hibrit kapsülleme: `ct_h = temsilci || kemeleon`, hibrit sır `ss_h`.
+2. `(ct_q, ss_q) = HQC-256.Encaps(pk_q)`; `m` (32) ve tuz (16) rastgele.
+3. `ct_q = u(7205) || v(7200) || tuz(16)`. `u` 57637 bittir; son baytının üst 3 biti
+   (`0xE0`) **rastgele** doldurulur (çözücü HQC çözmesinden önce sıfırlar).
+4. Üç aileli sır (`ct_q'` = dolgu bitleri sıfırlanmış `ct_q`):
+
+```
+ss3   = derive(ss_h || ss_q, "kaotik-kem3/x25519+mlkem1024+hqc256",
+               SHA-512(∀ x ∈ [ct_h, ct_q', pk_q]: u32 BE |x| || x))
+maske = derive(ss3, "kpqf5 mask", ct_h)          → yükün değer alanı (32 bayt) ⊕ maske
+sarma = derive(ss_h, "kpqf5 wrap", ct_h)         → §5'teki gibi XChaCha20-Poly1305, AAD = ct_h
+denetim = XChaCha20-Poly1305(derive(ss3, "kpqf5 check", ct_h), nonce 0^24,
+                              AAD = stanza_i || ct_q, düz metin = boş) etiketi
+```
+
+Hibrit kısmı kıran (`ss_h`'yi bilen) saldırgan yalnızca alıcı sayısını ve maskeli değeri görür;
+maske `ss3`'e, yani HQC'ye de bağlıdır. HQC'yi kıran saldırgan `ss_h` olmadan bir şey öğrenmez.
+Denetim etiketi, HQC girdisinin (dolgu bitleri dâhil) ve stanzanın değiştirilmesini yakalar.
+
+**Eşik parçası (v5)**: `"KPRT" || 2 || SHA-256("kaotik-v5-header" || tüm stanzalar || tüm HQC girdileri)
+|| u16 BE n || k || x || pay(32)`. v4 ve v5 parçaları karıştırılamaz.
+
+**Akış**: §5 ile aynı, yalnızca son AAD bileşeni `"kaotik seal v5"`.
+
+**HQC anahtarı**: v2 ana tohumdan `HKDF-SHA512(salt = "kaotik-kem-seed-v1", IKM = tohum).Expand("hqc-256", 32)`
+→ `HQC-256.KeyGen_deterministic`. X25519 ve ML-KEM tohumları değişmez (aynı kimlik, aynı parmak izi
+temeli); v1 (tohumsuz) anahtarların HQC bileşeni yoktur.
+
+> `hqc-kem` (RustCrypto) henüz sürüm adayıdır (`0.1.0-rc.3`) ve sürümü sabitlenmiştir. HQC
+> bağımsız denetimden geçmemiş olsa bile v5 en az v4 kadar güçlüdür: `ss3` hibrit sırrı da içerir.
+
 ## 6. Açık anahtar kartı ve sertifika
+
+**Kart v3** (`kaotik card`, `keygen`, `paper-restore` çıktısı):
+`"KPQP" || 3 || son_kullanma_günü(u32 BE) || iptal_özeti(32) || pk_x(32) || pk_m(1568) || pk_q(7237)`
+(8878 bayt). `pk_q` = HQC-256 açık anahtarı; son baytının üst 3 biti sıfır olmalıdır. Parmak izi
+v2 ile aynı kuralla (kartın tamamı) hesaplanır; bu yüzden aynı anahtarın v2 ve v3 kartlarının
+parmak izleri farklıdır.
 
 **Kart v2** (`<ad>.pub`, etiketli):
 `"KPQP" || 2 || son_kullanma_günü(u32 BE; 0 = süresiz) || iptal_özeti(32) || pk_x(32) || pk_m(1568)`.

@@ -92,9 +92,16 @@ enum Commands {
         /// aynı sınıftaki dosyalar aynı boyda görünür. PADMÉ'nin (~%12) yerine geçer.
         #[arg(long)]
         size_class: Option<String>,
+        /// Güçlü Argon2id profili (kaotik mod): 2 GiB bellek (RFC 9106 birinci öneri), her parola
+        /// tahmini 32 kat pahalı. Dosyada iz bırakmaz: çözerken de `--strong-kdf` verilmelidir.
+        #[arg(long)]
+        strong_kdf: bool,
     },
     /// Çöz: --input, --output, --password, --mode; kyber için --key-file
     Decrypt {
+        /// Dosya `encrypt --strong-kdf` ile yazıldıysa (2 GiB Argon2id). Profil dosyada yazmaz.
+        #[arg(long)]
+        strong_kdf: bool,
         #[arg(short, long)]
         input: String,
         #[arg(short, long)]
@@ -401,6 +408,18 @@ enum Commands {
         /// Her kartın yanında `certify` ile üretilmiş <kart>.cert olmalı; yoksa ya da geçersizse RED.
         #[arg(long)]
         trust: Vec<String>,
+    },
+    /// Gizli anahtardan açık kartı yeniden üretir. v2 (tohumlu) anahtarlar v3 kart verir: X25519 +
+    /// ML-KEM-1024 + HQC-256 (üç matematik ailesi; bu karta şifrelenen dosyalar seal v5 olur).
+    Card {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        keyring: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        #[arg(short, long)]
+        output: String,
     },
     /// İptal sertifikası üretir (<ad>.revoke). Yayınlandığında bu anahtara şifreleme durur.
     /// Önceden üretip güvenli yerde saklayın: anahtar çalınır ya da kaybolursa yayınlarsınız.
@@ -859,7 +878,13 @@ fn print_info(path: &str) -> kaotik::Result<()> {
         b"KPQP" => {
             let card_raw = std::fs::read(path)?;
             let card = kaotik::keyfile::PublicCard::parse(&card_raw)?;
-            say(&format!("public key card v{ver} (X25519 + ML-KEM-1024)"));
+            say(&format!(
+                "public key card v{ver} ({})",
+                if card.pk.has_hqc() { "X25519 + ML-KEM-1024 + HQC-256: three math families" } else { "X25519 + ML-KEM-1024" }
+            ));
+            if !card.pk.has_hqc() {
+                println!("  older card: files to it use seal v4 (two families); the owner can make a v3 card with `kaotik card`");
+            }
             print_cert_status(path, &card_raw);
             println!("  fingerprint: {}", card.fingerprint());
             println!("  words: {}", kaotik::paper::fingerprint_words(&card.fingerprint())?);
@@ -897,7 +922,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
         b"KREV" => say("revocation certificate; place it next to the public key as <name>.revoke"),
         _ => say(&format!(
             "no recognizable label ({size} bytes). Either not a Kaotik file, or a stealth Kaotik file \
-             (password v12 / sealed v4): those are deliberately indistinguishable from random bytes, so only \
+             (password v12 / sealed v4 or v5): those are deliberately indistinguishable from random bytes, so only \
              the right password (`decrypt`) or key (`open`) can tell."
         )),
     }
@@ -1474,6 +1499,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             input,
             output,
             password,
+            strong_kdf,
             mode,
             key_out,
             gps,
@@ -1491,6 +1517,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let size_class = parse_size_class(size_class.as_deref())?;
             if size_class.is_some() && mode.to_lowercase() != "kaotik" {
                 return Err(kaotik::Error::Format("--size-class works with kaotik mode (or seal)".into()));
+            }
+            if strong_kdf && mode.to_lowercase() != "kaotik" {
+                return Err(kaotik::Error::Format("--strong-kdf works with kaotik mode".into()));
             }
             let signer = match &sign_with {
                 Some(_) if mode.to_lowercase() != "kaotik" => {
@@ -1539,6 +1568,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     let (guard, f) = AtomicOutput::create(&output)?;
                     let mut w = io::BufWriter::with_capacity(1 << 20, f);
                     match mode.to_lowercase().as_str() {
+                        "kaotik" if strong_kdf => kaotik::encrypt_kaotik_strong(reader, &mut w, &ctx_pwd, frame_opts())?,
                         "kaotik" => kaotik::encrypt_kaotik_with(reader, &mut w, &ctx_pwd, frame_opts())?,
                         "aes" => encrypt_aes(reader, &mut w, &ctx_pwd)?,
                         "kyber" => {
@@ -1562,6 +1592,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let result = (|| -> kaotik::Result<()> {
                 let mut tmp_out = Vec::new();
                 match mode.to_lowercase().as_str() {
+                    "kaotik" if strong_kdf => kaotik::encrypt_kaotik_strong(&mut input_reader, &mut tmp_out, &ctx_pwd, frame_opts())?,
                     "kaotik" => kaotik::encrypt_kaotik_with(&mut input_reader, &mut tmp_out, &ctx_pwd, frame_opts())?,
                     "aes" => encrypt_aes(&mut input_reader, &mut tmp_out, &ctx_pwd)?,
                     "kyber" => {
@@ -1615,6 +1646,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             result
         }
         Commands::Decrypt {
+            strong_kdf,
             input,
             output,
             password,
@@ -1668,7 +1700,11 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                         let mut w = io::BufWriter::with_capacity(1 << 20, out);
                         match mode.to_lowercase().as_str() {
                             "kaotik" => {
-                                let info = kaotik::decrypt_kaotik_seekable(reader, &mut w, &ctx_pwd)?;
+                                let info = if strong_kdf {
+                                    kaotik::decrypt_kaotik_seekable_strong(reader, &mut w, &ctx_pwd)?
+                                } else {
+                                    kaotik::decrypt_kaotik_seekable(reader, &mut w, &ctx_pwd)?
+                                };
                                 check_frame_sender(info.as_ref(), expected.as_ref())?;
                                 let meta = info.and_then(|i| i.meta);
                                 return guard.commit_maybe_dir(w, meta.as_deref());
@@ -1719,7 +1755,11 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
 
                 match mode.to_lowercase().as_str() {
                     "kaotik" => {
-                        let info = kaotik::decrypt_kaotik_seekable(&mut reader, &mut out_buf, &ctx_pwd)?;
+                        let info = if strong_kdf {
+                            kaotik::decrypt_kaotik_seekable_strong(&mut reader, &mut out_buf, &ctx_pwd)?
+                        } else {
+                            kaotik::decrypt_kaotik_seekable(&mut reader, &mut out_buf, &ctx_pwd)?
+                        };
                         check_frame_sender(info.as_ref(), expected.as_ref())?;
                         if info.and_then(|i| i.meta).as_deref() == Some(kaotik::archive::DIR_META) {
                             if output == "-" {
@@ -2057,6 +2097,14 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             create_new_private(&output)?.write_all(&km.to_bytes())?;
             eprintln!("Secret key: {output}");
             print_fingerprint(&kaotik::keyfile::PublicCard::parse(&km.public_card())?.fingerprint(), false)
+        }
+        Commands::Card { key, keyring, shares, output } => {
+            let km = select_key_material(key, keyring, &shares)?;
+            write_public_card(&km, &output)?;
+            if !kaotik::keyfile::PublicCard::parse(&km.public_card())?.pk.has_hqc() {
+                eprintln!("Note: this is an old (v1) key without a seed, so its card has no HQC part; make a new key for three families");
+            }
+            Ok(())
         }
         Commands::Revoke { key, keyring, shares, output } => {
             let km = select_key_material(key, keyring, &shares)?;

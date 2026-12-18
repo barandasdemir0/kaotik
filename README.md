@@ -57,7 +57,7 @@ Bu dosyayı PATH’e ekleyebilir veya tam yolu ile çağırabilirsin.
 
 ### 2. Şifreleme
 
-**Önerilen — parolasız, anahtarla:** `kaotik keygen -o ben`, `kaotik seal -i dosya -o dosya.kpq --to ben.pub`, `kaotik open -i dosya.kpq -o dosya --key ben.key` (hibrit X25519 + ML-KEM-1024, boyut sınırı yok). Ayrıntı: KULLANIM_KILAVUZU.md §2.0.
+**Önerilen — parolasız, anahtarla:** `kaotik keygen -o ben`, `kaotik seal -i dosya -o dosya.kpq --to ben.pub`, `kaotik open -i dosya.kpq -o dosya --key ben.key` (yeni anahtarlarda **üç matematik ailesi**: X25519 eğri + ML-KEM-1024 kafes + HQC-256 kod; boyut sınırı yok). Eski bir v2 anahtar için `kaotik card --key ben.key -o ben.pub` üç aileli v3 kartı üretir. Ayrıntı: KULLANIM_KILAVUZU.md §2.0.
 
 Parolalı modlar:
 
@@ -172,7 +172,9 @@ Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. P
 * **İmzalı, tekrarlanabilir sürümler** (`.github/workflows/release.yml`, `scripts/reproducible_build.sh`).
 * **Gönderen imzası** (`seal/encrypt --sign-with`, `open/decrypt --from`), **PADMÉ boyut gizleme**, **rekey**.
 * **Klasör şifreleme** (adlar ve yapı gizli), **son kullanma / iptal**, **kâğıt yedek** (27 kelime), **TPM 2.0**.
-* **Etiketsiz dosyalar**: yeni `encrypt` (v12) ve `seal` (v4) çıktıları rastgele veriden ayırt edilemez (Elligator 2 + Kemeleon); yalnızca boyut görünür.
+* **Üç matematik ailesi** (`seal` v5): alıcının kartı v3 ise dosya anahtarı X25519, ML-KEM-1024 ve HQC-256'ya (NIST FIPS 207, hata düzelten kodlar) birlikte bağlanır. Biri, hatta ikisi kırılsa bile üçüncüsü korur. Maliyet: alıcı başına ~16 KB başlık ve ~6 ms açma.
+* **Güçlü Argon2id profili** (`encrypt/decrypt --strong-kdf`): 2 GiB bellek (RFC 9106 birinci öneri); her parola tahmini 32 kat pahalı, dosyada iz bırakmaz.
+* **Etiketsiz dosyalar**: yeni `encrypt` (v12) ve `seal` (v4/v5) çıktıları rastgele veriden ayırt edilemez (Elligator 2 + Kemeleon); yalnızca boyut görünür.
 * **İnkâr edilebilir dosya** (iki parola), **eşikli şifreleme** (`seal --threshold 2`), **Reed–Solomon onarım verisi** (`--repair 5`), **zaman kilidi** (`timelock-lock --duration 24h`).
 * Parmak izi **12 kelime / QR**, klasör tarihleri korunur, ilerleme çubuğu, `completions` ve `man`.
 * **Öz test** her açılışta; **Kani** biçimsel kanıtları; Windows/macOS/Linux imzalı sürümler + SBOM + SLSA kökeni.

@@ -46,6 +46,15 @@ pub const KEM_SECRET_LEN: usize = 32 + MLKEM_SEED_LEN;
 pub const KEM_CIPHERTEXT_LEN: usize = 32 + MLKEM_CT_LEN;
 /// Gizli (rastgeleden ayırt edilemez) şifreli metin: Elligator 2 temsilcisi + Kemeleon.
 pub const STEALTH_CT_LEN: usize = 32 + crate::stealth::KEMELEON_LEN;
+/// HQC-256 (FIPS 207, kod tabanlı — üçüncü bağımsız matematik ailesi) açık anahtarı.
+pub const HQC_PUBLIC_LEN: usize = hqc_kem::hqc256::PUBLIC_KEY_SIZE;
+/// HQC-256 şifreli metni: u (7205 bayt, n = 57637 bit) || v (7200 bayt) || tuz (16 bayt).
+pub const HQC_CT_LEN: usize = hqc_kem::hqc256::CIPHERTEXT_SIZE;
+/// u'nun son baytı: üst 3 biti dolgudur (57637 = 7205·8 − 3). Gizli kipte rastgele doldurulur.
+const HQC_U_LAST: usize = 7204;
+const HQC_PAD_MASK: u8 = 0xE0;
+/// Üç aileli gizli şifreli metin: [`STEALTH_CT_LEN`] || HQC-256 (dolgu bitleri rastgele).
+pub const STEALTH3_CT_LEN: usize = STEALTH_CT_LEN + HQC_CT_LEN;
 pub const SIGN_PUBLIC_LEN: usize = 32 + MLDSA_VK_LEN;
 pub const SIGN_SECRET_LEN: usize = 32 + 32;
 pub const SIGNATURE_LEN: usize = 64 + MLDSA_SIG_LEN;
@@ -109,18 +118,25 @@ pub fn open(key: &[u8; KEY_LEN], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<
 // Hibrit KEM: X25519 + ML-KEM-1024
 // ---------------------------------------------------------------------------
 
-/// Hibrit KEM gizli anahtarı (X25519 skaler + ML-KEM-1024 tohumu). Bellekten otomatik silinir.
+/// Hibrit KEM gizli anahtarı (X25519 skaler + ML-KEM-1024 tohumu; ana tohumdan türetilmişse
+/// ayrıca HQC-256 tohumu). Bellekten otomatik silinir.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct HybridKemSecretKey {
     x25519: [u8; 32],
     mlkem_seed: [u8; MLKEM_SEED_LEN],
+    hqc_seed: Option<[u8; 32]>,
+    /// Tohumdan bir kez üretilen HQC çözme anahtarı (kendi `Drop`'unda silinir).
+    #[zeroize(skip)]
+    hqc_dk: std::sync::OnceLock<Box<hqc_kem::hqc256::DecapsulationKey>>,
 }
 
-/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır.
+/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3 kartlarda vardır;
+/// kimlik ve parmak izi ([`to_bytes`](Self::to_bytes)) onu kapsamaz.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridKemPublicKey {
     x25519: [u8; 32],
     mlkem: Vec<u8>,
+    hqc: Option<Vec<u8>>,
 }
 
 fn mlkem_dk(seed: &[u8; MLKEM_SEED_LEN]) -> ml_kem::DecapsulationKey<MlKem1024> {
@@ -132,23 +148,42 @@ impl HybridKemSecretKey {
     pub fn generate() -> Result<Self> {
         let x = random_array::<32>()?;
         let s = random_array::<MLKEM_SEED_LEN>()?;
-        Ok(Self { x25519: *x, mlkem_seed: *s })
+        Ok(Self { x25519: *x, mlkem_seed: *s, hqc_seed: None, hqc_dk: Default::default() })
     }
 
     /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). İki bileşenin
     /// tohumu HKDF-SHA512 ile bağımsız türetilir.
     pub fn from_master_seed(seed: &[u8; 32]) -> Self {
         let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-kem-seed-v1"), seed);
-        let mut sk = Self { x25519: [0; 32], mlkem_seed: [0; MLKEM_SEED_LEN] };
+        let mut sk = Self::empty();
+        let mut hqc = [0u8; 32];
         hk.expand(b"x25519", &mut sk.x25519).expect("32 <= 255*64");
         hk.expand(b"ml-kem-1024", &mut sk.mlkem_seed).expect("64 <= 255*64");
+        hk.expand(b"hqc-256", &mut hqc).expect("32 <= 255*64");
+        sk.hqc_seed = Some(hqc);
+        hqc.zeroize();
         sk
+    }
+
+    fn empty() -> Self {
+        Self { x25519: [0; 32], mlkem_seed: [0; MLKEM_SEED_LEN], hqc_seed: None, hqc_dk: Default::default() }
+    }
+
+    /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2 anahtarlar)?
+    pub fn has_hqc(&self) -> bool {
+        self.hqc_seed.is_some()
+    }
+
+    fn hqc_dk(&self) -> Option<&hqc_kem::hqc256::DecapsulationKey> {
+        let seed = self.hqc_seed.as_ref()?;
+        Some(self.hqc_dk.get_or_init(|| Box::new(hqc_kem::hqc256::generate_key_deterministic(seed).1)))
     }
 
     pub fn public_key(&self) -> HybridKemPublicKey {
         let x_pub = x25519_dalek::x25519(self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
         let ek = mlkem_dk(&self.mlkem_seed).encapsulation_key().to_bytes();
-        HybridKemPublicKey { x25519: x_pub, mlkem: ek.to_vec() }
+        let hqc = self.hqc_dk().map(|dk| dk.encapsulation_key().as_ref().to_vec());
+        HybridKemPublicKey { x25519: x_pub, mlkem: ek.to_vec(), hqc }
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -162,7 +197,7 @@ impl HybridKemSecretKey {
         if b.len() != KEM_SECRET_LEN {
             return Err(Error::Format("Invalid KEM secret key length".into()));
         }
-        let mut sk = Self { x25519: [0; 32], mlkem_seed: [0; MLKEM_SEED_LEN] };
+        let mut sk = Self::empty();
         sk.x25519.copy_from_slice(&b[..32]);
         sk.mlkem_seed.copy_from_slice(&b[32..]);
         Ok(sk)
@@ -201,6 +236,46 @@ impl HybridKemSecretKey {
         plain.extend_from_slice(&crate::stealth::kemeleon_decode(&ct[32..]));
         self.decapsulate(&plain)
     }
+
+    /// [`HybridKemPublicKey::encapsulate_stealth3`] çıktısını açar (HQC bileşeni gerekir).
+    /// HQC çözme örtük reddir: yanlış alıcıda rastgele bir sır çıkar.
+    pub fn decapsulate_stealth3(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        if ct.len() != STEALTH3_CT_LEN {
+            return Err(crypto_err());
+        }
+        let (ct_h, ct_q) = ct.split_at(STEALTH_CT_LEN);
+        let ss_h = self.decapsulate_stealth(ct_h)?;
+        self.decapsulate_hqc3(&ss_h, ct_h, ct_q)
+    }
+
+    /// İki aşamalı açma için: hibrit sır `ss_h` ([`decapsulate_stealth`](Self::decapsulate_stealth)
+    /// ile `ct_h`'den) zaten biliniyorsa HQC kısmını ekleyip üç aileli sırrı verir.
+    pub fn decapsulate_hqc3(&self, ss_h: &[u8; 32], ct_h: &[u8], ct_q: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let dk = self.hqc_dk().ok_or_else(|| Error::Format("This file needs the key's HQC part (v2 key from its seed)".into()))?;
+        if ct_q.len() != HQC_CT_LEN {
+            return Err(crypto_err());
+        }
+        let mut q = Zeroizing::new(ct_q.to_vec());
+        q[HQC_U_LAST] &= !HQC_PAD_MASK;
+        let ct = hqc_kem::hqc256::Ciphertext::try_from(&q[..]).map_err(|_| crypto_err())?;
+        let ss_q = dk.decapsulate(&ct);
+        Ok(combine3(&ss_h[..], ss_q.as_ref(), ct_h, &q, dk.encapsulation_key().as_ref()))
+    }
+}
+
+/// Üçüncü aile birleştiricisi: hibrit sır (X25519 + ML-KEM, kendi transkriptine bağlı) ile HQC
+/// sırrı, HQC şifreli metni ve açık anahtarı. Üç aileden **herhangi biri** sağlam kaldıkça çıktı
+/// rastgeledir.
+fn combine3(ss_h: &[u8], ss_q: &[u8], ct_h: &[u8], ct_q: &[u8], pk_q: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(ss_h);
+    ikm[32..].copy_from_slice(ss_q);
+    let mut h = Sha512::new();
+    for part in [ct_h, ct_q, pk_q] {
+        h.update((part.len() as u32).to_be_bytes());
+        h.update(part);
+    }
+    derive_subkey(&ikm[..], b"kaotik-kem3/x25519+mlkem1024+hqc256", &h.finalize())
 }
 
 impl HybridKemPublicKey {
@@ -222,6 +297,50 @@ impl HybridKemPublicKey {
         Ok((ct, ss))
     }
 
+    /// Üç aileli gizli kapsülleme: [`encapsulate_stealth`](Self::encapsulate_stealth) çıktısına
+    /// HQC-256 eklenir. Saldırganın X25519'u, ML-KEM'i (kafes) **ve** HQC'yi (kod) birlikte kırması
+    /// gerekir. HQC şifreli metninin dolgu bitleri rastgeledir: tamamı rastgele bayttan ayırt edilemez.
+    ///
+    /// Dönüş: `(ct_h || ct_q, hibrit sır ss_h, üç aileli sır)`. Tek başına ss_h yalnızca iki aileye
+    /// dayanır; anahtar korumak için üç aileli sır kullanılmalıdır.
+    #[allow(clippy::type_complexity)]
+    pub fn encapsulate_stealth3(&self) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
+        let pk_q = self.hqc.as_deref().ok_or_else(|| Error::Format("This key has no HQC part (old card)".into()))?;
+        let ek = hqc_kem::hqc256::EncapsulationKey::try_from(pk_q)
+            .map_err(|_| Error::Format("Invalid HQC public key".into()))?;
+        let (mut ct, ss_h) = self.encapsulate_stealth()?;
+        let m = random_array::<32>()?;
+        let salt = random_array::<16>()?;
+        let (ct_q, ss_q) =
+            ek.encapsulate_deterministic(&m[..], &salt).map_err(|_| Error::Crypto("Encryption failed".into()))?;
+        let ss = combine3(&ss_h[..], ss_q.as_ref(), &ct, ct_q.as_ref(), pk_q);
+        let start = ct.len();
+        ct.extend_from_slice(ct_q.as_ref());
+        let mut pad = [0u8; 1];
+        random_bytes(&mut pad)?;
+        ct[start + HQC_U_LAST] |= pad[0] & HQC_PAD_MASK;
+        Ok((ct, ss_h, ss))
+    }
+
+    /// HQC bileşeni var mı (v3 kart)?
+    pub fn has_hqc(&self) -> bool {
+        self.hqc.is_some()
+    }
+
+    /// HQC-256 açık anahtarı (v3 kart).
+    pub fn hqc_bytes(&self) -> Option<&[u8]> {
+        self.hqc.as_deref()
+    }
+
+    /// HQC-256 açık anahtarını ekler (uzunluk ve `s` vektörünün dolgu bitleri denetlenir).
+    pub fn with_hqc(mut self, b: &[u8]) -> Result<Self> {
+        if b.len() != HQC_PUBLIC_LEN || b[HQC_PUBLIC_LEN - 1] & HQC_PAD_MASK != 0 {
+            return Err(Error::Format("Invalid HQC public key".into()));
+        }
+        self.hqc = Some(b.to_vec());
+        Ok(self)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(KEM_PUBLIC_LEN);
         v.extend_from_slice(&self.x25519);
@@ -238,7 +357,7 @@ impl HybridKemPublicKey {
             .map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[..32]);
-        Ok(Self { x25519: x, mlkem: b[32..].to_vec() })
+        Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None })
     }
 
     /// Bu açık anahtara ortak sır kapsüller: `(ciphertext, shared_secret)`.
@@ -458,6 +577,79 @@ impl EdSignFree for ed25519_dalek::SigningKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hqc_three_family_roundtrip_and_pad_bits() {
+        let sk = HybridKemSecretKey::from_master_seed(&[7u8; 32]);
+        assert!(sk.has_hqc());
+        let pk = sk.public_key();
+        let q = pk.hqc_bytes().unwrap();
+        assert_eq!(q.len(), HQC_PUBLIC_LEN);
+        assert_eq!(q[HQC_PUBLIC_LEN - 1] & HQC_PAD_MASK, 0, "s vector pad bits");
+        // Aynı tohum → aynı HQC anahtarı; kimlik (to_bytes) HQC'yi kapsamaz.
+        assert!(HybridKemSecretKey::from_master_seed(&[7u8; 32]).public_key() == pk);
+        assert_eq!(pk.to_bytes().len(), KEM_PUBLIC_LEN);
+        let mut pad_or = 0u8;
+        let mut pad_and = 0xFFu8;
+        for _ in 0..24 {
+            let (ct, ss_h, ss) = pk.encapsulate_stealth3().unwrap();
+            assert_eq!(ct.len(), STEALTH3_CT_LEN);
+            assert_eq!(*sk.decapsulate_stealth(&ct[..STEALTH_CT_LEN]).unwrap(), *ss_h);
+            assert_eq!(*sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], &ct[STEALTH_CT_LEN..]).unwrap(), *ss);
+            pad_or |= ct[STEALTH_CT_LEN + HQC_U_LAST];
+            pad_and &= ct[STEALTH_CT_LEN + HQC_U_LAST];
+            assert_eq!(*sk.decapsulate_stealth3(&ct).unwrap(), *ss);
+            // Hibrit kısmın tek başına sırrı farklıdır (HQC sırrı karışır).
+            assert_ne!(*sk.decapsulate_stealth(&ct[..STEALTH_CT_LEN]).unwrap(), *ss);
+            // Her bölgedeki bir bit değişimi sırrı değiştirir (HQC örtük ret / bağlama).
+            for at in [0, 40, STEALTH_CT_LEN, STEALTH_CT_LEN + 7300, STEALTH3_CT_LEN - 1] {
+                let mut bad = ct.clone();
+                bad[at] ^= 1;
+                assert!(sk.decapsulate_stealth3(&bad).map_or(true, |s| *s != *ss), "flip at {at}");
+            }
+        }
+        // Dolgu bitleri gerçekten rastgele (24 örnekte hepsi 0 ya da hepsi 1 olmamalı).
+        assert_eq!(pad_or & HQC_PAD_MASK, HQC_PAD_MASK);
+        assert_eq!(pad_and & HQC_PAD_MASK, 0);
+        // Yanlış alıcı / HQC'siz anahtar / yanlış uzunluk.
+        let (ct, _, ss) = pk.encapsulate_stealth3().unwrap();
+        let other = HybridKemSecretKey::from_master_seed(&[8u8; 32]);
+        assert!(other.decapsulate_stealth3(&ct).map_or(true, |s| *s != *ss));
+        assert!(HybridKemSecretKey::generate().unwrap().decapsulate_stealth3(&ct).is_err());
+        assert!(sk.decapsulate_stealth3(&ct[1..]).is_err());
+        assert!(HybridKemSecretKey::generate().unwrap().public_key().encapsulate_stealth3().is_err());
+        assert!(HybridKemSecretKey::from_bytes(&sk.to_bytes()).unwrap().public_key().hqc_bytes().is_none());
+    }
+
+    #[test]
+    fn hqc_bytes_look_uniform() {
+        // u, v ve tuz baytlarının ortalaması ~127.5; dolgu bitleri temizlenmiş u son baytı hariç.
+        let pk = HybridKemSecretKey::from_master_seed(&[9u8; 32]).public_key();
+        let mut counts = [0u64; 256];
+        for _ in 0..8 {
+            let (ct, _, _) = pk.encapsulate_stealth3().unwrap();
+            for &b in &ct[STEALTH_CT_LEN..] {
+                counts[b as usize] += 1;
+            }
+        }
+        let total: u64 = counts.iter().sum();
+        let e = total as f64 / 256.0;
+        let chi: f64 = counts.iter().map(|&c| (c as f64 - e).powi(2) / e).sum();
+        assert!(chi < 255.0 + 6.0 * (2.0f64 * 255.0).sqrt(), "chi2 {chi}");
+    }
+
+    #[test]
+    fn hqc_public_key_validation() {
+        let pk = HybridKemSecretKey::from_master_seed(&[1u8; 32]).public_key();
+        let q = pk.hqc_bytes().unwrap().to_vec();
+        let base = HybridKemPublicKey::from_bytes(&pk.to_bytes()).unwrap();
+        assert!(!base.has_hqc());
+        assert!(base.clone().with_hqc(&q).unwrap() == pk);
+        assert!(base.clone().with_hqc(&q[1..]).is_err());
+        let mut bad = q.clone();
+        bad[HQC_PUBLIC_LEN - 1] |= 0x20;
+        assert!(base.with_hqc(&bad).is_err());
+    }
 
     #[test]
     fn seal_open_roundtrip_and_aad_binding() {
