@@ -89,7 +89,7 @@ fn timing_chaotic_sbox() {
         1,
         |class, b: &mut Vec<u8>| {
             k = (k + 1) % pool.len();
-            b.copy_from_slice(if class { &pool[k] } else { &zeros[k] });
+            b.copy_from_slice(&[&zeros, &pool][class as usize][k]);
         },
         |b| crate::chaotic::ct_substitute(std::hint::black_box(b), &table, false),
         &mut buf,
@@ -176,7 +176,7 @@ fn timing_tag_check() {
         1,
         |class, b: &mut Vec<u8>| {
             b.copy_from_slice(&sealed);
-            let i = if class { n - 1 } else { n - 16 };
+            let i = n - 16 + 15 * class as usize;
             b[i] ^= 1;
         },
         |b| {
