@@ -782,6 +782,34 @@ mod bound_tests {
     }
 
     #[test]
+    fn fill_retries_interrupts_and_reports_errors() {
+        struct Flaky(u8);
+        impl Read for Flaky {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 | 3 => {
+                        b[0] = self.0;
+                        Ok(1)
+                    }
+                    4 => Err(std::io::Error::other("disk gone")),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut buf = [0u8; 4];
+        assert!(fill(&mut Flaky(0), &mut buf).is_err(), "real errors are not swallowed");
+        let mut r = Flaky(0);
+        r.0 = 4; // sonraki okuma EOF
+        assert_eq!(fill(&mut r, &mut buf).unwrap(), 0);
+        let mut r = Flaky(0);
+        let mut two = [0u8; 2];
+        assert_eq!(fill(&mut r, &mut two).unwrap(), 2);
+        assert_eq!(two, [2, 3]);
+    }
+
+    #[test]
     fn largest_padded_last_chunk_fits_the_record_limit() {
         // Son parça en fazla KCHUNK − 1 veri taşır; dolgu 256'ya yuvarlar ve 0..=8 blok ekler.
         let mut biggest = 0;
