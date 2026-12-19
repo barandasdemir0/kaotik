@@ -450,6 +450,10 @@ fn read_len<R: Read>(r: &mut R) -> Result<Option<usize>> {
 
 /// Aynı anda okunacak parça sayısı: her çekirdeğe bir grup.
 fn batch_len(group: usize) -> usize {
+    #[cfg(test)]
+    if let Some(n) = bound_tests::BATCH_CAP.get() {
+        return n;
+    }
     crate::par::workers().max(1) * group
 }
 
@@ -730,6 +734,44 @@ pub(crate) fn verify_stream<R: Read>(mut r: R, version: u16) -> Result<()> {
 mod bound_tests {
     use super::*;
 
+    std::thread_local! {
+        /// Testlerde toplu iş boyunu küçültür: çok-toplu yollar birkaç MiB ile sınanabilsin.
+        pub(super) static BATCH_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Bir toplu işe sığmayan (birden çok tur okunan) dosyalar her biçimde bayt bayt geri dönmeli.
+    #[test]
+    fn multi_batch_files_roundtrip_in_every_layout() {
+        let pw = "multi-batch-test-pw-123!";
+        let plain: Vec<u8> = (0..2 * KCHUNK + KCHUNK / 2).map(|i| (i * 131 + i / 977) as u8).collect();
+        BATCH_CAP.set(Some(2));
+        for layout in [Layout::V10, Layout::V11, Layout::Stealth] {
+            let opts = (layout != Layout::V10).then(crate::frame::FrameOptions::default);
+            let mut file = Vec::new();
+            encrypt_stream(std::io::Cursor::new(&plain), &mut file, pw, opts, layout).unwrap();
+            let mut out = Vec::new();
+            if layout == Layout::Stealth {
+                decrypt_stealth(std::io::Cursor::new(&file), &mut out, pw, false).unwrap();
+            } else {
+                let version = if layout == Layout::V10 { format::VERSION_KAOTIK_STREAM } else { format::VERSION_KAOTIK_FRAMED };
+                decrypt_stream(std::io::Cursor::new(&file[7..]), &mut out, pw, version).unwrap();
+            }
+            assert!(out == plain, "layout {}", layout as u8);
+        }
+        BATCH_CAP.set(None);
+    }
+
+    /// Boş düz metinli v9 dosyası (gövde = yalnızca etiketler) açılır.
+    #[test]
+    fn v9_empty_plaintext_opens() {
+        let pw = "v9-empty-test-password";
+        let mut buf = Zeroizing::new(Vec::new());
+        let hdr = encrypt_v9(pw, &mut buf).unwrap();
+        assert_eq!(buf.len(), OVERHEAD);
+        let file = [&hdr[7..], &buf[..]].concat();
+        assert!(decrypt_v9(&file[..], pw, OVERHEAD).unwrap().is_empty());
+    }
+
     #[test]
     fn v9_body_limits() {
         let pw = "v9-bounds-test-password";
@@ -771,7 +813,7 @@ mod bound_tests {
     #[test]
     fn grouped_chaos_and_batches_match_single_chunks() {
         let ctx = Ctx::new("group-test-password", [7u8; SALT_LEN], format::VERSION_KAOTIK_STEALTH).unwrap();
-        for lens in [&[3000usize, 3000][..], &[3000; 3], &[3000; 4], &[3000, 3000, 1000]] {
+        for lens in [&[3000usize, 3000][..], &[3000; 3], &[3000; 4], &[3000, 1000], &[3000, 3000, 1000], &[3000, 3000, 3000, 1000]] {
             let orig = chunks(lens);
             let mut g = chunks(lens);
             chaos_group(&ctx, &mut g, true).unwrap();
@@ -862,6 +904,14 @@ mod bound_tests {
         let mut out = Vec::new();
         crate::decrypt_kaotik(std::io::Cursor::new(&file), &mut out, pw).unwrap();
         assert_eq!(&out[..], b"tam bir parca");
+        // Olasılık sınayıcısı da boş son kaydı geçerli bulur.
+        let salt: [u8; SALT_LEN] = file[..SALT_LEN].try_into().unwrap();
+        let mut read_at = |ofs: u64, buf: &mut [u8]| {
+            buf.copy_from_slice(&file[ofs as usize..ofs as usize + buf.len()]);
+            Ok(())
+        };
+        let probe = StealthProbe::with_profile(pw, salt, false).unwrap();
+        assert!(probe.last_record_ok(file.len() as u64, &mut read_at).unwrap());
         for tail in [1, OVERHEAD - 1] {
             let cut = &file[..SALT_LEN + STEALTH_RECORD + tail];
             assert!(crate::decrypt_kaotik(std::io::Cursor::new(cut), &mut Vec::new(), pw).is_err(), "tail {tail}");
@@ -917,7 +967,7 @@ mod bound_tests {
         assert_eq!(MAX_RECORD, MAX_LAST_PLAIN + OVERHEAD);
         assert!(record_range(false).contains(&(biggest + OVERHEAD)));
         assert!(!record_range(false).contains(&(MAX_RECORD + 1)));
-        assert!(!record_range(false).contains(&(OVERHEAD + 3)));
+        assert!(!record_range(false).contains(&(OVERHEAD + 3)) && record_range(false).contains(&(OVERHEAD + 4)));
         assert!(record_range(true).contains(&OVERHEAD) && !record_range(true).contains(&(KCHUNK + OVERHEAD + 1)));
     }
 }
