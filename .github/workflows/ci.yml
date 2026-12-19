@@ -42,6 +42,18 @@ jobs:
           LIBCRUX_DISABLE_SIMD256: "1"
           CARGO_TARGET_DIR: target/portable
 
+  # Kriptografik çekirdek tek başına: çevre modülleri (extras) olmadan derlenir ve sınanır. Çekirdekten
+  # çevreye tek bir başvuru eklenirse bu iş derlemede kırılır.
+  core-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --offline --lib --tests --no-default-features -- -D warnings
+      - run: cargo test --release --offline --no-default-features
+
   lint:
     runs-on: ubuntu-latest
     steps:

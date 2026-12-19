@@ -13,11 +13,26 @@ path = "src/lib.rs"
 [[bin]]
 name = "kaotik"
 path = "src/main.rs"
+required-features = ["extras"]
+
+# CLI ikilisini çalıştıran testler yalnızca çevreyle (varsayılan) derlenir.
+[[test]]
+name = "cli_tpm"
+path = "tests/cli_tpm.rs"
+required-features = ["extras"]
+
+[[test]]
+name = "cli_yubikey"
+path = "tests/cli_yubikey.rs"
+required-features = ["extras"]
 
 [features]
-default = []
-wasm = ["dep:wasm-bindgen"]   # wasm32: wasm-bindgen JS API (legacy Kyber-768 file mode excluded)
-ffi = []    # C FFI (no_mangle extern "C")
+default = ["extras"]
+# Çevre modülleri (arşiv, kart onayı, grup, QR, ratchet, onarım, timelock). Kapalıyken yalnızca
+# kriptografik çekirdek derlenir: çekirdekten çevreye başvuru kalırsa derleme kırılır.
+extras = []
+wasm = ["dep:wasm-bindgen", "extras"]   # wasm32: wasm-bindgen JS API (legacy Kyber-768 file mode excluded)
+ffi = ["extras"]    # C FFI (no_mangle extern "C")
 keyring = ["dep:keyring"]
 
 [dependencies]

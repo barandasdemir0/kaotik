@@ -3,38 +3,56 @@
 //! Modlar: **kaotik** (parola + kaotik katman + AES), **aes** (sadece AES-256-GCM, streaming),
 //! **kyber** (NIST ML-KEM Kyber-768 + parola ile korunan anahtar dosyası).
 
-pub mod archive;
+// ---------------------------------------------------------------------------
+// ÇEKİRDEK: şifreleme, anahtarlar, imza ve eski biçimlerin okuyucuları. Güvenlik iddiası yalnızca
+// bu modüllere dayanır. Çekirdek, aşağıdaki "çevre" modüllerinin hiçbirini kullanamaz: bu sınırı
+// derleyici denetler (`cargo build --lib --no-default-features` yalnızca çekirdeği derler; CI'da).
+// ---------------------------------------------------------------------------
 mod cascade;
 pub mod chaotic;
 pub mod crypto;
-pub mod date;
 pub mod entropy;
 pub mod error;
 pub mod format;
 pub mod frame;
-pub mod group;
 pub mod hashsig;
 pub mod hybrid;
 pub mod keyfile;
 pub mod keystore;
 pub mod memlock;
-mod par;
-pub mod paper;
-pub mod passhash;
-pub mod ratchet;
-pub mod selftest;
-pub mod cert;
-pub mod qr;
-pub mod repair;
-pub mod timelock;
-pub(crate) mod stealth;
-mod timing;
-pub mod shamir;
-pub mod signfile;
-pub mod stream;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nist_kyber;
+pub mod paper;
+mod par;
+pub mod passhash;
 pub mod password;
+pub mod selftest;
+pub mod shamir;
+pub mod signfile;
+pub(crate) mod stealth;
+pub mod stream;
+mod timing;
+
+// ---------------------------------------------------------------------------
+// ÇEVRE (`extras`, varsayılan açık): çekirdeğin üstüne kurulan ek özellikler. Çekirdeği kullanır,
+// çekirdek onları kullanmaz; birinde hata olsa çekirdeğin şifrelemesini değiştiremez.
+// ---------------------------------------------------------------------------
+#[cfg(feature = "extras")]
+pub mod archive;
+#[cfg(feature = "extras")]
+pub mod cert;
+#[cfg(feature = "extras")]
+pub mod date;
+#[cfg(feature = "extras")]
+pub mod group;
+#[cfg(feature = "extras")]
+pub mod qr;
+#[cfg(feature = "extras")]
+pub mod ratchet;
+#[cfg(feature = "extras")]
+pub mod repair;
+#[cfg(feature = "extras")]
+pub mod timelock;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

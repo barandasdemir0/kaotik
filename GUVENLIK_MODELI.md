@@ -41,6 +41,22 @@ Ulaşılabilecek en iyi hedef şudur:
 | Python | `bindings/python/kaotik.py` (ctypes, bağımlılık yok) |
 | Web / Node / Deno | `cargo build --target wasm32-unknown-unknown --features wasm --lib` + `wasm-bindgen` (bkz. `bindings/js/README.md`) |
 
+### Çekirdek ve çevre
+
+Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çekirdeğin üstüne kurulur.
+
+| | Modüller |
+|---|---|
+| Çekirdek | `crypto`, `entropy`, `hybrid`, `stealth`, `hashsig`, `signfile`, `frame`, `stream`, `format`, `cascade`, `chaotic`, `par`, `keyfile`, `keystore`, `paper`, `shamir`, `memlock`, `passhash`, `password`, `selftest`, eski biçim okuyucuları (`nist_kyber`) |
+| Çevre (`extras`) | `archive`, `cert`, `date`, `group`, `qr`, `ratchet`, `repair`, `timelock`; ayrıca CLI (`main`, `cli_ext`), `ffi`, `wasm` |
+
+- Sınırı **derleyici** denetler: `cargo build --lib --no-default-features` yalnızca çekirdeği derler.
+  Çekirdekten bir çevre modülüne tek bir başvuru eklenirse bu derleme kırılır. CI'daki
+  `core-only` işi çekirdeği bu hâliyle clippy'den geçirir ve tüm testlerini çalıştırır.
+- Çevre çekirdeği kullanır, çekirdek çevreyi kullanmaz: örneğin onarım (`repair`) ya da timelock
+  modülündeki bir hata, `seal` / `open` şifrelemesini değiştiremez.
+- Varsayılan derleme (`extras` açık) önceki hâliyle aynıdır; CLI ve bağlamalar değişmedi.
+
 ## Uygulama türüne göre kullanım
 
 - **Sohbet uygulaması:** Her kullanıcı bir KEM + imza anahtar çifti üretir; açık anahtarlar sunucuda
