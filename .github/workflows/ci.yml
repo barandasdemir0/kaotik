@@ -35,6 +35,12 @@ jobs:
           cargo build --release --offline --bin kaotik
           target/release/kaotik selftest
           scripts/compat_check.sh target/release/kaotik
+      - name: libcrux portable path (CPUs without AVX2) against official vectors
+        if: runner.os == 'Linux'
+        run: cargo test --release --offline --test kat
+        env:
+          LIBCRUX_DISABLE_SIMD256: "1"
+          CARGO_TARGET_DIR: target/portable
 
   lint:
     runs-on: ubuntu-latest
@@ -105,7 +111,7 @@ jobs:
       - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
 
-  # ARM64 (NEON S-kutusu yolu ve kaotik altın vektörler) qemu altında.
+  # ARM64 (NEON S-kutusu yolu, kaotik altın vektörler, libcrux NEON) qemu altında.
   arm64:
     runs-on: ubuntu-latest
     steps:
@@ -114,7 +120,10 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
-      - run: cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade
+      # libcrux ML-KEM / ML-DSA NEON yolu: resmî vektörler ve hibrit KEM / imza.
+      - run: |
+          cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade hybrid selftest
+          cargo test --release --offline --test kat --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu

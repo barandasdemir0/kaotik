@@ -6,6 +6,9 @@
 //!   (`tests/vectors/acvp.txt`, kaynak `usnistgov/ACVP-Server`).
 //! - HQC-256: HQC ekibinin 100 resmî vektörünün tamamı (`vendor/hqc-kem/kat/hqc-5.rsp`).
 //!
+//! ML-KEM ve ML-DSA için ayrıca libcrux ile RustCrypto uygulamaları rastgele girdilerde
+//! birbirine karşı sınanır (`differential`).
+//!
 //! Bir bağımlılık güncellemesi bayt düzeyinde tek bir sapma getirirse bu testler kırılır.
 #![allow(deprecated)] // ACVP genişletilmiş anahtar biçimlerini kullanır; yalnızca testte.
 
@@ -65,14 +68,10 @@ fn passed(r: &Rec) -> bool {
     }
 }
 
+/// ML-KEM-1024: Kaotik'in kullandığı libcrux uygulaması.
 mod mlkem {
     use super::*;
-    use ml_kem::{
-        Decapsulate, ExpandedKeyEncoding, KeyExport, MlKem1024, TryKeyInit,
-        array::Array,
-    };
-    type Dk = ml_kem::DecapsulationKey<MlKem1024>;
-    type Ek = ml_kem::EncapsulationKey<MlKem1024>;
+    use libcrux_ml_kem::mlkem1024 as k;
 
     #[test]
     fn keygen() {
@@ -81,9 +80,9 @@ mod mlkem {
             let mut seed = [0u8; 64];
             seed[..32].copy_from_slice(&r["d"]);
             seed[32..].copy_from_slice(&r["z"]);
-            let dk = Dk::from_seed(seed.into());
-            assert_eq!(&dk.encapsulation_key().to_bytes()[..], &r["ek"][..], "ek #{i}");
-            assert_eq!(&dk.to_expanded_bytes()[..], &r["dk"][..], "dk #{i}");
+            let kp = k::generate_key_pair(seed);
+            assert_eq!(&kp.public_key().as_slice()[..], &r["ek"][..], "ek #{i}");
+            assert_eq!(&kp.private_key().as_slice()[..], &r["dk"][..], "dk #{i}");
         }
     }
 
@@ -91,11 +90,11 @@ mod mlkem {
     fn encaps() {
         let s = acvp();
         for (i, r) in get(&s, "mlkem1024-encap", 8).iter().enumerate() {
-            let ek = Ek::new_from_slice(&r["ek"]).expect("ek");
-            let m = Array::try_from(&r["m"][..]).expect("m");
-            let (c, k) = ek.encapsulate_deterministic(&m);
-            assert_eq!(&c[..], &r["c"][..], "c #{i}");
-            assert_eq!(&k[..], &r["k"][..], "k #{i}");
+            let ek = k::MlKem1024PublicKey::try_from(&r["ek"][..]).expect("ek");
+            assert!(k::validate_public_key(&ek));
+            let (c, key) = k::encapsulate(&ek, r["m"][..].try_into().expect("m"));
+            assert_eq!(&c.as_slice()[..], &r["c"][..], "c #{i}");
+            assert_eq!(&key[..], &r["k"][..], "k #{i}");
         }
     }
 
@@ -104,9 +103,9 @@ mod mlkem {
     fn decaps() {
         let s = acvp();
         for (i, r) in get(&s, "mlkem1024-decap", 10).iter().enumerate() {
-            let dk = Dk::from_expanded_bytes(&Array::try_from(&r["dk"][..]).expect("dk")).expect("dk");
-            let c = Array::try_from(&r["c"][..]).expect("c");
-            assert_eq!(&dk.decapsulate(&c)[..], &r["k"][..], "k #{i}");
+            let dk = k::MlKem1024PrivateKey::try_from(&r["dk"][..]).expect("dk");
+            let c = k::MlKem1024Ciphertext::try_from(&r["c"][..]).expect("c");
+            assert_eq!(&k::decapsulate(&dk, &c)[..], &r["k"][..], "k #{i}");
         }
     }
 
@@ -117,34 +116,35 @@ mod mlkem {
         let recs = get(&s, "mlkem1024-ekcheck", 2);
         assert!(recs.iter().any(passed) && recs.iter().any(|r| !passed(r)));
         for (i, r) in recs.iter().enumerate() {
-            assert_eq!(Ek::new_from_slice(&r["ek"]).is_ok(), passed(r), "ek check #{i}");
+            let ok = k::MlKem1024PublicKey::try_from(&r["ek"][..]).is_ok_and(|ek| k::validate_public_key(&ek));
+            assert_eq!(ok, passed(r), "ek check #{i}");
         }
     }
 }
 
+/// ML-DSA-87: Kaotik'in kullandığı libcrux uygulaması.
 mod mldsa {
     use super::*;
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa87, Signature, VerifyingKey};
+    use libcrux_ml_dsa::ml_dsa_87 as d;
 
     #[test]
     fn keygen() {
         let s = acvp();
         for (i, r) in get(&s, "mldsa87-keygen", 4).iter().enumerate() {
-            let seed = ml_dsa::B32::try_from(&r["seed"][..]).expect("seed");
-            let sk = ExpandedSigningKey::<MlDsa87>::from_seed(&seed);
-            assert_eq!(&sk.verifying_key().encode()[..], &r["pk"][..], "pk #{i}");
-            assert_eq!(&sk.to_expanded()[..], &r["sk"][..], "sk #{i}");
+            let kp = d::generate_key_pair(r["seed"][..].try_into().expect("seed"));
+            assert_eq!(kp.verification_key.as_slice(), &r["pk"][..], "pk #{i}");
+            assert_eq!(kp.signing_key.as_slice(), &r["sk"][..], "sk #{i}");
         }
     }
 
+    /// Belirlenimci varyant (rnd = 0^32), harici saf arayüz, bağlamlı.
     #[test]
     fn sign_deterministic() {
         let s = acvp();
         for (i, r) in get(&s, "mldsa87-sign", 4).iter().enumerate() {
-            let enc = ml_dsa::ExpandedSigningKeyBytes::<MlDsa87>::try_from(&r["sk"][..]).expect("sk");
-            let sk = ExpandedSigningKey::<MlDsa87>::from_expanded(&enc);
-            let sig = sk.sign_deterministic(&r["message"], &r["context"]).expect("sign");
-            assert_eq!(&sig.encode()[..], &r["signature"][..], "sig #{i}");
+            let sk = d::MLDSA87SigningKey::new(r["sk"][..].try_into().expect("sk"));
+            let sig = d::sign(&sk, &r["message"], &r["context"], [0u8; 32]).expect("sign");
+            assert_eq!(sig.as_slice(), &r["signature"][..], "sig #{i}");
         }
     }
 
@@ -155,14 +155,68 @@ mod mldsa {
         let recs = get(&s, "mldsa87-verify", 10);
         assert!(recs.iter().any(passed) && recs.iter().any(|r| !passed(r)));
         for (i, r) in recs.iter().enumerate() {
-            let vk = VerifyingKey::<MlDsa87>::decode(
-                &EncodedVerifyingKey::<MlDsa87>::try_from(&r["pk"][..]).expect("pk"),
-            );
-            let ok = EncodedSignature::<MlDsa87>::try_from(&r["signature"][..])
-                .ok()
-                .and_then(|e| Signature::<MlDsa87>::decode(&e))
-                .is_some_and(|sig| vk.verify_with_context(&r["message"], &r["context"], &sig));
+            let vk = d::MLDSA87VerificationKey::new(r["pk"][..].try_into().expect("pk"));
+            let ok = <[u8; d::MLDSA87Signature::len()]>::try_from(&r["signature"][..])
+                .is_ok_and(|b| d::verify(&vk, &r["message"], &r["context"], &d::MLDSA87Signature::new(b)).is_ok());
             assert_eq!(ok, passed(r), "verify #{i}");
+        }
+    }
+}
+
+/// Farklı ekiplerin iki uygulaması (libcrux ve RustCrypto) rastgele girdilerde bayt bayt aynı
+/// sonucu vermeli: anahtar üretimi, kapsülleme, (bozuk metinde örtük ret dahil) açma ve imza.
+mod differential {
+    use libcrux_ml_dsa::ml_dsa_87 as d;
+    use libcrux_ml_kem::mlkem1024 as k;
+    use ml_kem::{Decapsulate, ExpandedKeyEncoding, KeyExport, MlKem1024, TryKeyInit, array::Array};
+
+    fn rnd<const N: usize>() -> [u8; N] {
+        let mut b = [0u8; N];
+        getrandom::getrandom(&mut b).expect("rng");
+        b
+    }
+
+    #[test]
+    fn mlkem_libcrux_matches_rustcrypto() {
+        for _ in 0..64 {
+            let seed = rnd::<64>();
+            let lc = k::generate_key_pair(seed);
+            let rc = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(seed.into());
+            assert_eq!(&lc.public_key().as_slice()[..], &rc.encapsulation_key().to_bytes()[..]);
+            assert_eq!(&lc.private_key().as_slice()[..], &rc.to_expanded_bytes()[..]);
+
+            let m = rnd::<32>();
+            let (c, key) = k::encapsulate(lc.public_key(), m);
+            let ek = ml_kem::EncapsulationKey::<MlKem1024>::new_from_slice(lc.public_key().as_slice()).unwrap();
+            let (c2, key2) = ek.encapsulate_deterministic(&Array::from(m));
+            assert_eq!((&c.as_slice()[..], &key[..]), (&c2[..], &key2[..]));
+
+            let mut bad = *c.as_slice();
+            bad[(m[0] as usize * 7) % bad.len()] ^= 1 << (m[1] % 8);
+            for ct in [*c.as_slice(), bad] {
+                let a = k::decapsulate(lc.private_key(), &k::MlKem1024Ciphertext::from(ct));
+                let b = rc.decapsulate(&Array::try_from(&ct[..]).unwrap());
+                assert_eq!(&a[..], &b[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn mldsa_libcrux_matches_rustcrypto() {
+        use ml_dsa::{ExpandedSigningKey, MlDsa87};
+        for i in 0..16u8 {
+            let xi = rnd::<32>();
+            let lc = d::generate_key_pair(xi);
+            let rc = ExpandedSigningKey::<MlDsa87>::from_seed(&xi.into());
+            assert_eq!(lc.verification_key.as_slice(), &rc.verifying_key().encode()[..]);
+            assert_eq!(lc.signing_key.as_slice(), &rc.to_expanded()[..]);
+            let msg = rnd::<97>();
+            let ctx = vec![i; i as usize * 16];
+            let a = d::sign(&lc.signing_key, &msg, &ctx, [0u8; 32]).unwrap();
+            let b = rc.sign_deterministic(&msg, &ctx).unwrap();
+            assert_eq!(a.as_slice(), &b.encode()[..]);
+            assert!(rc.verifying_key().verify_with_context(&msg, &ctx, &b));
+            assert!(d::verify(&lc.verification_key, &msg, &ctx, &a).is_ok());
         }
     }
 }

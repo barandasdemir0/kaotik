@@ -19,8 +19,8 @@ use crate::error::{Error, Result};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use ml_dsa::MlDsa87;
-use ml_kem::{Decapsulate, Encapsulate, KeyExport, MlKem1024, TryKeyInit};
+use libcrux_ml_dsa::ml_dsa_87 as mldsa;
+use libcrux_ml_kem::mlkem1024 as mlkem;
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -139,9 +139,27 @@ pub struct HybridKemPublicKey {
     hqc: Option<Vec<u8>>,
 }
 
-fn mlkem_dk(seed: &[u8; MLKEM_SEED_LEN]) -> ml_kem::DecapsulationKey<MlKem1024> {
-    let seed: ml_kem::Seed = (*seed).into();
-    ml_kem::DecapsulationKey::<MlKem1024>::from_seed(seed)
+/// FIPS 203 ML-KEM.KeyGen_internal(d, z): 64 baytlık tohum `d || z`. Gizli anahtar düşerken
+/// libcrux tarafından sıfırlanır.
+fn mlkem_keypair(seed: &[u8; MLKEM_SEED_LEN]) -> mlkem::MlKem1024KeyPair {
+    mlkem::generate_key_pair(*seed)
+}
+
+/// Açık anahtarı uzunluk ve FIPS 203 modulus kontrolüyle ayrıştırır.
+fn mlkem_ek(b: &[u8]) -> Result<mlkem::MlKem1024PublicKey> {
+    let ek = mlkem::MlKem1024PublicKey::try_from(b).map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
+    if !mlkem::validate_public_key(&ek) {
+        return Err(Error::Format("Invalid ML-KEM public key".into()));
+    }
+    Ok(ek)
+}
+
+/// FIPS 203 ML-KEM.Encaps: yeni 32 baytlık rastgelelikle `(ct, ss)`.
+fn mlkem_encaps(ek: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let ek = mlkem_ek(ek)?;
+    let m = random_array::<32>()?;
+    let (ct, ss) = mlkem::encapsulate(&ek, *m);
+    Ok((ct.as_slice().to_vec(), Zeroizing::new(ss)))
 }
 
 impl HybridKemSecretKey {
@@ -181,9 +199,9 @@ impl HybridKemSecretKey {
 
     pub fn public_key(&self) -> HybridKemPublicKey {
         let x_pub = x25519_dalek::x25519(self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
-        let ek = mlkem_dk(&self.mlkem_seed).encapsulation_key().to_bytes();
+        let ek = mlkem_keypair(&self.mlkem_seed).public_key().as_slice().to_vec();
         let hqc = self.hqc_dk().map(|dk| dk.encapsulation_key().as_ref().to_vec());
-        HybridKemPublicKey { x25519: x_pub, mlkem: ek.to_vec(), hqc }
+        HybridKemPublicKey { x25519: x_pub, mlkem: ek, hqc }
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -215,11 +233,11 @@ impl HybridKemSecretKey {
         if bool::from(ss_x.ct_eq(&[0u8; 32])) {
             return Err(crypto_err());
         }
-        let ss_m = mlkem_dk(&self.mlkem_seed)
-            .decapsulate_slice(ct_m)
-            .map_err(|_| crypto_err())?;
-        let pk = self.public_key();
-        Ok(combine(&ss_m[..], &ss_x[..], ct_x, &pk.x25519, ct_m, &pk.mlkem))
+        let kp = mlkem_keypair(&self.mlkem_seed);
+        let ct = mlkem::MlKem1024Ciphertext::try_from(ct_m).map_err(|_| crypto_err())?;
+        let ss_m = Zeroizing::new(mlkem::decapsulate(kp.private_key(), &ct));
+        let x_pub = x25519_dalek::x25519(self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
+        Ok(combine(&ss_m[..], &ss_x[..], ct_x, &x_pub, ct_m, kp.public_key().as_slice()))
     }
 }
 
@@ -287,9 +305,7 @@ impl HybridKemPublicKey {
         if bool::from(ss_x.ct_eq(&[0u8; 32])) {
             return Err(Error::Crypto("Invalid X25519 public key".into()));
         }
-        let ek = ml_kem::EncapsulationKey::<MlKem1024>::new_from_slice(&self.mlkem)
-            .map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
-        let (ct_m, ss_m) = ek.encapsulate();
+        let (ct_m, ss_m) = mlkem_encaps(&self.mlkem)?;
         let ss = combine(&ss_m[..], &ss_x[..], &ct_x, &self.x25519, &ct_m[..], &self.mlkem);
         let mut ct = Vec::with_capacity(STEALTH_CT_LEN);
         ct.extend_from_slice(&rep);
@@ -353,8 +369,7 @@ impl HybridKemPublicKey {
             return Err(Error::Format("Invalid KEM public key length".into()));
         }
         // ML-KEM açık anahtarını FIPS 203 modulus kontrolüyle doğrula.
-        ml_kem::EncapsulationKey::<MlKem1024>::new_from_slice(&b[32..])
-            .map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
+        mlkem_ek(&b[32..])?;
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[..32]);
         Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None })
@@ -368,9 +383,7 @@ impl HybridKemPublicKey {
         if bool::from(ss_x.ct_eq(&[0u8; 32])) {
             return Err(Error::Crypto("Invalid X25519 public key".into()));
         }
-        let ek = ml_kem::EncapsulationKey::<MlKem1024>::new_from_slice(&self.mlkem)
-            .map_err(|_| Error::Format("Invalid ML-KEM public key".into()))?;
-        let (ct_m, ss_m) = ek.encapsulate();
+        let (ct_m, ss_m) = mlkem_encaps(&self.mlkem)?;
         let ss = combine(&ss_m[..], &ss_x[..], &ct_x, &self.x25519, &ct_m[..], &self.mlkem);
         let mut ct = Vec::with_capacity(KEM_CIPHERTEXT_LEN);
         ct.extend_from_slice(&ct_x);
@@ -452,8 +465,18 @@ pub struct HybridVerifyingKey {
     mldsa: Vec<u8>,
 }
 
-fn mldsa_sk(seed: &[u8; 32]) -> ml_dsa::SigningKey<MlDsa87> {
-    ml_dsa::SigningKey::<MlDsa87>::from_seed(&(*seed).into())
+/// FIPS 204 ML-DSA.KeyGen_internal(ξ). libcrux genişletilmiş gizli anahtarı kendisi silmediği için
+/// sarmalayıcı düşerken sıfırlar.
+struct MlDsaKeys(mldsa::MLDSA87KeyPair);
+
+impl Drop for MlDsaKeys {
+    fn drop(&mut self) {
+        self.0.signing_key.as_mut_slice().zeroize();
+    }
+}
+
+fn mldsa_keys(seed: &[u8; 32]) -> MlDsaKeys {
+    MlDsaKeys(mldsa::generate_key_pair(*seed))
 }
 
 impl HybridSigningKey {
@@ -465,8 +488,8 @@ impl HybridSigningKey {
 
     pub fn verifying_key(&self) -> HybridVerifyingKey {
         let ed = ed25519_dalek::SigningKey::from_bytes(&self.ed).verifying_key().to_bytes();
-        let vk = mldsa_sk(&self.mldsa).expanded_key().verifying_key().encode();
-        HybridVerifyingKey { ed, mldsa: vk.to_vec() }
+        let vk = mldsa_keys(&self.mldsa).0.verification_key.as_slice().to_vec();
+        HybridVerifyingKey { ed, mldsa: vk }
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -494,14 +517,14 @@ impl HybridSigningKey {
         let bound = bind_message(msg, ctx);
         let ed_sig = ed25519_dalek::SigningKey::from_bytes(&self.ed).sign_prehashed_free(&bound);
         let rnd = random_array::<32>()?;
-        let ctx_hdr = [0u8, ctx.len() as u8];
-        let ml_sig = mldsa_sk(&self.mldsa)
-            .expanded_key()
-            .sign_internal(&[&ctx_hdr, ctx, &bound], &(*rnd).into())
-            .encode();
+        // FIPS 204 saf ML-DSA.Sign (bağlamlı, hedged): M' = 0 || |ctx| || ctx || bound.
+        let keys = mldsa_keys(&self.mldsa);
+        let ml_sig = mldsa::sign(&keys.0.signing_key, &bound, ctx, *rnd)
+            .map_err(|_| Error::Crypto("ML-DSA signing failed".into()))?;
+        let ml_sig = ml_sig.as_slice();
         let mut out = Vec::with_capacity(SIGNATURE_LEN);
         out.extend_from_slice(&ed_sig);
-        out.extend_from_slice(&ml_sig);
+        out.extend_from_slice(ml_sig);
         // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
         // sızdırabilir: dışarı vermeden önce doğrula.
         if !self.verifying_key().verify(msg, ctx, &out) {
@@ -543,11 +566,9 @@ impl HybridVerifyingKey {
         })()
         .is_some();
         let ml_ok = (|| {
-            let vk_enc = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(&self.mldsa[..]).ok()?;
-            let vk = ml_dsa::VerifyingKey::<MlDsa87>::decode(&vk_enc);
-            let sig_enc = ml_dsa::EncodedSignature::<MlDsa87>::try_from(&sig[64..]).ok()?;
-            let s = ml_dsa::Signature::<MlDsa87>::decode(&sig_enc)?;
-            vk.verify_with_context(&bound, ctx, &s).then_some(())
+            let vk = mldsa::MLDSA87VerificationKey::new(self.mldsa[..].try_into().ok()?);
+            let s = mldsa::MLDSA87Signature::new(sig[64..].try_into().ok()?);
+            mldsa::verify(&vk, &bound, ctx, &s).ok()
         })()
         .is_some();
         ed_ok & ml_ok

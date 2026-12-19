@@ -243,8 +243,16 @@ CI'da yakalamaktır.
 
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
-- `ml-kem`, `ml-dsa`, `slh-dsa`, `hqc-kem` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` ve
-  `hqc-kem` sürüm adayı (rc, sürümleri sabitlendi). Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
+- ML-KEM-1024 ve ML-DSA-87 Cryspen **libcrux** ile çalışır (sürüm sabit, `=0.0.13`). ML-KEM'in
+  taşınabilir ve AVX2 kodu hax/F* ile biçimsel olarak doğrulanmıştır: paniksizlik ve FIPS 203
+  spesifikasyonuyla işlevsel eşitlik. ML-DSA'da alan aritmetiği, NTT ve serileştirme doğrulanmıştır,
+  üst düzey imza algoritması henüz değil; aarch64 NEON yolu doğrulama kapsamı dışındadır. Ek sigorta
+  olarak testler libcrux'u farklı bir ekibin uygulamasıyla (RustCrypto `ml-kem` / `ml-dsa`) rastgele
+  girdilerde bayt bayt karşılaştırır; CI taşınabilir, AVX2 ve NEON yollarının üçünü de resmî
+  vektörlerle sınar. `vendor/` içinde görünen `hax-lib`, `bindgen`, `crabgrind` gibi crate'ler
+  yalnızca `cfg(hax)` / `cfg(valgrind_ct_test)` altında kullanılır; normal derlemeye girmezler.
+- `slh-dsa` ve `hqc-kem` (RustCrypto) sürüm adayıdır (rc, sürümleri sabitlendi) ve biçimsel olarak
+  doğrulanmamıştır. Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
   Hepsi resmî vektörlerle burada da sınanır (yukarıda); vektörler yanlış uygulamayı yakalar, ama
   yan kanal ya da vektörlerin kapsamadığı uç durumlar için kanıt değildir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle

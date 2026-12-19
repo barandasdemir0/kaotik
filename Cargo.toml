@@ -32,8 +32,11 @@ argon2 = { version = "0.5", features = ["zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
 clap = { version = "4.4", features = ["derive"] }
 subtle = "2.6"
-ml-kem = { version = "0.3.2", features = ["getrandom"] }
-ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+# ML-KEM-1024 ve ML-DSA-87: Cryspen libcrux. ML-KEM'in taşınabilir ve AVX2 kodu (alan aritmetiği,
+# NTT, serileştirme ve üst düzey algoritmalar) hax/F* ile biçimsel olarak doğrulanmış; ML-DSA'da
+# alan aritmetiği, NTT ve serileştirme doğrulanmış. x86-64'te AVX2, aarch64'te NEON çalışma anında seçilir.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa87"] }
 x25519-dalek = "3.0.0"
 curve25519-dalek = "5.1.0"   # Elligator 2 için kirli geçici anahtar (EIGHT_TORSION)
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
@@ -93,5 +96,8 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dev-dependencies]
+# Farklı uygulamayla çapraz sınama: libcrux çıktıları RustCrypto ml-kem / ml-dsa ile bayt bayt aynı olmalı.
+ml-kem = { version = "0.3.2", features = ["getrandom"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 # Yalnızca tests/kat.rs: resmî HQC KAT üretecinin SHAKE256 akışı (zaten bağımlılık ağacında).
 sha3 = { version = "0.11", default-features = false }

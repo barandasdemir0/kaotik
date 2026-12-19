@@ -159,22 +159,21 @@ pub fn run() -> Result<()> {
     // Kuantum sonrası ilkellerin resmî bilinen-cevapları (NIST ACVP / HQC KAT #0; tam kümeler
     // tests/kat.rs içinde). Büyük çıktılar SHA-256 özetiyle karşılaştırılır.
     {
-        use ml_kem::KeyExport;
         let mut seed = [0u8; 64];
         seed[..32].copy_from_slice(&hex("7c8871d318c2c067887104c7e51c86d10f91ce1ebbfdc1c05584468e878d1114"));
         seed[32..].copy_from_slice(&hex("ef0634e59c78932b723a17fd4053a08b61ceaa9abef3b2b16e0d4babee33a2a0"));
-        let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed(seed.into());
+        let kp = libcrux_ml_kem::mlkem1024::generate_key_pair(seed);
         check(
             "ML-KEM-1024 keygen (ACVP)",
-            Sha256::digest(dk.encapsulation_key().to_bytes())[..]
+            Sha256::digest(kp.public_key().as_slice())[..]
                 == hex("0dd1df69dfe2385da4c63d10126fac981f52e36658bdc95e1c718c6a34294fc7")[..],
         )?;
 
         let xi: [u8; 32] = hex("8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8").try_into().expect("32");
-        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&xi.into());
+        let kp = libcrux_ml_dsa::ml_dsa_87::generate_key_pair(xi);
         check(
             "ML-DSA-87 keygen (ACVP)",
-            Sha256::digest(sk.expanded_key().verifying_key().encode())[..]
+            Sha256::digest(kp.verification_key.as_slice())[..]
                 == hex("50fd0cb1bdcec5db75098c5acfd140cd0cf09ebae89b761fab699e549b81f8ef")[..],
         )?;
 
