@@ -78,6 +78,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Verify vendored sources against vendor_hashes.txt
         run: scripts/vendor_hashes.sh --check
+      # Windows ve macOS dosya sistemleri büyük/küçük harfe duyarsız: README.md ile Readme.md
+      # aynı dosyaya düşer ve cargo'nun sağlama denetimi kırılır.
+      - name: No case-insensitive path collisions in vendor/
+        run: |
+          dup=$(git ls-files vendor | tr 'A-Z' 'a-z' | sort | uniq -d)
+          if [ -n "$dup" ]; then echo "Case collision: $dup"; exit 1; fi
 
   wasm:
     runs-on: ubuntu-latest

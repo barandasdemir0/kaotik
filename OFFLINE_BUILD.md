@@ -28,6 +28,12 @@ cargo vendor vendor/
 
 Sonuç: Tüm bağımlılık kaynakları `vendor/` altında; sonrasında derleme tamamen offline yapılabilir.
 
+> **Windows / macOS:** bu dosya sistemleri büyük/küçük harfe duyarsızdır. Bir crate yalnızca harf
+> büyüklüğüyle ayrılan iki dosya taşıyorsa (`libcrux-intrinsics`: `README.md` ve `Readme.md`)
+> biri ötekinin üstüne yazılır ve cargo'nun sağlama denetimi kırılır. Fazlasını silip
+> `.cargo-checksum.json` içindeki `files` kaydından da çıkarın (derlemeye girmeyen bir belge
+> dosyasıdır). CI'daki `vendor-integrity` işi böyle bir çakışmayı yakalar.
+
 ## Adım 2: Offline derleme ayarı
 
 **.cargo/config.toml** zaten şunu kullanır:
