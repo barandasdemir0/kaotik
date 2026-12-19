@@ -641,8 +641,8 @@ mod group_tests {
 
     #[test]
     fn grouped_layers_match_single_records() {
-        // CHUNK'tan uzun (kontrol noktası sınırı) ve kısa uzunluklar.
-        for n in [1usize, 300, CHUNK + 17] {
+        // Boş, CHUNK'tan uzun (kontrol noktası sınırı) ve kısa uzunluklar.
+        for n in [0usize, 1, 300, CHUNK + 17] {
             let salts: [Vec<u8>; 3] = core::array::from_fn(|k| vec![k as u8 + 1; 41]);
             let src: [Vec<u8>; 3] = core::array::from_fn(|k| (0..n).map(|i| (i * 31 + k) as u8).collect());
             let mut want = src.clone();
@@ -663,6 +663,17 @@ mod group_tests {
         }
         let (mut x, mut y) = (vec![0u8; 3], vec![0u8; 4]);
         assert!(apply_layers_group::<2>([&mut x, &mut y], b"s", [b"a", b"b"]).is_err());
+        assert!(reverse_layers_group::<2>([&mut x, &mut y], b"s", [b"a", b"b"], 0).is_err());
+    }
+
+    /// Fisher–Yates seçimleri u32 saklanır: 4 GiB'ın bir bayt üstü reddedilmeli, tam sınır kabul.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn length_limit_is_exactly_u32() {
+        assert!(check_len(u32::MAX as usize).is_ok());
+        assert!(check_len(u32::MAX as usize + 1).is_err());
+        assert!(check_len(usize::MAX).is_err());
+        assert!(check_len(0).is_ok());
     }
 }
 
