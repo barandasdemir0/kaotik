@@ -811,6 +811,26 @@ mod tests {
         }
     }
 
+    /// Belirlenimli tampon: son 4 bayt boşa atılmaz; ret bölgesinin sınırı dahil edilmez.
+    #[test]
+    fn rand_pool_boundary_and_rejection_edge() {
+        let mut buf = vec![0u8; 16];
+        buf[12..].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        let mut pool = RandPool { buf, pos: 12 };
+        assert_eq!(pool.next_u32().unwrap(), 0xdead_beef);
+        assert_eq!(pool.pos, 16);
+
+        // zone değerinin kendisi reddedilmeli (kabul edilse sonuç 0 olur); bir sonraki değer kullanılır.
+        for n in [3u32, 7, 1000] {
+            let zone = u32::MAX - (u32::MAX % n);
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&zone.to_le_bytes());
+            buf.extend_from_slice(&(zone - 1).to_le_bytes());
+            let mut pool = RandPool { buf, pos: 0 };
+            assert_eq!(uniform_below(n, &mut pool).unwrap(), (zone - 1) % n, "n={n}");
+        }
+    }
+
     /// RFC 9380 Ek J.7 (curve25519_XMD:SHA-512_ELL2_NU_ ve _RO_) test vektörleri: u → Q.x.
     /// Kaynak: CFRG hash-to-curve deposu, poc/vectors. Değerler büyük-endian onaltılık.
     #[test]
