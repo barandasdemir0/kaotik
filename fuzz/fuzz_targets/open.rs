@@ -8,5 +8,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = kaotik::stream::open_stream(&key, b"", data, std::io::sink());
     let _ = kaotik::keystore::params_of(data);
     let _ = kaotik::verify_file(std::io::Cursor::new(data));
-    let _ = kaotik::decrypt_aes(std::io::Cursor::new(data), std::io::sink(), "x");
+    // Parolalı çözücüler (AES/kaotik) her denemede Argon2id + 120 ms alt süre çalıştırır: fuzz hızını
+    // ~10/sn'ye düşürür. Onlar `tests/mutation.rs` içindeki mutasyon testinde sınanır.
 });

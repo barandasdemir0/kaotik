@@ -28,18 +28,48 @@ Sistem aşağıdaki konuda mutlak iddia yapmaz:
 
 ## 3. Kriptografik Mimarinin Özeti
 
-### 3.1 Kaotik Mod
+### 3.1 Kaotik Mod (v10: parçalı, bağımsız anahtarlı kaskad)
 
-Akış:
+```text
+parola ──Argon2id(salt)──► ana anahtar ──HKDF-SHA512──┬─► k_kaos    ─► 8 kaotik katman
+                                                      ├─► k_xchacha ─► XChaCha20-Poly1305
+                                                      └─► k_aes     ─► AES-256-GCM
+düz metin ─► rastgele dolgu ─► kaotik ─► XChaCha20-Poly1305 ─► AES-256-GCM
+```
 
-1. Paroladan anahtar türetme (Argon2id veya geri uyum için PBKDF2)
-2. 8 katman integer kaotik dönüşüm:
-   - XOR akışı
-   - Permütasyon
-   - S-box substitüsyonu
-3. AES-256-GCM ile kimlik doğrulamalı şifreleme
+* Her katmanın anahtarı ayrı HKDF etiketiyle türetilir; anahtarlar birbirinden bağımsızdır. Bir katmanı
+  (hatta ikisini) kırmak kalan katmanın anahtarı hakkında bilgi vermez: **gizlilik için üçü de kırılmalıdır.**
+  Biri tamamen farklı tasarım (ARX: ChaCha), biri SPN (AES), biri kaotik dinamik: ortak bir zayıflık paylaşmazlar.
+* Parola tahmini her yoldan Argon2id'den geçer. (v5'te kaotik katman parolayla **doğrudan, hızlı SHA-256 ile**
+  anahtarlanıyordu: AES kırılsaydı parola kaotik katman üzerinden Argon2id atlanarak denenebilirdi. v9 bunu kapatır.)
+* Başlığın tamamı (sürüm, salt, KDF, iki nonce) iki AEAD'de de AAD'dir; iki bağımsız etiket (Poly1305, GHASH).
+* v9 yalnızca Argon2id kabul eder (başlıkla zayıf KDF'ye düşürme yok). v2–v5 dosyaları okunur.
+* **v10**: aynı kaskad 1 MiB'lık parçalara uygulanır. Her parçanın kaotik tuzu ve iki AEAD'nin AAD'si
+  parça numarasını ve son-parça bayrağını içerir (kesme/ekleme/sıra değişikliği reddedilir). Parçalar
+  bağımsız olduğundan tüm çekirdeklerde işlenir; boyut sınırı yoktur, bellek sabittir. Dolgu son parçanın
+  içindedir. Nonce'lar parça numarasından türetilir: anahtarlar dosya başına yeni olduğundan tekrar imkânsızdır.
+* S-box sabit zamanlıdır (tablo gizli dizinle okunmaz).
 
-Not: Kaotik katman tek başına güvenlik varsayımı değildir. Asıl bütünlük/doğrulama temeli AEAD katmanıdır.
+8 kaotik katmanın her biri: HKDF-SHA256 anahtar akışı XOR → anahtara bağlı Fisher–Yates permütasyonu
+(n! olasılık) → anahtara bağlı S-box (256! ≈ 2^1684 olasılık). Bu sayılar etkileyicidir ama **güvenlik sınırı
+anahtardır (2^256)**: olası permütasyonların hepsi anahtardan seçildiği için saldırganın aradığı alan anahtar
+uzayını aşamaz. 2^256 zaten fiziksel olarak tüketilemez.
+
+Not: Kaotik katman bilimsel literatürde analiz edilmiş bir şifre değildir; bu yüzden tek başına güvenlik varsayımı
+yapılmaz. Kaskad tasarımı tam da bunun için vardır: kaotik katman zayıf çıksa bile XChaCha20 ve AES korur;
+onlar kırılsa kaotik katman ayakta kalan son duvardır.
+
+#### π, altın oran ve asal sayılar hakkında
+
+Bu sabitler zaten kullanılıyor — ama **gizli** olarak değil, "kolumda bir şey yok" (nothing-up-my-sleeve)
+sabitleri olarak: kaotik parametre karıştırmada π'nin onaltılık basamakları (`0x243f6a8885a308d3…`, π = 3.243F6A88…),
+`0x9e3779b97f4a7c15` = 2^64/φ (altın oran), SHA-256'nın tüm sabitleri ilk 64 asalın küp/karekökleri.
+Bunlar tasarımcının gizli bir arka kapı saklamadığını gösterir.
+
+"Her seferinde bilinmeyen bir π basamağı" güvenlik eklemez: π'nin istenen basamağı herkesçe hesaplanabilir
+(BBP formülü), dolayısıyla gizli olan tek şey "hangi basamak" seçimidir — yani yine anahtar. Gizlilik
+sabitlerden değil, yalnızca anahtardan gelir (Kerckhoffs ilkesi); bu yüzden kaotik katman π yerine
+256 bit rastgele görünen bağımsız anahtarla beslenir.
 
 ### 3.2 AES Modu
 
@@ -92,7 +122,7 @@ Uygulanan temel test sınıfları:
 
 1. Bağımsız üçüncü taraf güvenlik denetimi henüz tamamlanmamıştır.
 2. Geniş kapsamlı benchmark raporları geliştirme aşamasındadır.
-3. Tauri arayüzü iskelet olarak eklidir; ürün seviyesi UX sertleştirmesi planlanmaktadır.
+3. Grafik arayüz yoktur; kütüphane, CLI ve bağlamalar (C/Python/WASM) üzerinden kullanılır.
 
 ## 9. Sonuç
 

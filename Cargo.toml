@@ -13,11 +13,26 @@ path = "src/lib.rs"
 [[bin]]
 name = "kaotik"
 path = "src/main.rs"
+required-features = ["extras"]
+
+# CLI ikilisini çalıştıran testler yalnızca çevreyle (varsayılan) derlenir.
+[[test]]
+name = "cli_tpm"
+path = "tests/cli_tpm.rs"
+required-features = ["extras"]
+
+[[test]]
+name = "cli_yubikey"
+path = "tests/cli_yubikey.rs"
+required-features = ["extras"]
 
 [features]
-default = []
-wasm = ["dep:wasm-bindgen"]   # wasm32: wasm-bindgen JS API (legacy Kyber-768 file mode excluded)
-ffi = []    # C FFI (no_mangle extern "C")
+default = ["extras"]
+# Çevre modülleri (arşiv, kart onayı, grup, QR, ratchet, onarım, timelock). Kapalıyken yalnızca
+# kriptografik çekirdek derlenir: çekirdekten çevreye başvuru kalırsa derleme kırılır.
+extras = []
+wasm = ["dep:wasm-bindgen", "extras"]   # wasm32: wasm-bindgen JS API (legacy Kyber-768 file mode excluded)
+ffi = ["extras"]    # C FFI (no_mangle extern "C")
 keyring = ["dep:keyring"]
 
 [dependencies]
@@ -26,18 +41,58 @@ aes-gcm = "0.10"
 sha2 = "0.10"
 pbkdf2 = "0.12"
 hkdf = "0.12"
-argon2 = "0.5"
+hmac = "0.12"
+# zeroize: Argon2id çalışma belleği (64+ MiB, paroladan türetilmiş ara değerler) kullanım sonrası sıfırlanır.
+argon2 = { version = "0.5", features = ["zeroize"] }
 zeroize = { version = "1.7", features = ["derive"] }
 clap = { version = "4.4", features = ["derive"] }
 subtle = "2.6"
-ml-kem = { version = "0.3.2", features = ["getrandom"] }
-ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+# ML-KEM-1024 ve ML-DSA-87: Cryspen libcrux. ML-KEM'in taşınabilir ve AVX2 kodu (alan aritmetiği,
+# NTT, serileştirme ve üst düzey algoritmalar) hax/F* ile biçimsel olarak doğrulanmış; ML-DSA'da
+# alan aritmetiği, NTT ve serileştirme doğrulanmış. x86-64'te AVX2, aarch64'te NEON çalışma anında seçilir.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa87"] }
 x25519-dalek = "3.0.0"
+curve25519-dalek = "5.1.0"   # Elligator 2 için kirli geçici anahtar (EIGHT_TORSION)
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 chacha20poly1305 = "0.11.0"
 slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"], optional = true }
 wasm-bindgen = { version = "0.2.100", optional = true }
+clap_complete = "4.5"
+clap_mangen = "0.2"
+hqc-kem = "=0.1.0-rc.3"
+
+# CLI süreç sertleştirmesi (core dump kapatma, Linux'ta PR_SET_DUMPABLE). Zaten bağımlılık ağacında.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Kernel",
+] }
+
+# En yüksek performans: tüm crate'ler arası satır içi açma (fat LTO) ve tek kod üretim birimi.
+# panic = "abort" BİLEREK yok: C FFI panikleri yakalayıp hata koduna çevirir (catch_unwind).
+# CPU'ya özel komutlar (AES-NI, PCLMULQDQ, AVX2, SHA-NI) crate'lerde çalışma anında algılanır;
+# böylece tek ikili dosya her x86-64 makinede güvenle çalışır ve destekleyende hızlanır.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
+# Bağımlılıkların jenerik kodu (ör. SLH-DSA) bizim crate'imizde örneklenir: opt-level 0'da
+# tek bir SLH-DSA imzası dakikalar sürer. 1 yeterli, derleme süresini fazla uzatmaz.
+[profile.dev]
+opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
@@ -50,3 +105,14 @@ pqcrypto-traits = "0.3.5"
 getrandom = { version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[lints.rust]
+# Kani kanıtları `#[cfg(kani)]` altındadır (cargo kani).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dev-dependencies]
+# Farklı uygulamayla çapraz sınama: libcrux çıktıları RustCrypto ml-kem / ml-dsa ile bayt bayt aynı olmalı.
+ml-kem = { version = "0.3.2", features = ["getrandom"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+# Yalnızca tests/kat.rs: resmî HQC KAT üretecinin SHAKE256 akışı (zaten bağımlılık ağacında).
+sha3 = { version = "0.11", default-features = false }

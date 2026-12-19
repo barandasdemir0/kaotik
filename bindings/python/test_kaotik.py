@@ -15,6 +15,6 @@ s = kaotik.sign(ssk, b"m", b"ctx")
 assert kaotik.verify(spk, b"m", s, b"ctx") and not kaotik.verify(spk, b"x", s, b"ctx")
 h = kaotik.hash_password("parola")
 assert kaotik.verify_password("parola", h) and not kaotik.verify_password("yanlis", h)
-pw = "GucluParola16!xyz"
+pw = "kX9#vL2qT!m8Rz4$wP7n"
 assert kaotik.decrypt_with_password(kaotik.encrypt_with_password(b"dosya", pw), pw) == b"dosya"
 print("python binding OK")

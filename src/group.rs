@@ -168,7 +168,7 @@ impl GroupReceiver {
         }
         let gl = u32::from_be_bytes(raw[1..5].try_into().expect("4")) as usize;
         let base = 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN;
-        if raw.len() < base || (raw.len() - base) % 36 != 0 || (raw.len() - base) / 36 > MAX_CACHED {
+        if raw.len() < base || !(raw.len() - base).is_multiple_of(36) || (raw.len() - base) / 36 > MAX_CACHED {
             return Err(err());
         }
         let mut r = Self::from_distribution(&raw[..base])?;

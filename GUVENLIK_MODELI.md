@@ -40,7 +40,22 @@ Ulaşılabilecek en iyi hedef şudur:
 | C / C++ / Go (cgo) / Swift / Kotlin-Java (JNI) / C# (P/Invoke) | `cargo build --release --features ffi` → `libkaotik.{so,dylib,a}` / `kaotik.dll` + `include/kaotik.h` |
 | Python | `bindings/python/kaotik.py` (ctypes, bağımlılık yok) |
 | Web / Node / Deno | `cargo build --target wasm32-unknown-unknown --features wasm --lib` + `wasm-bindgen` (bkz. `bindings/js/README.md`) |
-| Masaüstü | Tauri uygulamasında yeni `pq` modu (XChaCha20 + Argon2id, sınırsız boyut) |
+
+### Çekirdek ve çevre
+
+Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çekirdeğin üstüne kurulur.
+
+| | Modüller |
+|---|---|
+| Çekirdek | `crypto`, `entropy`, `hybrid`, `stealth`, `hashsig`, `signfile`, `frame`, `stream`, `format`, `cascade`, `chaotic`, `par`, `keyfile`, `keystore`, `paper`, `shamir`, `memlock`, `passhash`, `password`, `selftest`, eski biçim okuyucuları (`nist_kyber`) |
+| Çevre (`extras`) | `archive`, `cert`, `date`, `group`, `qr`, `ratchet`, `repair`, `timelock`; ayrıca CLI (`main`, `cli_ext`), `ffi`, `wasm` |
+
+- Sınırı **derleyici** denetler: `cargo build --lib --no-default-features` yalnızca çekirdeği derler.
+  Çekirdekten bir çevre modülüne tek bir başvuru eklenirse bu derleme kırılır. CI'daki
+  `core-only` işi çekirdeği bu hâliyle clippy'den geçirir ve tüm testlerini çalıştırır.
+- Çevre çekirdeği kullanır, çekirdek çevreyi kullanmaz: örneğin onarım (`repair`) ya da timelock
+  modülündeki bir hata, `seal` / `open` şifrelemesini değiştiremez.
+- Varsayılan derleme (`extras` açık) önceki hâliyle aynıdır; CLI ve bağlamalar değişmedi.
 
 ## Uygulama türüne göre kullanım
 
@@ -67,7 +82,7 @@ Ulaşılabilecek en iyi hedef şudur:
 - [x] 5. Çevrimdışı vendor derlemesi onarıldı, `target/` git'ten çıkarıldı.
 - [x] 6. PQ Double Ratchet (`ratchet`): imzalı ön anahtar, karşılıklı kimlik doğrulama, sırasız teslim, replay reddi, hatada durum geri alma, şifreli dışa aktarma.
 - [x] 7. SLH-DSA-SHAKE-256s (`hashsig`) — kök kimlik anahtarları için.
-- [x] 8. Bağlamalar: C ABI (ratchet dahil), Python, WebAssembly; Tauri'de `pq` modu.
+- [x] 8. Bağlamalar: C ABI (ratchet dahil), Python, WebAssembly.
 - [x] 9. Akış şifreleme (`stream`): sabit bellek, kesme/ekleme/sıra saldırılarına dayanıklı.
 - [x] 10. Anahtar saklama (`keystore`): Argon2id kutusu + OS anahtar zinciri (Keychain / Credential Manager / keyutils).
 - [x] 11. Fuzz hedefleri (`fuzz/`), CI: 3 işletim sistemi test, wasm derleme, `cargo audit`, fuzz duman testi.
@@ -76,19 +91,207 @@ Ulaşılabilecek en iyi hedef şudur:
 - [x] 14. Sabit-zaman duman testi: `cargo run --release --example ct_check` (dudect / Welch t-testi).
 - [x] 15. Fuzz'lar gerçekten çalıştırıldı (cargo-fuzz, nightly); CI'da her PR'da tekrar koşar.
 - [x] 16. `vendor_hashes.txt` taşınabilir biçimde yeniden üretildi; CI'da `scripts/vendor_hashes.sh --check`.
-- [x] 17. Tauri masaüstü uygulaması CI'da (Ubuntu 22.04) derleniyor.
+- [x] 17. Masaüstü arayüzü (Tauri) kaldırıldı: proje kriptografi çekirdeğine odaklanır; saldırı yüzeyi küçüldü.
+- [x] 19. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
 - [ ] 18. **Bağımsız profesyonel güvenlik denetimi** — kod yazarak yapılamaz; dış uzman gerekir.
+
+### Kapatılan açıklar (iç tarama, Aralık 2026)
+
+| Önem | Bulgu | Düzeltme |
+|------|-------|----------|
+| Kritik | CLI ek katmanları (`--quantum-canary`, `--polymorphic`, `--entropy-poison`, `chaff-*`, `stego-*`, dead-man acil anahtarı) dosyaya parolanın **tuzsuz/hızlı SHA-256** özetinden türetilmiş etiket yazıyordu → Argon2id atlanıp parola SHA-256 hızında kaba kuvvetle denenebiliyordu. | v2 biçimleri: dosya başına tuz + Argon2id + HKDF, HMAC-SHA256 etiket, sabit zamanlı karşılaştırma. v1 dosyalar yalnızca okunur. |
+| Yüksek | AES modu (v4) parçaları birbirine ve başlığa bağlı değildi → **dosya sonu kesilerek** (son parçalar atılıp sonlandırıcı eklenerek) eksik veri "başarılı" çözülüyordu; KDF baytı doğrulanmıyordu. | Format v8: başlık + parça no + son-parça bayrağı AAD; kesme/ekleme/sıra/başlık değişikliği reddedilir. v4 okunmaya devam eder. |
+| Orta | `--quantum-canary` ile çözerken katman başlığı silinirse kontrol sessizce atlanıyordu. | Katman zorunlu. |
+| Orta | `chaff-unpack` / `stego-extract` / `plausible-open` zararlı başlıkla devasa bellek ayırma veya tamsayı taşması (panik). | Sınır ve taşma denetimleri. |
+| Orta | Ratchet: atlanmış her anahtar için başlık çözme denemesi (≤2000 AEAD/mesaj) → sahte mesajla CPU DoS. | Her farklı başlık anahtarı bir kez denenir. |
+| Orta | Kaotik / Kyber çözmede sınırsız `read_to_end` → bellek tüketimi. | Okuma sınırı. |
+| Düşük | Bilinmeyen KDF baytı sessizce PBKDF2'ye düşüyordu. | Reddedilir. |
+| Düşük | FFI `emit`: `into_boxed_slice` yeniden ayırınca düz metin heap'te sıfırlanmadan kalıyordu. | Kopyala + sıfırla. |
+| Düşük | CLI: Kyber gizli anahtar ve çözülmüş çıktılar herkesçe okunur izinle yazılıyordu; chaff/stego/plausible parolayı yalnızca komut satırından alıyordu. | 0600 izin; `KAOTIK_PASSWORD` / `KAOTIK_DECOY_PASSWORD` / `KAOTIK_HIDDEN_PASSWORD`. |
+| Yüksek | Kaotik modu ~8 KiB'den büyük her dosyada "HKDF expand failed" ile başarısız oluyordu (belgelenen sınır 256 MiB). | Bloklu türetme; küçük dosyalarda çıktı birebir aynı (geri uyumlu). |
+| Orta | Parola kuralı yalnızca bileşime bakıyordu; `TestPassword123!@#` gibi yapay zekâ tahmincilerinin ilk denediği parolalar kabul ediliyordu. | Kalıp farkındalıklı güç ölçümü (sözlük, leetspeak, yıl, klavye dizisi, tekrar); yeni şifrelemede ≥64 bit. Çözmede uygulanmaz (eski dosyalar açılır). |
+| Yüksek | Kaotik mod (v5): kaotik katmanlar parolayla doğrudan (tuzlu ama **hızlı SHA-256**) anahtarlanıyordu; AES ve kaotik katmanın anahtarları aynı paroladan, bağımsız değil. AES kırılsaydı parola Argon2id atlanarak kaotik katman üzerinden denenebilirdi. | Kaotik v9: tek Argon2id + HKDF-SHA512 ile üç bağımsız anahtar; kaotik + XChaCha20-Poly1305 + AES-256-GCM kaskadı, başlık AAD. Gizlilik için üç katmanın üçü de kırılmalı. v2–v5 okunur, `migrate --to kaotik` ile taşınır. |
+| Orta | Kaotik S-box `sbox[gizli_bayt]` tablo okuması: aynı makinedeki süreç/VM önbellek zamanlamasıyla ara değerleri izleyebilirdi. | Sabit zamanlı S-box: her baytta tablonun tamamı taranır, seçim `subtle` maskesiyle. Çıktı birebir aynı. |
+| Orta | Argon2id çalışma belleği (64–256 MiB, paroladan türetilmiş ara bloklar) crate tarafından **sıfırlanmadan** serbest bırakılıyordu (`crypto`, `keystore`, `passhash`). | Bellek bizim tarafımızdan ayrılıp kullanım sonrası sıfırlanıyor (`argon2` `zeroize` özelliği). |
+| Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
+| Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
+| Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
+
+Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
+- **Dead-man switch:** son kullanma tarihi düz başlıkta ve sistem saatine bağlı; başlık silinerek veya saat
+  geri alınarak aşılır.
+- **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
+- **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
+- Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
+
+### Katmanlı savunma (bir şey kırılsa bile)
+
+| Katman | Ne kırılırsa kırılsın ayakta kalan |
+|---|---|
+| Kaotik v11 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası). |
+| `seal` | X25519 + ML-KEM-1024: kuantum bilgisayar X25519'u kırsa ML-KEM, ML-KEM'de hata çıksa X25519 korur. |
+| İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
+| Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
+| Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
+| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da; Kani biçimsel kanıtları (Shamir doğruluğu ve tek payın bilgi sızdırmaması, çerçeve sıra kuralları, ayrıştırıcıların paniksizliği, PADMÉ sınırları). |
+| Rastgelelik | İşletim sistemi + CPU donanım üreteci + kaotik zamanlama titreşimi; biri bozulsa diğerleri korur. |
+
+### Aynı parola, her seferinde farklı anahtar (öngörülemezlik)
+
+Aynı dosyayı aynı parolayla iki kez şifreleyin: iki çıktı tamamen farklıdır. Çünkü:
+- Her şifrelemede **yeni 32 baytlık rastgele tuz** üretilir; Argon2id(parola, tuz) → her dosyanın ana
+  anahtarı farklıdır. Kaotik, XChaCha20 ve AES anahtarları bundan HKDF ile ayrı ayrı türetilir;
+  kaotik katmanın dizisi her 1 MiB parça için ayrıca tuz‖parça no ile değişir.
+- `seal`'de her dosyaya yeni rastgele dosya anahtarı ve her alıcıya yeni kapsülleme (ML-KEM + X25519).
+- **Saat hiçbir zaman anahtar değildir** (tahmin edilebilirdi). Zaman yalnızca titreşimi (nanosaniye
+  düzeyindeki öngörülemez sapmaları) kadar, ek gürültü olarak kullanılır.
+- Rastgelelik üç bağımsız kaynaktan karıştırılır (`src/entropy.rs`): işletim sistemi + CPU donanım
+  üreteci (RDSEED/RDRAND) + kaotik eşlemin bellek gezintisindeki zamanlama titreşimi. Kaotik eşlem
+  küçük zaman farklarını bir sonraki adımın adresine katarak büyütür. Kaynaklardan biri bozuk ya da
+  arka kapılı olsa bile diğerleri çıktıyı korur. Böylece arka arkaya şifrelemelerde yakalanabilecek
+  bir kural kalmaz: ardışık iki dosyanın anahtarları arasında matematiksel bağ yoktur.
+
+Dürüst not: kaotik eşlem tek başına belirlenimcidir (aynı başlangıç → aynı dizi); öngörülemezliği
+fiziksel gürültü ve işletim sistemi/donanım üreteci sağlar, kaotik yapı bunu dağıtır ve büyütür.
+
+### Donanım saldırıları (ayrı konu)
+
+| Saldırı | Karşılık |
+|---|---|
+| Önbellek / zamanlama yan kanalı (aynı makinede başka süreç) | Kaotik S-kutusu sabit süreli (`subtle`), Shamir alan işlemleri sabit süreli, AES-NI/ChaCha sabit süreli. |
+| Hata enjeksiyonu (voltaj/saat oynatma, Rowhammer, lazer) | İmzalar dışarı verilmeden önce kendi açık anahtarla doğrulanır (bozuk Ed25519/ML-DSA imzası anahtarı sızdırabilirdi). ML-DSA rastgeleleştirilmiş (hedged) imzalar. Her açılışta bilinen-cevap öz testleri: kalıcı donanım hatası şifrelemeyi sessizce bozamaz. |
+| Bellek dökümü, takas, hazırda bekletme, soğuk başlatma | Anahtarlar kullanım sonrası sıfırlanır (`zeroize`); anahtar dosyaları kilitli bellekte (`mlock`/`VirtualLock`) ve tek ayırmayla okunur; core dump kapalı, Linux `PR_SET_DUMPABLE=0`, macOS `PT_DENY_ATTACH`, Windows'ta hata raporu/döküm engeli. `KAOTIK_PASSWORD` açılışta bir kez okunur, ortam bloğundaki kaydı (ad dahil) sıfırlanır ve silinir: süreç boyunca `/proc/<pid>/environ`'da ya da dökümde kalmaz, alt süreçlere geçmez. `--password-file` ortamı hiç kullanmaz (dosya, FIFO ya da `<(...)`; kilitli bellekte okunur). |
+| Disk/dosya çalınması | YubiKey (anahtar cihaz olmadan açılmaz), TPM 2.0 mühürleme (yalnızca o makinede açılır), Shamir payları. |
+| Arka kapılı / bozuk donanım rastgele üreteci | Üç kaynaklı entropi karıştırıcı. |
+| Kötü amaçlı DLL / kod enjeksiyonu (Windows) | DLL'ler yalnızca System32'den, dinamik kod yasak, uzak/düşük bütünlüklü görüntü yasak, eski uzantı noktaları kapalı. |
+| Fiziksel güç/EM ölçümü (osiloskop, anten) | Kısmen: sabit süreli kod sızıntıyı azaltır; masaüstü yazılımı tam koruyamaz. Böyle tehditte anahtar YubiKey/TPM içinde kalmalıdır. |
+
+### İleri düzey yapay zekâ saldırılarına karşı duruş
+
+Varsayım: saldırganın elinde güçlü, siber güvenliğe özelleşmiş yapay zekâ modelleri var.
+
+| Yapay zekânın yapabildiği | Kaotik'teki karşılık |
+|---------------------------|----------------------|
+| Kodda açık bulmayı hızlandırmak (bu depodaki kritik parola atlatma açığı da böyle bulundu) | Aynı araçları **önce biz** kullanırız: düzenli yapay zekâ destekli denetim, fuzz (CI), haftalık `cargo audit`, Rust bellek güvenliği, özel/denetlenmemiş kodu azaltmak. |
+| İnsan alışkanlıklarını öğrenip parola tahmin etmek (PassGAN türü) | Kalıp farkındalıklı güç ölçümü (≥64 bit, `kaotik check-password`) + Argon2id (64 MiB; `--strong-kdf` ile 2 GiB): her tahmin fiziksel bellek ve zaman ister; yapay zekâ bunu ucuzlatamaz. |
+| Güç/zaman izlerinden derin öğrenmeyle anahtar sızdırmak (yan kanal) | Sabit zamanlı karşılaştırmalar, `ct_check`, standart sabit zamanlı kütüphaneler. Fiziksel erişimli saldırılar (güç ölçümü) kapsam dışıdır. |
+| Kriptanalizde yeni fikir üretmek | Matematik ilkellerinde (AES-256, XChaCha20, ML-KEM-1024, ML-DSA-87, SHA-2) bilinen güvenlik payı çok büyüktür; yine de **hibrit** tasarım tek bir problemin çözülmesine karşı sigortadır. Eski formatlar için `kaotik migrate` vardır. |
+
+**En güçlü seçenek parolayı tamamen kaldırmaktır:** `kaotik keygen / seal / open` rastgele hibrit
+anahtar kullanır; tahmin edilecek bir parola olmadığı için yapay zekâ destekli tahmin işe yaramaz.
+Risk, gizli anahtar dosyasının korunmasına (yedek, disk şifreleme, OS anahtar zinciri) taşınır.
+
+Yapay zekâ, 2^128 / 2^256 boyutundaki anahtar uzayını aramayı hızlandıramaz; tehlike neredeyse
+her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
+
+### Gözetleme saldırıları: parolanın yazılışını izlemek
+
+2026 sonunda yayımlanan genel amaçlı yapay zekâ modellerinin, dışarıdan görünmeyen bir bardaktaki
+zarı ya da kâğıt öğütücüden geçen sayfaları el/nesne hareketlerinden doğru çıkarabildiği
+gösterildi. Aynı yetenek **parola yazan bir eli**, klavye sesini ya da ekrandaki yansımayı
+çözümlemeye de uygulanabilir. Bu, matematiği değil **parolayı** hedef alır; hiçbir şifreleme,
+gözlemlenen parolayı koruyamaz.
+
+| Önlem | Ne sağlar |
+|---|---|
+| **Parolasız kullanım:** `kaotik keygen` + `seal` / `open` | Yazılan bir sır yok; gözlemlenecek bir şey yok. Anahtar 256 bit rastgeledir. |
+| `keygen --yubikey` | Anahtar dosyası cihaz takılı olmadan açılmaz: parola gözlemlense bile tek başına yetmez. |
+| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. |
+| Eşikli açma (`seal --threshold K`) | K ayrı kişinin anahtarı gerekir: tek kişinin gözlemlenmesi yetmez. |
+
+Parola şartsa: kamerasız ve tek başına bir yerde yazın, klavyeyi kapatın (el hareketi), parolayı
+uzun ve rastgele seçin (`kaotik check-password`) ve onu bir YubiKey ile birleştirin.
+
+### Üç matematik ailesi (seal v5)
+
+Yeni anahtarların kartı (v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
+**ML-KEM-1024** (modül kafesleri, FIPS 203) ve **HQC-256** (yarı-döngüsel hata düzelten kodlar,
+FIPS 207). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
+gelecekte kafes problemlerini çözen bir kuantum algoritması ya da yapay zekâ destekli bir
+kriptanaliz bulsa bile, birbirinden tamamen farklı **kod tabanlı** problemi de çözmesi gerekir.
+Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
+
+### Etiketsiz biçimler (dosyanın türü bile gizli)
+
+| Biçim | Dışarıdan görünen |
+|---|---|
+| Parolalı v12 (`encrypt`) | yalnızca boyut. Tuz rastgele, kayıtlar sabit uzunlukta, uzunluk alanı yok |
+| Anahtarlı v4 (`seal`) | yalnızca boyut. Elligator 2 (X25519) + Kemeleon (ML-KEM-1024), alıcı/eşik sayısı yok |
+| Anahtarlı v5 (`seal`, v3 kartlar) | yalnızca boyut. v4 + HQC-256 şifreli metinleri (rastgele görünür; dolgu bitleri rastgele) |
+| İnkâr edilebilir | yalnızca boyut. İki yarı aynı boyda; ikinci yarı gizli içerik ya da rastgele |
+| `.krep`, `.ktl`, imza, anahtar dosyaları | etiketli (bilinçli: biçimleri gereği açık bilgi taşırlar) |
+
+Testler: ki-kare (bayt dağılımı), Elligator temsilcilerinin ve Kemeleon kodlamasının bit dağılımı,
+ve 16 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
+Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantısı, dosyanın ne zaman ve
+nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
+anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
+
+### Kimlik: ana anahtar ve onaylı kartlar
+Şifreleme kartları kısa ömürlü olabilir; kimlik, çevrimdışı tutulan üçlü imza anahtarıdır (Ed25519 +
+ML-DSA-87 + SLH-DSA). `certify` kartın tamamına (son kullanma ve iptal özeti dahil) bağlı bir onay
+üretir; `seal --trust` yalnızca onaylı kartlara şifreler. Bu, sahte kart (ortadaki adam) saldırısını
+yalnızca ana anahtarın parmak izini bir kez doğru doğrulamaya indirger. Sınır: ana anahtarın kendisi
+çalınırsa saldırgan kart onaylayabilir; ana anahtarı çevrimdışı ve parolayla kilitli tutun, kâğıt
+yedeğini ayrı saklayın.
+
+### Standartlara uygunluk testleri
+- Elligator 2 eşlemesi RFC 9380'in 15 resmî vektörüyle (curve25519 NU ve RO takımları) sınanır.
+- ML-KEM sıkıştırması (Kemeleon'un dayanağı) FIPS 203 tanımıyla tüm girdilerde karşılaştırılır.
+- v12 biçimi FORMAT.md'deki adımlarla, kütüphanenin çözücüsü kullanılmadan açılır.
+- Kuantum sonrası ilkeller bağımlılıkların kendi testlerine bırakılmaz; `tests/kat.rs` onları
+  yayımlanmış vektörlere karşı burada yeniden sınar:
+  - ML-KEM-1024 (NIST ACVP): anahtar üretimi, deterministik kapsülleme, bozuk şifreli metinde örtük
+    ret değeri, FIPS 203 modül denetimi.
+  - ML-DSA-87 (NIST ACVP): anahtar üretimi, deterministik imza, değiştirilmiş z / ipucu / taahhüt /
+    mesajın reddi.
+  - SLH-DSA-SHAKE-256s (NIST ACVP): anahtar üretimi, deterministik imza.
+  - HQC-256: HQC ekibinin 100 resmî vektörünün tamamı (anahtar, şifreli metin, ortak sır).
+  Bir bağımlılık güncellemesi bayt düzeyinde tek bir sapma getirirse test kırılır. Program her
+  açılışta ayrıca ML-KEM, ML-DSA ve HQC için resmî bilinen-cevap denetimi yapar (`selftest`).
+
+### Ölçülen zamanlama (dudect)
+`src/timing.rs`: sabit ve rastgele girdi sınıfları arasında Welch t-testi, üç koşunun en küçüğü,
+eşik |t| < 10. Kaotik S-kutusu, GF(2⁸) çarpma, Shamir birleştirme ve etiket karşılaştırma geçer.
+GF(2⁸) çarpmada t bazen ~7'ye çıkar; ölçülen fark işlem başına ~0,002 ns'dir ve derlenmiş kodda
+dal yoktur (`cmov`), yani gürültüdür. Bu bir istatistik testidir, kanıt değil; amaç bir gerilemeyi
+CI'da yakalamaktır.
 
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
-- `ml-kem`, `ml-dsa`, `slh-dsa` (RustCrypto) henüz bağımsız denetimden geçmedi; `slh-dsa` sürüm adayı (rc).
-  Hibrit tasarım bu yüzden var: biri hatalıysa klasik bileşen korur.
+- ML-KEM-1024 ve ML-DSA-87 Cryspen **libcrux** ile çalışır (sürüm sabit, `=0.0.13`). ML-KEM'in
+  taşınabilir ve AVX2 kodu hax/F* ile biçimsel olarak doğrulanmıştır: paniksizlik ve FIPS 203
+  spesifikasyonuyla işlevsel eşitlik. ML-DSA'da alan aritmetiği, NTT ve serileştirme doğrulanmıştır,
+  üst düzey imza algoritması henüz değil; aarch64 NEON yolu doğrulama kapsamı dışındadır. Ek sigorta
+  olarak testler libcrux'u farklı bir ekibin uygulamasıyla (RustCrypto `ml-kem` / `ml-dsa`) rastgele
+  girdilerde bayt bayt karşılaştırır; CI taşınabilir, AVX2 ve NEON yollarının üçünü de resmî
+  vektörlerle sınar. `vendor/` içinde görünen `hax-lib`, `bindgen`, `crabgrind` gibi crate'ler
+  yalnızca `cfg(hax)` / `cfg(valgrind_ct_test)` altında kullanılır; normal derlemeye girmezler.
+- `slh-dsa` ve `hqc-kem` (RustCrypto) sürüm adayıdır (rc, sürümleri sabitlendi) ve biçimsel olarak
+  doğrulanmamıştır. Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
+  Hepsi resmî vektörlerle burada da sınanır (yukarıda); vektörler yanlış uygulamayı yakalar, ama
+  yan kanal ya da vektörlerin kapsamadığı uç durumlar için kanıt değildir.
+- "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
+  mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
+- Kaotik katman standart değildir ve kriptanalizden geçmemiştir; güvenlik iddiası ona dayanmaz.
+  Zayıf olsa bile sistemi zayıflatamayacak biçimde yerleştirildi:
+  - Anahtarı (`k_kaos`) HKDF ile ayrı türetilir; AEAD anahtarları hakkında hiçbir şey taşımaz.
+  - En içtedir: dışındaki XChaCha20-Poly1305 ve AES-256-GCM, kaotik çıktıyı herhangi bir düz
+    metin gibi şifreler. Dış katmanlardan biri güvenliyse, iç katmanın çıktısı ne olursa olsun
+    hiçbir şey görünmez.
+  - Uzunluğu korur (dosya boyutu sızdırmaz); S-kutusu sabit zamanlıdır ve ölçülür (dudect).
+  - Altın vektörlerle sabitlenir: davranışı sessizce değişemez.
+  Yani katman yalnızca "iki standart katman birden kırılırsa" senaryosu için ek derinliktir.
 - Başlık şifreli olsa da sunucu mesaj **boyutunu, zamanını, IP adresini ve alıcıyı** görür; bunu gizlemek
   ağ katmanı işidir (sealed sender, Tor, dolgu/sahte trafik).
 - Grup sohbeti MLS (RFC 9420) değildir: otomatik ele geçirme sonrası iyileşme yok, düzenli yeniden
   anahtarlama gerekir; çok büyük gruplarda (binlerce üye) MLS daha verimlidir.
 - Cihaz ele geçirilirse (kötü amaçlı yazılım, kilidi açık telefon) hiçbir şifreleme o anki mesajları koruyamaz.
+  Bu bir yazılım sınırı değil, tanım gereğidir: parolayı yazdığınız klavyeyi ya da çözülmüş
+  dosyayı gösteren ekranı okuyan bir saldırgana karşı hiçbir şifre çözümü yoktur. Yapılabilen
+  hasarı daraltmaktır: anahtarı donanımda tutmak (`--yubikey`, `--tpm`), paylara bölmek
+  (`--split`), parolasız/anahtarlı akışlar ve kısa ömürlü kartlar.
 
 Not: Kaotik (kaotik harita) katmanı kendine özgü ve denetlenmemiş bir yapıdır; güvenlik onun üzerine
 değil, altındaki standart algoritmalara dayanmalıdır. Yeni uygulamalarda `hybrid` API'si önerilir.

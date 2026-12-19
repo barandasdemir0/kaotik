@@ -28,6 +28,9 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
+/// (header key, message number, message key) of a skipped message.
+type SkippedKey = (Zeroizing<[u8; 32]>, u32, Zeroizing<[u8; 32]>);
+
 const VERSION: u8 = 2;
 /// Düz başlık: KEM açık anahtarı + KEM şifreli metni + pn + n.
 const HEADER_LEN: usize = KEM_PUBLIC_LEN + KEM_CIPHERTEXT_LEN + 4 + 4;
@@ -101,7 +104,7 @@ pub struct Session {
     hkr: Option<Zeroizing<[u8; 32]>>,
     nhkr: Zeroizing<[u8; 32]>,
     /// Atlanmış mesaj anahtarları: (başlık anahtarı, mesaj no, mesaj anahtarı).
-    skipped: Vec<(Zeroizing<[u8; 32]>, u32, Zeroizing<[u8; 32]>)>,
+    skipped: Vec<SkippedKey>,
 }
 
 fn ad_for(initiator: &HybridVerifyingKey, responder: &HybridVerifyingKey) -> [u8; 32] {
@@ -296,13 +299,23 @@ impl Session {
     fn decrypt_inner(&mut self, msg: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let (enc_hdr, body) = split_message(msg)?;
         let full_aad = [&self.ad[..], enc_hdr, aad].concat();
-        // 1) Atlanmış mesaj mı?
+        // 1) Atlanmış mesaj mı? Her farklı başlık anahtarı yalnızca bir kez denenir
+        //    (aksi halde tek bir sahte mesaj binlerce AEAD denemesine yol açar → DoS).
+        let mut tried: Zeroizing<Vec<[u8; 32]>> = Zeroizing::new(Vec::new());
         for i in 0..self.skipped.len() {
-            if let Some(h) = self.open_header(&self.skipped[i].0, enc_hdr) {
-                if let Some(j) = self.skipped.iter().position(|(k, n, _)| k[..] == self.skipped[i].0[..] && *n == h.n) {
+            let hk = *self.skipped[i].0;
+            if tried.contains(&hk) {
+                continue;
+            }
+            tried.push(hk);
+            if let Some(h) = self.open_header(&hk, enc_hdr) {
+                // Başlık bu anahtarla açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin
+                // yeni bir mesajı olabilir → 2. adıma geç.
+                if let Some(j) = self.skipped.iter().position(|(k, n, _)| k[..] == hk[..] && *n == h.n) {
                     let (_, _, mk) = self.skipped.remove(j);
                     return hybrid::open(&mk, body, &full_aad);
                 }
+                break;
             }
         }
         // 2) Mevcut alma zinciri mi, yoksa yeni tur mu?
@@ -326,7 +339,7 @@ impl Session {
         self.skip_until(h.n)?;
         let (mk, next) = kdf_ck(self.recv_ck.as_ref().ok_or_else(err)?);
         self.recv_ck = Some(next);
-        self.recv_n += 1;
+        self.recv_n = self.recv_n.checked_add(1).ok_or_else(err)?;
         hybrid::open(&mk, body, &full_aad)
     }
 

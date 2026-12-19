@@ -5,6 +5,23 @@ use std::io::{Read, Write};
 pub use crate::crypto::{NONCE_LEN, SALT_LEN};
 
 pub const MAGIC: &[u8; 4] = b"KAOS";
+
+/// Gizli (stealth, v12) kaotik biçim: dosyada sürüm yazmaz; bu değer yalnızca anahtar
+/// etiketlerine ve AAD'ye bağlanır (biçim düşürme imkânsız).
+pub const VERSION_KAOTIK_STEALTH: u16 = 12;
+
+/// Kaotik'in bilinen tüm dosya etiketleri. Gizli biçimler rastgele başlangıçları bunlardan biriyle
+/// başlarsa yeniden üretilir (olasılık ~2⁻²⁸; dağılıma etkisi ölçülemez), böylece okuyucu hiçbir
+/// zaman bir gizli dosyayı eski bir biçimle karıştırmaz.
+pub const KNOWN_MAGICS: [&[u8; 4]; 20] = [
+    b"KAOS", b"KAOT", b"KCRT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KPRT", b"KREP", b"KREV",
+    b"KSGP", b"KSGS", b"KSHR", b"KSIG", b"KSPW", b"KSTR", b"KTLK", b"KTPM", b"KYBK",
+];
+
+/// `b` bilinen bir Kaotik etiketiyle mi başlıyor?
+pub fn starts_with_known_magic(b: &[u8]) -> bool {
+    b.len() >= 4 && KNOWN_MAGICS.iter().any(|m| &b[..4] == *m)
+}
 /// Eski format: KDF byte yok, PBKDF2 kullanılır.
 pub const VERSION_LEGACY: u16 = 2;
 /// Güncel format: Kaotik payload'da KDF byte (Argon2id önerilir).
@@ -13,6 +30,16 @@ pub const VERSION_CURRENT: u16 = 3;
 pub const VERSION_AES_CHUNKED: u16 = 4;
 /// Kaotik payload + rastgele dolgu (boyut gizleme).
 pub const VERSION_KAOTIK_PADDED: u16 = 5;
+/// AES chunked v2: başlık + parça sırası + son-parça bayrağı AAD ile doğrulanır
+/// (kesme / ekleme / başlık değiştirme tespit edilir).
+pub const VERSION_AES_STREAM: u16 = 8;
+/// Kaotik v9: bağımsız anahtarlı kaskad (kaotik + XChaCha20-Poly1305 + AES-256-GCM), tek Argon2id.
+pub const VERSION_KAOTIK_CASCADE: u16 = 9;
+/// Kaotik v10: v9 kaskadı 1 MiB'lık bağımsız parçalarda (akışlı, paralel, boyut sınırı yok).
+pub const VERSION_KAOTIK_STREAM: u16 = 10;
+/// Kaotik v11: v10 parçaları; düz metin çerçevelidir (PADMÉ dolgusu, isteğe bağlı gönderen imzası,
+/// üst bilgi, açık bitiş işareti — bkz. `frame`).
+pub const VERSION_KAOTIK_FRAMED: u16 = 11;
 
 pub const FORMAT_KAOTIK: u8 = 0x01;
 pub const FORMAT_KYBER: u8 = 0x02;
