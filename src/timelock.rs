@@ -1,0 +1,508 @@
+//! Zaman kilidi (Rivest–Shamir–Wagner 1996, "time-lock puzzles"): dosya, ancak belirli sayıda
+//! **sıralı** hesaplamadan sonra açılır.
+//!
+//! * Oluşturan: rastgele 1024 bitlik iki asal p, q → N = p·q (2048 bit). Anahtar
+//!   `b = 2^(2^t) mod N`'den türetilir. Oluşturan φ(N) = (p−1)(q−1)'i bildiği için önce
+//!   `e = 2^t mod φ(N)`, sonra `b = 2^e mod N` hesaplar: **anında**. Ardından p, q silinir.
+//! * Açan: φ(N)'yi bilmeden tek yol `x ← x² mod N` adımını **t kez arka arkaya** yapmaktır. Her
+//!   adım bir öncekinin sonucuna bağlıdır: çekirdek sayısı, GPU, bulut **hızlandırmaz**; yalnızca
+//!   tek çekirdeğin hızı önemlidir. (N'yi çarpanlarına ayırmak kestirmedir; 2048 bit RSA kadar zordur.)
+//! * t, oluşturan makinenin ölçülen hızına göre seçilir. **Dürüst sınır:** süre bir garanti değil,
+//!   bir tahmindir: özel donanım (ASIC) ya da çok hızlı bir işlemci birkaç kat (tipik tahmin ≤ 10×)
+//!   daha hızlı açabilir. "En az şu kadar sıralı hesap" garantisi verir, takvim tarihi değil.
+//!
+//! Büyük sayı aritmetiği burada yazılıdır (bağımlılık yok): Montgomery çarpımı (CIOS), genel
+//! bölme kalanı (yalnızca kurulumda), Miller–Rabin asallık testi. Asallar ve φ(N) yalnızca
+//! oluşturan tarafta, kısa süre bellekte durur ve sıfırlanır.
+use crate::crypto::random_bytes;
+use crate::error::{Error, Result};
+use std::io::{Read, Write};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAGIC: &[u8; 4] = b"KTLK";
+const VERSION: u8 = 1;
+const PRIME_BITS: usize = 1024;
+const N_LIMBS: usize = 2 * PRIME_BITS / 64;
+const AAD: &[u8] = b"kaotik timelock v1";
+
+// ───────────────────────────── Büyük sayılar (küçük uçlu u64) ─────────────────────────────
+
+type Big = Vec<u64>;
+
+fn trim(mut a: Big) -> Big {
+    while a.len() > 1 && *a.last().expect("len>1") == 0 {
+        a.pop();
+    }
+    a
+}
+
+fn cmp(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in (0..n).rev() {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn sub_in_place(a: &mut [u64], b: &[u64]) {
+    let mut borrow = 0u64;
+    for (i, ai) in a.iter_mut().enumerate() {
+        let (d1, b1) = ai.overflowing_sub(b.get(i).copied().unwrap_or(0));
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        *ai = d2;
+        borrow = (b1 | b2) as u64;
+    }
+}
+
+fn mul(a: &[u64], b: &[u64]) -> Big {
+    let mut r = vec![0u64; a.len() + b.len()];
+    for (i, &x) in a.iter().enumerate() {
+        let mut c = 0u128;
+        for (j, &y) in b.iter().enumerate() {
+            let s = r[i + j] as u128 + x as u128 * y as u128 + c;
+            r[i + j] = s as u64;
+            c = s >> 64;
+        }
+        r[i + b.len()] = c as u64;
+    }
+    trim(r)
+}
+
+fn bits(a: &[u64]) -> usize {
+    for i in (0..a.len()).rev() {
+        if a[i] != 0 {
+            return i * 64 + 64 - a[i].leading_zeros() as usize;
+        }
+    }
+    0
+}
+
+fn bit(a: &[u64], i: usize) -> bool {
+    a.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 == 1)
+}
+
+/// a mod m (bit bit kaydırarak çıkarma; yalnızca kurulumda, birkaç ms).
+fn rem(a: &[u64], m: &[u64]) -> Big {
+    let mut r: Big = vec![0u64; m.len() + 1];
+    for i in (0..bits(a)).rev() {
+        // r = 2r + bit
+        let mut carry = bit(a, i) as u64;
+        for w in r.iter_mut() {
+            let nc = *w >> 63;
+            *w = (*w << 1) | carry;
+            carry = nc;
+        }
+        if cmp(&r, m) != std::cmp::Ordering::Less {
+            sub_in_place(&mut r, m);
+        }
+    }
+    trim(r)
+}
+
+fn mulmod(a: &[u64], b: &[u64], m: &[u64]) -> Big {
+    rem(&mul(a, b), m)
+}
+
+fn from_be(b: &[u8]) -> Big {
+    let mut v = vec![0u64; b.len().div_ceil(8).max(1)];
+    for (i, &x) in b.iter().rev().enumerate() {
+        v[i / 8] |= (x as u64) << (8 * (i % 8));
+    }
+    trim(v)
+}
+
+fn to_be(a: &[u64], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for i in 0..len {
+        let w = a.get(i / 8).copied().unwrap_or(0);
+        out[len - 1 - i] = (w >> (8 * (i % 8))) as u8;
+    }
+    out
+}
+
+/// Tek modüllü Montgomery bağlamı (R = 2^(64·n)).
+struct Mont {
+    m: Big,
+    n: usize,
+    minv: u64,
+    r2: Big,
+}
+
+impl Mont {
+    fn new(m: &[u64]) -> Self {
+        let m = trim(m.to_vec());
+        let n = m.len();
+        // −m⁻¹ mod 2⁶⁴ (Newton).
+        let mut inv = 1u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(m[0].wrapping_mul(inv)));
+        }
+        let mut r2 = vec![0u64; 2 * n + 1];
+        r2[2 * n] = 1;
+        let r2 = rem(&r2, &m);
+        Self { m, n, minv: inv.wrapping_neg(), r2 }
+    }
+
+    fn mul(&self, a: &[u64], b: &[u64]) -> Big {
+        let n = self.n;
+        let mut t = vec![0u64; n + 2];
+        for i in 0..n {
+            let bi = b.get(i).copied().unwrap_or(0) as u128;
+            let mut c = 0u128;
+            for (j, tj) in t.iter_mut().take(n).enumerate() {
+                let s = *tj as u128 + a.get(j).copied().unwrap_or(0) as u128 * bi + c;
+                *tj = s as u64;
+                c = s >> 64;
+            }
+            let s = t[n] as u128 + c;
+            t[n] = s as u64;
+            t[n + 1] = (s >> 64) as u64;
+            let mq = t[0].wrapping_mul(self.minv) as u128;
+            let mut c = (t[0] as u128 + mq * self.m[0] as u128) >> 64;
+            for j in 1..n {
+                let s = t[j] as u128 + mq * self.m[j] as u128 + c;
+                t[j - 1] = s as u64;
+                c = s >> 64;
+            }
+            let s = t[n] as u128 + c;
+            t[n - 1] = s as u64;
+            t[n] = t[n + 1] + (s >> 64) as u64;
+            t[n + 1] = 0;
+        }
+        t.truncate(n + 1);
+        if cmp(&t, &self.m) != std::cmp::Ordering::Less {
+            sub_in_place(&mut t, &self.m);
+        }
+        t.truncate(n);
+        t
+    }
+
+    fn to(&self, a: &[u64]) -> Big {
+        self.mul(&rem(a, &self.m), &self.r2)
+    }
+
+    fn from(&self, a: &[u64]) -> Big {
+        trim(self.mul(a, &[1]))
+    }
+
+    /// base^exp mod m (exp genel büyük sayı).
+    fn pow(&self, base: &[u64], exp: &[u64]) -> Big {
+        let b = self.to(base);
+        let mut r = self.to(&[1]);
+        for i in (0..bits(exp)).rev() {
+            r = self.mul(&r, &r);
+            if bit(exp, i) {
+                r = self.mul(&r, &b);
+            }
+        }
+        self.from(&r)
+    }
+}
+
+const SMALL_PRIMES: [u64; 30] =
+    [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127];
+
+fn rem_small(a: &[u64], d: u64) -> u64 {
+    let mut r = 0u128;
+    for &w in a.iter().rev() {
+        r = ((r << 64) | w as u128) % d as u128;
+    }
+    r as u64
+}
+
+/// Miller–Rabin, rastgele tabanlarla (hata olasılığı ≤ 4⁻ʳᵒᵘⁿᵈˢ).
+fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
+    if SMALL_PRIMES.iter().any(|&p| rem_small(n, p) == 0) {
+        return Ok(false);
+    }
+    let mut d = n.to_vec();
+    d[0] -= 1; // n tek
+    let nm1 = d.clone();
+    let mut s = 0;
+    while d[0] & 1 == 0 {
+        // d >>= 1
+        for i in 0..d.len() {
+            d[i] = (d[i] >> 1) | (d.get(i + 1).copied().unwrap_or(0) << 63);
+        }
+        s += 1;
+    }
+    let mont = Mont::new(n);
+    let one = mont.to(&[1]);
+    let mone = mont.to(&nm1);
+    'rounds: for _ in 0..rounds {
+        let mut rb = vec![0u8; n.len() * 8];
+        random_bytes(&mut rb)?;
+        let a = rem(&from_be(&rb), &nm1);
+        if bits(&a) <= 1 {
+            continue;
+        }
+        let mut x = mont.to(&mont.pow(&a, &d));
+        if x == one || x == mone {
+            continue;
+        }
+        for _ in 1..s {
+            x = mont.mul(&x, &x);
+            if x == mone {
+                continue 'rounds;
+            }
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn random_prime(bits_len: usize) -> Result<Zeroizing<Big>> {
+    loop {
+        let mut b = Zeroizing::new(vec![0u8; bits_len / 8]);
+        random_bytes(&mut b)?;
+        b[0] |= 0xc0; // üst iki bit: N tam 2048 bit olsun
+        let last = b.len() - 1;
+        b[last] |= 1;
+        let c = Zeroizing::new(from_be(&b));
+        if probably_prime(&c, 40)? {
+            return Ok(c);
+        }
+    }
+}
+
+// ───────────────────────────── Bulmaca ─────────────────────────────
+
+/// Bulmaca anahtarı: `SHA-512("kaotik-timelock-v1" || N || t || b)`'nin ilk 32 baytı.
+fn derive_key(n_be: &[u8], t: u64, b: &[u64]) -> Zeroizing<[u8; 32]> {
+    use sha2::{Digest, Sha512};
+    let mut h = Sha512::new();
+    h.update(b"kaotik-timelock-v1");
+    h.update(n_be);
+    h.update(t.to_be_bytes());
+    h.update(to_be(b, N_LIMBS * 8));
+    let d = h.finalize();
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&d[..32]);
+    k
+}
+
+/// Bu makinede saniyedeki ardışık kare alma sayısı (2048 bit), ~`ms` milisaniyelik ölçümle.
+pub fn squarings_per_second(ms: u64) -> Result<u64> {
+    // Ölçüm 2048 bitlik modülle yapılmalı: aynı uzunlukta rastgele tek sayı yeterli (hız asallığa
+    // bağlı değildir).
+    let mut nb = vec![0u8; N_LIMBS * 8];
+    random_bytes(&mut nb)?;
+    nb[0] |= 0x80;
+    let last = nb.len() - 1;
+    nb[last] |= 1;
+    let mont = Mont::new(&from_be(&nb));
+    let mut x = mont.to(&[3]);
+    let start = std::time::Instant::now();
+    let mut done = 0u64;
+    while start.elapsed().as_millis() < ms as u128 {
+        for _ in 0..1000 {
+            x = mont.mul(&x, &x);
+        }
+        done += 1000;
+    }
+    std::hint::black_box(&x);
+    Ok((done as f64 / start.elapsed().as_secs_f64()) as u64)
+}
+
+/// Zaman kilitli dosya: `"KTLK" || 1 || t(8) || N(256) || gizli_akış(anahtar)`.
+pub fn lock<R: Read, W: Write>(t: u64, r: R, mut w: W) -> Result<()> {
+    if t == 0 {
+        return Err(Error::Format("Time lock needs at least one step".into()));
+    }
+    let (n, b) = loop {
+        let p = random_prime(PRIME_BITS)?;
+        let q = random_prime(PRIME_BITS)?;
+        if p == q {
+            continue;
+        }
+        let n = mul(&p, &q);
+        if bits(&n) != 2 * PRIME_BITS {
+            continue;
+        }
+        // φ(N) = (p−1)(q−1);  e = 2^t mod φ;  b = 2^e mod N  (hızlı yol, yalnızca oluşturanda).
+        let mut pm1 = Zeroizing::new(p.to_vec());
+        pm1[0] -= 1;
+        let mut qm1 = Zeroizing::new(q.to_vec());
+        qm1[0] -= 1;
+        let mut phi = Zeroizing::new(mul(&pm1, &qm1));
+        let mut e = Zeroizing::new(vec![1u64]);
+        let two = [2u64];
+        for i in (0..64 - t.leading_zeros()).rev() {
+            *e = mulmod(&e, &e, &phi);
+            if (t >> i) & 1 == 1 {
+                *e = mulmod(&e, &two, &phi);
+            }
+        }
+        let b = Mont::new(&n).pow(&[2], &e);
+        phi.zeroize();
+        break (n, b);
+    };
+    let n_be = to_be(&n, N_LIMBS * 8);
+    let key = derive_key(&n_be, t, &b);
+    let mut hdr = Vec::with_capacity(5 + 8 + n_be.len());
+    hdr.extend_from_slice(MAGIC);
+    hdr.push(VERSION);
+    hdr.extend_from_slice(&t.to_be_bytes());
+    hdr.extend_from_slice(&n_be);
+    w.write_all(&hdr)?;
+    crate::stream::seal_stream_stealth(&key, &[AAD, &hdr[..]].concat(), r, w)
+}
+
+/// Başlık: (t, N).
+pub fn read_header<R: Read>(r: &mut R) -> Result<(u64, Vec<u8>)> {
+    let mut h = [0u8; 13];
+    r.read_exact(&mut h).map_err(|_| Error::Format("Not a Kaotik time-lock file".into()))?;
+    if &h[..4] != MAGIC || h[4] != VERSION {
+        return Err(Error::Format("Not a Kaotik time-lock file".into()));
+    }
+    let t = u64::from_be_bytes(h[5..13].try_into().expect("8"));
+    let mut n = vec![0u8; N_LIMBS * 8];
+    r.read_exact(&mut n).map_err(|_| Error::Format("Truncated time-lock file".into()))?;
+    if n[0] & 0x80 == 0 || n[n.len() - 1] & 1 == 0 || t == 0 {
+        return Err(Error::Format("Invalid time-lock header".into()));
+    }
+    Ok((t, n))
+}
+
+/// Sıralı kare alma durumu (kaldığı yerden devam için kaydedilebilir).
+pub struct Solver {
+    mont: Mont,
+    n_be: Vec<u8>,
+    t: u64,
+    done: u64,
+    x: Big,
+}
+
+impl Solver {
+    pub fn new(n_be: &[u8], t: u64) -> Self {
+        let mont = Mont::new(&from_be(n_be));
+        let x = mont.to(&[2]);
+        Self { mont, n_be: n_be.to_vec(), t, done: 0, x }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.t
+    }
+
+    pub fn done(&self) -> u64 {
+        self.done
+    }
+
+    /// En fazla `steps` adım ilerler; bitti mi?
+    pub fn step(&mut self, steps: u64) -> bool {
+        let k = steps.min(self.t - self.done);
+        for _ in 0..k {
+            self.x = self.mont.mul(&self.x, &self.x);
+        }
+        self.done += k;
+        self.done == self.t
+    }
+
+    /// Ara durum: N'ye ve t'ye bağlı (başka dosyanın durumu kabul edilmez).
+    pub fn checkpoint(&self) -> Vec<u8> {
+        let mut v = b"KTLC\x01".to_vec();
+        v.extend_from_slice(&self.t.to_be_bytes());
+        v.extend_from_slice(&self.done.to_be_bytes());
+        v.extend_from_slice(&self.n_be);
+        v.extend_from_slice(&to_be(&self.x, N_LIMBS * 8));
+        v
+    }
+
+    pub fn resume(&mut self, cp: &[u8]) -> bool {
+        let nl = N_LIMBS * 8;
+        if cp.len() != 5 + 16 + 2 * nl || &cp[..5] != b"KTLC\x01" {
+            return false;
+        }
+        let t = u64::from_be_bytes(cp[5..13].try_into().expect("8"));
+        let done = u64::from_be_bytes(cp[13..21].try_into().expect("8"));
+        if t != self.t || done > t || cp[21..21 + nl] != self.n_be[..] {
+            return false;
+        }
+        let mut x = from_be(&cp[21 + nl..]);
+        x.resize(self.mont.n, 0);
+        // Montgomery çarpımı x < N varsayar; bozuk/kurcalanmış kontrol noktasını reddet.
+        if cmp(&x, &self.mont.m) != std::cmp::Ordering::Less {
+            return false;
+        }
+        self.done = done;
+        self.x = x;
+        true
+    }
+
+    fn key(&self) -> Zeroizing<[u8; 32]> {
+        derive_key(&self.n_be, self.t, &self.mont.from(&self.x))
+    }
+}
+
+/// Çözülmüş bulmacayla dosyanın gövdesini açar (`r` başlıktan sonra konumlanmış olmalı).
+pub fn open_body<R: Read, W: Write>(solver: &Solver, r: R, w: W) -> Result<()> {
+    if solver.done != solver.t {
+        return Err(Error::Format("Puzzle not solved yet".into()));
+    }
+    let mut hdr = b"KTLK\x01".to_vec();
+    hdr.extend_from_slice(&solver.t.to_be_bytes());
+    hdr.extend_from_slice(&solver.n_be);
+    crate::stream::open_stream_stealth(&solver.key(), &[AAD, &hdr[..]].concat(), r, w)
+        .map_err(|_| Error::Crypto("Time-lock file is corrupted".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn montgomery_matches_schoolbook() {
+        let m = from_be(&[0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xed]);
+        let mont = Mont::new(&m);
+        let a = from_be(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11]);
+        let b = from_be(&[0x0f, 0xed, 0xcb, 0xa9, 0x87, 0x65, 0x43, 0x21]);
+        let got = mont.from(&mont.mul(&mont.to(&a), &mont.to(&b)));
+        assert_eq!(got, mulmod(&a, &b, &m));
+        // Fermat: 2^(p−1) ≡ 1 (mod p), p = 2^127 − 1
+        let p = from_be(&[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut pm1 = p.clone();
+        pm1[0] -= 1;
+        assert_eq!(Mont::new(&p).pow(&[2], &pm1), vec![1]);
+        assert!(probably_prime(&p, 20).unwrap());
+        assert!(!probably_prime(&mul(&p, &from_be(&[0x01, 0x0b])), 20).unwrap());
+    }
+
+    #[test]
+    fn lock_and_solve_roundtrip() {
+        let data = b"zaman kapsulu: 2030'da ac".repeat(100);
+        let t = 5000;
+        let mut f = Vec::new();
+        lock(t, &data[..], &mut f).unwrap();
+        let mut r = &f[..];
+        let (tt, n) = read_header(&mut r).unwrap();
+        assert_eq!(tt, t);
+        let mut s = Solver::new(&n, tt);
+        assert!(open_body(&s, r, &mut Vec::new()).is_err(), "not solved yet");
+        assert!(!s.step(1234));
+        // Kaldığı yerden devam.
+        let cp = s.checkpoint();
+        let mut s2 = Solver::new(&n, tt);
+        assert!(s2.resume(&cp));
+        assert_eq!(s2.done(), 1234);
+        assert!(s2.step(u64::MAX));
+        let mut out = Vec::new();
+        open_body(&s2, r, &mut out).unwrap();
+        assert_eq!(out, data);
+        // Bir adım eksik/fazla → yanlış anahtar.
+        let mut short = Solver::new(&n, tt - 1);
+        short.step(u64::MAX);
+        let mut fake = Solver::new(&n, tt);
+        fake.x = short.x.clone();
+        fake.done = tt;
+        assert!(open_body(&fake, r, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn rate_is_measured() {
+        let r = squarings_per_second(100).unwrap();
+        assert!(r > 1000, "{r}");
+    }
+}

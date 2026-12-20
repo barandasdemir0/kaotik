@@ -1,7 +1,7 @@
 //! Uygulama giriş parolaları için **hash** (şifreleme değil). Veritabanında yalnızca
 //! PHC dizesi (`$argon2id$v=19$m=...`) saklanır; parola geri elde edilemez.
 use crate::error::{Error, Result};
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 
 /// Argon2id: 64 MiB bellek, 3 iterasyon, 1 paralellik (OWASP/RFC 9106 ile uyumlu).
@@ -10,22 +10,46 @@ fn hasher() -> Result<Argon2<'static>> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-/// Parolayı hash'ler; dönen PHC dizesi tuz ve parametreleri içerir.
+/// Parolayı hash'ler; dönen PHC dizesi tuz ve parametreleri içerir. Argon2 çalışma belleği
+/// iş bitince sıfırlanır (`crypto::argon2id_into`).
 pub fn hash_password(password: &str) -> Result<String> {
+    use argon2::password_hash::Output;
     let salt = SaltString::generate(&mut OsRng);
-    hasher()?
-        .hash_password(password.as_bytes(), &salt)
-        .map(|h| h.to_string())
-        .map_err(|e| Error::Crypto(e.to_string()))
+    let mut salt_buf = [0u8; 64];
+    let salt_bytes = salt.decode_b64(&mut salt_buf).map_err(|e| Error::Crypto(e.to_string()))?;
+    let a = hasher()?;
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    crate::crypto::argon2id_into(&a, password.as_bytes(), salt_bytes, &mut out[..])?;
+    let phc = PasswordHash {
+        algorithm: argon2::ARGON2ID_IDENT,
+        version: Some(Version::V0x13.into()),
+        params: a.params().try_into().map_err(|e: argon2::password_hash::Error| Error::Crypto(e.to_string()))?,
+        salt: Some(salt.as_salt()),
+        hash: Some(Output::new(&out[..]).map_err(|e| Error::Crypto(e.to_string()))?),
+    };
+    Ok(phc.to_string())
 }
 
-/// Sabit zamanlı doğrulama. Bozuk/yabancı hash → `false`.
+/// Sabit zamanlı doğrulama. Bozuk/yabancı hash → `false`. Hash'teki parametreler sınırlanır
+/// (zararlı bir kayıt aşırı bellek/süre isteyemez); çalışma belleği sıfırlanır.
 pub fn verify_password(password: &str, phc: &str) -> bool {
+    use subtle::ConstantTimeEq;
     let Ok(parsed) = PasswordHash::new(phc) else { return false };
-    if parsed.algorithm.as_str() != "argon2id" {
+    if parsed.algorithm != argon2::ARGON2ID_IDENT || parsed.version.is_some_and(|v| v != 0x13) {
         return false;
     }
-    Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok()
+    let (Ok(params), Some(salt), Some(expected)) = (Params::try_from(&parsed), parsed.salt, parsed.hash) else {
+        return false;
+    };
+    if params.m_cost() > 1024 * 1024 || params.t_cost() > 64 || params.p_cost() > 16 {
+        return false;
+    }
+    let mut salt_buf = [0u8; 64];
+    let Ok(salt_bytes) = salt.decode_b64(&mut salt_buf) else { return false };
+    let mut out = zeroize::Zeroizing::new(vec![0u8; expected.len()]);
+    let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    crate::crypto::argon2id_into(&a, password.as_bytes(), salt_bytes, &mut out).is_ok()
+        && bool::from(out.as_slice().ct_eq(expected.as_bytes()))
 }
 
 /// Kayıtlı hash eski/zayıf parametrelerle mi üretilmiş? (girişte yeniden hash'lemek için)
@@ -46,5 +70,16 @@ mod tests {
         assert!(!verify_password("yanlis", &h));
         assert!(!verify_password("x", "garbage"));
         assert!(!needs_rehash(&h));
+    }
+
+    /// Crate'in kendi yoluyla üretilen (eski) hash'ler doğrulanır, yeni hash'leri de crate doğrular.
+    #[test]
+    fn compatible_with_argon2_crate_both_ways() {
+        use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+        let old = hasher().unwrap().hash_password(b"eski kayit", &SaltString::generate(&mut OsRng)).unwrap().to_string();
+        assert!(verify_password("eski kayit", &old));
+        assert!(!verify_password("eski kayiT", &old));
+        let new = hash_password("yeni kayit").unwrap();
+        assert!(Argon2::default().verify_password(b"yeni kayit", &PasswordHash::new(&new).unwrap()).is_ok());
     }
 }

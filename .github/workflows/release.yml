@@ -1,0 +1,169 @@
+name: Release
+
+# `v*` etiketi itildiğinde:
+#   1. Linux (tekrarlanabilir), Windows ve macOS (Apple Silicon + Intel) ikilileri derlenir; her
+#      ikili kendi makinesinde öz testini (bilinen-cevap testleri) geçmek zorundadır.
+#   2. SHA256SUMS → Kaotik'in kendi üçlü imzası (Ed25519 + ML-DSA-87 + SLH-DSA).
+#   3. SBOM (CycloneDX: hangi crate'in hangi sürümü ikilide) ve SLSA derleme kökeni (provenance)
+#      GitHub tarafından imzalanır: "bu ikili bu depodaki bu commit'ten, bu iş akışıyla derlendi".
+#   İmzasız sürüm yayımlanmaz.
+#
+# Bir kez kurulum (bkz. KULLANIM_KILAVUZU.md "Sürüm imzalama"):
+#   kaotik sign-keygen -o release --protect
+#   keys/release.sigpub dosyasını depoya ekleyin;
+#   gizli anahtarı base64 olarak KAOTIK_RELEASE_SIGNING_KEY, parolasını KAOTIK_RELEASE_KEY_PASSWORD
+#   adıyla depo "Secrets"ına ekleyin.
+#
+# Kuru çalıştırma: PR'larda ve elle ("Run workflow") aynı derleme matrisi + öz testler + SBOM +
+# SHA256SUMS üretilir, ama imzalanmaz ve yayımlanmaz. Böylece ilk gerçek etiketten önce tüm
+# platformların derlendiği görülür.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Dosya adlarındaki sürüm: etikette etiket adı, kuru çalıştırmada "dryrun".
+  REL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dryrun' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: x86_64-linux
+          - os: windows-latest
+            name: x86_64-windows
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+          - os: macos-latest
+            name: aarch64-macos
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            name: x86_64-macos
+            target: x86_64-apple-darwin
+            cross: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: "Build (Linux, reproducible: two paths, identical hashes)"
+        if: runner.os == 'Linux'
+        run: |
+          scripts/reproducible_build.sh dist
+          mv dist/kaotik "dist/kaotik-${REL}-${{ matrix.name }}"
+      - name: Build (Windows / macOS)
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo build --release --locked --offline --bin kaotik --target ${{ matrix.target }}
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/kaotik${{ matrix.exe }}" "dist/kaotik-${REL}-${{ matrix.name }}${{ matrix.exe }}"
+      - name: Self-test on the target machine
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: dist/kaotik-*${{ matrix.exe }} selftest
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kaotik-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  dry-run:
+    needs: build
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SBOM (CycloneDX)
+        run: |
+          (cd "$RUNNER_TEMP" && cargo install cargo-cyclonedx --locked) # vendored kaynak dışında kur
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
+          python3 -c "import json;d=json.load(open('kaotik-sbom.json'));assert d['bomFormat']=='CycloneDX';print(len(d['components']),'components')"
+      - name: Checksums (not signed, not published)
+        run: |
+          cd dist
+          sha256sum kaotik-* | tee SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # sürüm oluşturma
+      id-token: write # SLSA köken imzası (Sigstore, anahtarsız)
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SBOM (CycloneDX)
+        run: |
+          (cd "$RUNNER_TEMP" && cargo install cargo-cyclonedx --locked) # vendored kaynak dışında kur
+          cargo cyclonedx --format json --spec-version 1.5 --override-filename kaotik-sbom
+          mv kaotik-sbom.json "dist/kaotik-${REL}-sbom.cdx.json"
+      - name: Checksums
+        run: |
+          cd dist
+          chmod +x kaotik-*-linux kaotik-*-macos
+          sha256sum kaotik-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Sign with Kaotik (triple signature)
+        env:
+          KAOTIK_RELEASE_SIGNING_KEY: ${{ secrets.KAOTIK_RELEASE_SIGNING_KEY }}
+          KAOTIK_PASSWORD: ${{ secrets.KAOTIK_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KAOTIK_RELEASE_SIGNING_KEY" ] || [ ! -f keys/release.sigpub ]; then
+            echo "::error::Signing key secret or keys/release.sigpub missing; refusing to publish an unsigned release."
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release.sigkey"
+          printf '%s' "$KAOTIK_RELEASE_SIGNING_KEY" | base64 -d > "$key"
+          bin="dist/kaotik-${REL}-x86_64-linux"
+          "$bin" sign -i dist/SHA256SUMS --key "$key" -o dist/SHA256SUMS.sig
+          shred -u "$key" 2>/dev/null || rm -f "$key"
+          # Yayımlamadan önce depodaki açık anahtarla doğrula.
+          "$bin" verify-sig -i dist/SHA256SUMS --sig dist/SHA256SUMS.sig --pub keys/release.sigpub
+          cp keys/release.sigpub dist/
+      - name: SLSA build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "dist/kaotik-*"
+      - name: SBOM attestation
+        uses: actions/attest-sbom@v4
+        with:
+          subject-path: "dist/kaotik-${{ env.REL }}-x86_64-linux"
+          sbom-path: "dist/kaotik-${{ env.REL }}-sbom.cdx.json"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$REL" dist/* --title "$REL" --notes "Doğrulama:
+          sha256sum -c SHA256SUMS --ignore-missing
+          kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub
+          gh attestation verify <ikili> --repo ${GITHUB_REPOSITORY}   # SLSA kökeni
+          Linux ikilisi tekrarlanabilir: scripts/reproducible_build.sh aynı SHA-256'yı üretir.
+          Her ikili açılışta öz testini çalıştırır (kaotik selftest)."

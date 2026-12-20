@@ -4,6 +4,10 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
+  # Yeni yayımlanan açıklar (RustSec) kod değişmese de her hafta yakalansın.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
 
 jobs:
   test:
@@ -13,8 +17,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Software TPM for the TPM-sealing test
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y swtpm tpm2-tools
       - name: Test (offline, vendored)
         run: cargo test --release --offline --features ffi
       - name: Build C library
@@ -22,57 +29,87 @@ jobs:
       - name: Python binding smoke test
         if: runner.os == 'Linux'
         run: cd bindings/python && python3 test_kaotik.py
+      - name: Old and new file formats still open (fixtures)
+        if: runner.os != 'Windows'
+        run: |
+          cargo build --release --offline --bin kaotik
+          target/release/kaotik selftest
+          scripts/compat_check.sh target/release/kaotik
+      - name: libcrux portable path (CPUs without AVX2) against official vectors
+        if: runner.os == 'Linux'
+        run: cargo test --release --offline --test kat
+        env:
+          LIBCRUX_DISABLE_SIMD256: "1"
+          CARGO_TARGET_DIR: target/portable
+
+  # Kriptografik çekirdek tek başına: çevre modülleri (extras) olmadan derlenir ve sınanır. Çekirdekten
+  # çevreye tek bir başvuru eklenirse bu iş derlemede kırılır.
+  core-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --offline --lib --tests --no-default-features -- -D warnings
+      - run: cargo test --release --offline --no-default-features
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --offline --features ffi --all-targets -- -D warnings
+
+  reproducible:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Two builds in different paths must be byte-identical
+        run: scripts/reproducible_build.sh
 
   vendor-integrity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Verify vendored sources against vendor_hashes.txt
         run: scripts/vendor_hashes.sh --check
+      # Windows ve macOS dosya sistemleri büyük/küçük harfe duyarsız: README.md ile Readme.md
+      # aynı dosyaya düşer ve cargo'nun sağlama denetimi kırılır.
+      - name: No case-insensitive path collisions in vendor/
+        run: |
+          dup=$(git ls-files vendor | tr 'A-Z' 'a-z' | sort | uniq -d)
+          if [ -n "$dup" ]; then echo "Case collision: $dup"; exit 1; fi
 
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - name: Build wasm library
         run: cargo build --release --offline --lib --target wasm32-unknown-unknown --features wasm
 
-  tauri:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: System libraries for Tauri 1
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: Use crates.io (Tauri deps are not vendored)
-        run: rm .cargo/config.toml
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Build frontend (distDir)
-        run: cd tauri-app && npm ci && npm run build
-      - name: Check desktop app
-        run: cd tauri-app/src-tauri && cargo check
-
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Use crates.io (cargo-audit is not vendored)
-        run: rm .cargo/config.toml
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      # audit-check eylemi hâlâ Node 20 kullanıyor; cargo-audit doğrudan çalıştırılır.
+      # Bilinen bir açık varsa çıkış kodu sıfırdan farklıdır ve iş kırmızı olur.
+      - name: Install cargo-audit (outside the vendored source)
+        run: cd "$RUNNER_TEMP" && cargo install cargo-audit --locked
+      - run: cargo audit
 
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
       - name: Use crates.io (fuzz deps are not vendored)
         run: rm .cargo/config.toml
@@ -81,3 +118,42 @@ jobs:
         run: |
           cd fuzz
           for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done
+
+  # Zamanlama sızıntısı (dudect): S-kutusu, GF(2⁸), Shamir birleştirme, AEAD etiket denetimi.
+  # Sabit / rastgele girdi sınıfları arasında Welch t-testi; |t| > 10 üç ölçümde birden → başarısız.
+  timing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
+      - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
+
+  # ARM64 (NEON S-kutusu yolu, kaotik altın vektörler, libcrux NEON) qemu altında.
+  arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
+      # libcrux ML-KEM / ML-DSA NEON yolu: resmî vektörler ve hibrit KEM / imza.
+      - run: |
+          cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade hybrid selftest
+          cargo test --release --offline --test kat --target aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+
+  # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
+  # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      # Depo klasöründe `cargo install` vendored kaynağa (.cargo/config.toml) takılır: dışarıda kur.
+      - name: Install Kani
+        run: cd "$RUNNER_TEMP" && cargo install --locked kani-verifier && cargo kani setup
+      - run: cargo kani --output-format terse

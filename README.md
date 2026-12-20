@@ -1,219 +1,179 @@
-# Kaotik — Rust crypto library and CLI
+# Kaotik
 
-> **Yeni (uygulamalara gömmek için):** `kaotik::hybrid` (X25519+ML-KEM-1024, Ed25519+ML-DSA-87, XChaCha20-Poly1305), `kaotik::ratchet` (kuantum sonrası, başlığı şifreli Double Ratchet), `kaotik::group` (grup sohbeti), `kaotik::hashsig` (SLH-DSA), `kaotik::stream` (büyük dosyalar), `kaotik::keystore` (anahtar saklama, OS anahtar zinciri), `kaotik::passhash` (Argon2id). Bağlamalar: C (`include/kaotik.h`), Python (`bindings/python`), WebAssembly (`bindings/js`). Ayrıntılar: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md).
+Rust ile yazılmış, kuantum sonrası dosya şifreleme kütüphanesi ve komut satırı aracı.
+Windows, Linux ve macOS'ta çalışır. Çöp toplayıcı yoktur; `unsafe` kod yalnızca SIMD komutlarında,
+belleği güvenli sıfırlamada, işletim sistemi çağrılarında ve C arayüzünde (FFI) kullanılır.
 
-Platform-independent encryption. **Kyber:** NIST FIPS 203 ML-KEM (Kyber-768), kuantum direnci. **Kaotik modu:** 8 katman hibrit kaotik + permütasyon + S-box + AES-256-GCM. **AES modu:** yalnizca AES-256-GCM (NIST standart), yani kaotik katman bu modda bilincli olarak kapali. Paroladan anahtar: **Argon2id** (yeni dosyalar) veya PBKDF2 (eski dosyalar, geri uyumlu). Windows, Linux, macOS.
+> *Post-quantum file encryption library and CLI in Rust. Keys combine three independent math
+> families (X25519 + ML-KEM-1024 + HQC-256); signatures combine Ed25519 + ML-DSA-87 + SLH-DSA.
+> Output files carry no header and are indistinguishable from random bytes.*
 
-Kisa ozet: Kaotiklik bu projede vardir ve ana moddur; sadece `--mode aes` secilirse kaotik katman kullanilmaz.
+## Ne yapar?
 
----
+| Kullanım | Komutlar | Dayandığı matematik |
+|---|---|---|
+| **Anahtarla şifreleme** (önerilen, parolasız) | `keygen`, `seal`, `open` | X25519 (eliptik eğri) + ML-KEM-1024 (kafes, FIPS 203) + HQC-256 (hata düzelten kod, FIPS 207) |
+| **Parolayla şifreleme** | `encrypt`, `decrypt` | Argon2id → üç bağımsız anahtar: 8 katman kaotik + XChaCha20-Poly1305 + AES-256-GCM |
+| **İmzalama** | `sign-keygen`, `sign`, `verify-sig` | Ed25519 + ML-DSA-87 (FIPS 204) + SLH-DSA (FIPS 205) |
 
-## Programın çalışma mantığı
+Her durumda bir saldırganın **birbirinden bağımsız problemlerin hepsini birden** çözmesi gerekir:
+biri (örneğin kuantum bilgisayarla X25519) kırılsa bile diğerleri korur.
 
-### Ne şifrelenir?
+- **Etiketsiz dosyalar:** yeni `encrypt` (v12) ve `seal` (v4/v5) çıktılarında sihirli sözcük, sürüm
+  ya da alıcı sayısı yoktur; ilk bayttan son bayta rastgele veriden ayırt edilemez (Elligator 2 +
+  Kemeleon). Dışarıdan yalnızca boyut görünür, o da yuvarlanır (PADMÉ ya da `--size-class`).
+- **Boyut sınırı yok:** büyük dosyalar sabit bellekle, tüm çekirdeklerde akış hâlinde işlenir.
+- **Eski dosyalar her zaman açılır;** `kaotik migrate` eski biçimleri günceline taşır.
 
-Program **dosya** (veya veri akışı) şifreler. Yani:
+## Hızlı başlangıç
 
-- **Dosya şifreleme:** `--input` ile verdiğin **herhangi bir dosyanın içeriği** şifrelenir. Dosya türü fark etmez: metin (.txt), resim (.jpg, .png), video (.mp4), PDF, zip, vs. Program dosyayı **byte byte** okuyup şifreleyip `--output` ile verdiğin yeni dosyaya yazar.
-- **Sadece metin** şifrelemek istersen: metni bir `.txt` dosyasına kaydedip o dosyayı şifreleyebilirsin; veya metni komut satırından borulayıp stdin ile verebilirsin (`echo "gizli metin" | kaotik encrypt --input - --output - ...`).
-
-Özet: **Girdi = bir dosya yolu veya stdin.** Program o girdinin **tüm içeriğini** (ne olursa olsun: metin, ikili veri) şifreler; çıktı da bir dosya veya stdout olur.
-
----
-
-Program **komut satırı (CLI)** çalışır: `kaotik <komut> <seçenekler>`.
-
-| Komut | Ne yapar |
-|-------|----------|
-| **encrypt** | Bir dosyayı (veya stdin) şifreler; çıktıyı dosyaya (veya stdout) yazar. Mod: `kaotik`, `aes` veya `kyber`. |
-| **decrypt** | Şifreli dosyayı açar; aynı parola ve (Kyber’da) anahtar dosyası gerekir. |
-| **verify** | Dosyanın Kaotik formatında olup olmadığını kontrol eder (parola gerekmez, içerik çözülmez). |
-
-**Üç mod:**
-
-1. **kaotik** — Parola + 8 katman kaotik (XOR, permütasyon, S-box) + AES-256-GCM. Tek parola yeter; büyük dosyalar için bellekte tutulur (max 256 MiB).
-2. **aes** — Sadece parola + AES-256-GCM, 64 KiB bloklarla (streaming). Büyük dosyalar için uygun.
-3. **kyber** — NIST Kyber-768 (kuantum direnci). Şifrelerken bir **anahtar dosyası** (örn. `secret.key`) oluşturulur; bu dosya parola ile korunur. Çözerken hem parola hem bu anahtar dosyası gerekir.
-
-Parola: En az 16 karakter, büyük harf + rakam + özel karakter. İstersen `KAOTIK_PASSWORD` ortam değişkeni ile verebilirsin (komut satırında görünmez).
-
----
-
-## Nasıl çalıştırılır?
-
-### 1. Derleme (bir kez)
-
-Rust kurulu olmalı ([rustup.rs](https://rustup.rs)). Proje klasöründe:
-
-```bash
-cd kaotik
-cargo build --release
-```
-
-- **Windows:** `kaotik\target\release\kaotik.exe`
-- **Linux/macOS:** `kaotik/target/release/kaotik`
-
-Bu dosyayı PATH’e ekleyebilir veya tam yolu ile çağırabilirsin.
-
-### 2. Şifreleme
-
-```bash
-# Kaotik mod (varsayılan)
-kaotik encrypt --input belge.txt --output belge.kaos --password "GüçlüParola16!"
-
-# AES mod (büyük dosyalar)
-kaotik encrypt --input video.mp4 --output video.kaos --mode aes --password "GüçlüParola16!"
-
-# Kyber mod (anahtar dosyası oluşur)
-kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "GüçlüParola16!" --key-out benim.key
-```
-
-### 3. Çözme
-
-```bash
-# Kaotik veya AES
-kaotik decrypt --input belge.kaos --output belge_acik.txt --password "GüçlüParola16!" --mode kaotik
-
-# Kyber (anahtar dosyası gerekir)
-kaotik decrypt --input gizli.kaos --output gizli_acik.txt --mode kyber --password "GüçlüParola16!" --key-file benim.key
-```
-
-### 4. Doğrulama ve yardım
-
-```bash
-kaotik verify --input belge.kaos
-kaotik --version
-kaotik --help
-kaotik encrypt --help
-```
-
-**Stdin/stdout:** `--input -` ve `--output -` ile borulama yapılabilir (örn. `kaotik encrypt --input - --output - --mode aes --password "..." < dosya.txt > dosya.kaos`).
-
----
-
-## Son adımlar — hazırlık ve sanal PC'de deneme
-
-### Şu an (kendi bilgisayarında) yapacakların
-
-1. **Proje klasörüne gir:** `cd c:\Users\Baran\Desktop\KaotikSifrelemeGUI\kaotik`
-2. **Release derle:** `cargo build --release`  
-   → Çıktı: `target\release\kaotik.exe` (Windows)
-3. **İsteğe bağlı test:** `cargo test`  
-   → Hata yoksa devam et.
-4. **Sanal PC’ye taşınacaklar:**  
-   - `kaotik.exe` → `target\release\kaotik.exe` dosyasını VM’e kopyala.  
-   - İstersen bir test dosyası da hazırla (örn. `test.txt` içine birkaç satır yaz).
-
-### Sanal PC’de (Windows) deneme
-
-1. **kaotik.exe**’yi VM’de bir klasöre koy (örn. `Masaüstü\kaotik` veya `C:\kaotik`).
-2. **PowerShell veya CMD** aç; o klasöre geç:  
-   `cd Masaüstü\kaotik` (veya `cd C:\kaotik`).
-3. **Test dosyası oluştur:**  
-   `echo Merhaba bu sifreli olacak > test.txt`
-4. **Şifrele:**  
-   `.\kaotik.exe encrypt --input test.txt --output test.kaos --password "TestParola16!Ab"`
-5. **Doğrula:**  
-   `.\kaotik.exe verify --input test.kaos`  
-   → "OK: file structure valid." görmelisin.
-6. **Çöz:**  
-   `.\kaotik.exe decrypt --input test.kaos --output test_acik.txt --password "TestParola16!Ab" --mode kaotik`
-7. **Karşılaştır:**  
-   `type test_acik.txt`  
-   → "Merhaba bu sifreli olacak" (ve boş satır) görünmeli.
-
-Sanal PC’de Rust kurmaya gerek yok; sadece **kaotik.exe** yeterli. Linux VM’de ise orada `cargo build --release` yapıp `target/release/kaotik` kullanırsın (veya Linux için kendi makinede cross-compile edebilirsin).
-
----
-
-## Build (geliştirici)
-
-Requires Rust (rustup). From the `kaotik` directory:
+Derleme ([Rust](https://rustup.rs) gerekir; bağımlılıklar depoda, internet gerekmez):
 
 ```bash
 cargo build --release
+# ikili: target/release/kaotik  (Windows: target\release\kaotik.exe)
 ```
 
-Binary: `target/release/kaotik.exe` (Windows) or `target/release/kaotik` (Unix).
+### Anahtarla (önerilen)
 
-**Windows:** Varsayılan olarak MSVC toolchain kullanın (`rustup default stable-x86_64-pc-windows-msvc`). `pqcrypto-kyber` genelde saf Rust/assembly ile derlenir; sorun olursa Visual Studio Build Tools veya `cargo build` hata çıktısına göre ek bağımlılık gerekebilir.
-
-## Offline / Sıfır bağımlılık
-
-Tüm kaynakları projeye alıp internetsiz derlemek için:
-
-1. İlk kez (internet açıkken): `.cargo/config.toml` içinde `offline = true` satırını geçici kapatın, `cargo vendor vendor/` çalıştırın, sonra config’i geri açın.
-2. Sonrasında: `.\build_offline.ps1` ile offline derleme.
-3. Vendor hash’leri ve tam adımlar: **[OFFLINE_BUILD.md](OFFLINE_BUILD.md)**.
-
-## Usage (özet)
-
-Tüm komut örnekleri yukarıdaki **Nasıl çalıştırılır?** bölümünde. Parola kuralları: en az 16 karakter, bir büyük harf, bir rakam, bir özel karakter; zayıf parola listesinde olmamalı.
-
-**Güvenlik:** Parolayı mümkünse `KAOTIK_PASSWORD` ortam değişkeni ile verin; `--password` işlem listesinde görünebilir. Hassas bellek kullanım sonrası sıfırlanır; Kyber sabit-zamanlı karşılaştırma ve rejection sampling kullanır. Bozuk/zararlı dosyaya karşı: AES chunk boyutu en fazla 16 MiB, Kyber KEM ciphertext uzunluğu sınırlıdır. **Bu yazılım bağımsız bir güvenlik denetiminden geçmemiştir;** yüksek risk senaryolarında dikkatli kullanın. Bağımlılıkları (`cargo update`, güvenlik yamaları) güncel tutun.
-
-### KDF ve nonce/salt politikası
-
-1. Yeni dosyalarda varsayılan KDF `Argon2id` kullanılır: `m_cost=65536` (64 MiB), `t_cost=3`.
-2. Eski dosyalar için geri uyumluluk amacıyla `PBKDF2-SHA512` (`500_000` iterasyon) desteklenir.
-3. Her yeni şifrelemede rastgele `salt` ve `nonce` üretilir; aynı parola/girdi ile bile metadata tekrar etmez.
-4. AES streaming modunda her blok için `nonce_for_chunk` ile benzersiz nonce türetilir.
-
-## Tests
+Tahmin edilecek bir parola yoktur; anahtar 256 bit rastgeledir.
 
 ```bash
-cargo test
-cargo test --release -- --ignored   # kaotik boyut limiti testi (257 MiB)
+kaotik keygen -o ben                                   # ben.key (gizli, 0600) + ben.pub (paylaşılır)
+kaotik seal -i belge.pdf -o belge.kpq --to ben.pub     # birden çok --to verilebilir
+kaotik open -i belge.kpq -o belge.pdf --key ben.key
 ```
 
-## CI
+Başkasına göndermek için onun `.pub` dosyasıyla `seal` edin ve `kaotik fingerprint onun.pub`
+çıktısını (onaltılık + 12 kelime) onunla telefonda ya da yüz yüze karşılaştırın.
 
-GitHub Actions: `.github/workflows/ci.yml` — `cargo fmt --check`, `cargo build --release`, `cargo test`, `cargo clippy`.
-
-## C FFI
-
-Python/Go/C gibi dillerden çağrı için:
+### Parolayla
 
 ```bash
-cargo build --release --features ffi
+export KAOTIK_PASSWORD='mavi-kedi-yagmur-kalem-orman'  # ya da: --password-file <dosya>
+kaotik encrypt -i belge.txt -o belge.kao
+kaotik decrypt -i belge.kao -o belge.txt
 ```
 
-Oluşan kütüphanede `kaotik_encrypt_aes`, `kaotik_decrypt_aes`, `kaotik_verify_file` export edilir. Header üretmek için `cbindgen` kullanılabilir.
+Parola kuralı: en az 16 karakter, yaygın parola listesinde olmamalı ve kalıp farkındalıklı tahmine
+göre en az 64 bit güç (sözlük sözcükleri, yıllar, klavye dizileri ve leetspeak düşük puan alır).
+`kaotik check-password` gücü gösterir. Birkaç rastgele sözcükten oluşan uzun bir parola en iyisidir.
+`--password` da kabul edilir, ama süreç listesinde görünebilir.
 
-## Tauri GUI (cross-platform)
-
-Rust motorunun ustune Tauri tabanli bir masaustu arayuzu eklendi:
-
-1. Konum: `tauri-app/`
-2. Destek: Windows, Linux, macOS
-3. Akislar: encrypt, decrypt, verify ve parola politikasi dogrulama
-
-Calistirma:
+### İmzalama
 
 ```bash
-cd tauri-app
-npm install
-npm run tauri dev
+kaotik sign-keygen -o yayin                            # yayin.sigkey (gizli) + yayin.sigpub
+kaotik sign -i program.zip --key yayin.sigkey          # program.zip.sig
+kaotik verify-sig -i program.zip --pub yayin.sigpub    # üç imzanın üçü de geçerli olmalı
 ```
 
-Uretim build:
+Tüm komutlar ve seçenekler: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) ve `kaotik <komut> --help`.
+
+## Parola modları
+
+`encrypt --mode` üç değer alır. Çözerken aynı `--mode` verilir (varsayılan `kaotik`).
+
+| Mod | Ne yapar | Ne zaman |
+|---|---|---|
+| `kaotik` (varsayılan) | v12: Argon2id (64 MiB) + HKDF-SHA512 → kaotik katmanlar, XChaCha20-Poly1305 ve AES-256-GCM için üç bağımsız anahtar; 1 MiB'lık parçalar, etiketsiz | Genel kullanım |
+| `aes` | AES v8: Argon2id + AES-256-GCM, 64 KiB'lık parçalar; başlık, parça sırası ve son parça doğrulanır | Hız öncelikliyse |
+| `kyber` | Eski Kyber-768 modu (yalnızca kafes, hibrit değil); gizli anahtar ayrı dosyaya yazılır (`--key-out` / `--key-file`) | Yalnızca uyumluluk; yeni işlerde `seal` kullanın |
+
+`--strong-kdf` (kaotik mod) Argon2id'yi 2 GiB belleğe çıkarır (RFC 9106 birinci öneri). Bu profil
+dosyada iz bırakmaz, bu yüzden çözerken de `--strong-kdf` verilmelidir.
+
+`kaotik verify -i dosya` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v9–v11) yapısını
+parola olmadan denetler. Etiketsiz dosyalar (`encrypt` v12, `seal` v4/v5) tasarım gereği tanınamaz;
+onlar yalnızca doğru parola ya da anahtarla açılarak doğrulanır.
+
+## Öne çıkanlar
+
+- **Birden çok alıcı** (`--to` tekrarlanır), **eşikli açma** (`seal --threshold 2`: K alıcı birlikte açar).
+- **Anahtar koruma:** Shamir payları (`keygen --split 3/5`), YubiKey (`--yubikey 2`), TPM 2.0 (`--tpm`),
+  parola kilidi (`--protect`), işletim sistemi anahtar zinciri (`--features keyring`), 27 kelimelik kâğıt yedek.
+- **Anahtar yaşam döngüsü:** son kullanma (`--expires`), iptal sertifikası (`revoke`), alıcı değiştirme
+  (`rekey`), ana anahtarla onaylı kartlar (`certify`, `seal --trust`).
+- **Gönderen imzası** şifrenin içinde (`--sign-with`, `--from`).
+- **Klasör şifreleme:** dosya adları ve yapı da gizli.
+- **İnkâr edilebilir dosya** (iki parola, iki içerik), **Reed–Solomon onarım verisi** (`--repair 5`),
+  **zaman kilidi** (`timelock-lock --duration 24h`).
+- **Öz test:** her açılışta bilinen-cevap denetimi (ML-KEM, ML-DSA, HQC dahil).
+- `completions` (bash/zsh/fish/powershell/elvish), `man`, `info`, ilerleme çubuğu.
+
+## Güvenlik
+
+Ayrıntılı tehdit modeli: [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md). Bayt düzeyinde biçimler: [FORMAT.md](FORMAT.md).
+
+- **Kriptografik çekirdek:** ML-KEM-1024 ve ML-DSA-87 Cryspen **libcrux** ile çalışır; ML-KEM kodu
+  biçimsel olarak doğrulanmıştır (hax/F*). Testler libcrux'u RustCrypto uygulamasıyla rastgele
+  girdilerde bayt bayt karşılaştırır; ilkeller NIST ACVP ve HQC resmî vektörleriyle sınanır.
+- **Çekirdek / çevre ayrımı:** güvenlik iddiası yalnızca çekirdek modüllere dayanır; sınırı derleyici
+  denetler (`cargo build --lib --no-default-features` yalnızca çekirdeği derler).
+- **Yan kanallar:** sabit zamanlı S-kutusu ve karşılaştırmalar (dudect ölçümü CI'da); anahtarlar
+  kullanımdan sonra sıfırlanır, kilitli bellekte tutulur, core dump kapalıdır.
+- **Doğrulama:** Kani biçimsel kanıtları, libFuzzer hedefleri, mutasyon testi, eski biçimlerin sabit
+  dosyalarla uyumluluk testi, tekrarlanabilir derleme.
+- **Kaotik katman** standart bir şifre değildir ve güvenlik iddiası ona dayanmaz. En içtedir ve
+  bağımsız anahtarlıdır: dışındaki iki standart AEAD'den biri sağlam olduğu sürece hiçbir şey sızmaz.
+- **Sınırlar:** yazılım bağımsız bir güvenlik denetiminden geçmemiştir. `slh-dsa` ve `hqc-kem`
+  bağımlılıkları sürüm adayıdır (sürümleri sabit); hibrit tasarım bu yüzden vardır.
+
+## Performans
+
+Hızlandırmalar biçimleri değiştirmez: eski dosyalar açılır, yeni dosyalar önceki sürümle açılır
+(altın vektör testleri).
+
+- Parçalar tüm çekirdeklerde **yerinde** (kopyasız) şifrelenir (`std::thread::scope`); çıktı sıralı yazılır.
+- CLI akışlıdır: dosya belleğe alınmaz, geçici dosyaya yazılıp `fsync` + atomik `rename` ile yerine
+  konur; hata ya da kurcalamada yarım çıktı kalmaz.
+- Kaotik S-kutusu SIMD ile (`pshufb` SSSE3/AVX2, NEON `tbl`) sabit zamanlıdır; aynı çekirdekte 2–4
+  kaydın kaotik üreteci iç içe koşar.
+- Derleme profili: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`.
+
+Ölçüm (`cargo run --release --example bench -- 256`, 4 çekirdekli sanal makine):
+
+| İşlem | Hız |
+|---|---|
+| `seal` / `open` (anahtarla) | ~750–845 / ~690–820 MB/s |
+| AES v8 şifrele / çöz | ~720–755 / ~755 MB/s |
+| Kaotik v12 şifrele / çöz, 100 MB (CLI) | 22 s / 20,5 s (~5 MB/s) |
+
+Parolalı küçük dosyalarda süreyi Argon2id belirler (64 MiB bellek); bu bilinçli olarak yavaştır.
+Kaotik modu tasarım gereği seri bir üreteç sınırlar; çok büyük dosyalar için `seal` ya da `aes` kullanın.
+
+## Geliştirme
 
 ```bash
-cd tauri-app
-npm install
-npm run tauri build
+cargo test --release                                   # tüm testler
+cargo test --release --no-default-features             # yalnızca kriptografik çekirdek
+cargo test --release --test kat                        # resmî NIST / HQC vektörleri
+cargo test --release --lib timing -- --ignored --test-threads=1   # zamanlama (dudect)
+scripts/compat_check.sh target/release/kaotik          # eski biçimler hâlâ açılıyor mu
 ```
 
-## WASM
+CI (`.github/workflows/ci.yml`) her değişiklikte şunları çalıştırır: Windows/macOS/Linux testleri,
+ARM64 (qemu), yalnızca çekirdek derlemesi, clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
+wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş akışının kuru koşusu.
 
-`wasm` feature ile (Kyber hariç) `wasm32-unknown-unknown` hedeflenebilir. Bazı bağımlılıklar WASM’de sınırlı olduğu için ayrı bir feature/alt crate ile denemeniz gerekebilir.
+Çevrimdışı derleme ve bağımlılık bütünlüğü: [OFFLINE_BUILD.md](OFFLINE_BUILD.md).
 
-## Notlar ve sınırlamalar
+## Bağlamalar
 
-| Konu | Açıklama |
-|------|----------|
-| **Integer kaotik çekirdek** | Kaotik modda f64 yerine tam sayı tabanlı durum geçişleri kullanılır. Bu, platformlar arası deterministik davranışı güçlendirir ve sayısal farklılık riskini düşürür. |
-| **Kaotik + büyük dosya** | Kaotik mod tüm plaintext’i belleğe alır (8 katman XOR + permütasyon + S-box). Çok büyük dosyalar için **AES modu** (streaming) kullanın. |
-| **S-box determinizm** | S-box sıralaması artık eşit `f64` değerlerde indeks ile kırılıyor; platformlar arası aynı girdi → aynı S-box. |
-| **Zayıf parola listesi** | Yalnızca sınırlı sayıda yaygın parola engelleniyor. Yüksek güvenlik ortamlarında harici liste (örn. rockyou) veya parola gücü (zxcvbn) entegrasyonu düşünülebilir. |
-| **cargo test (Windows)** | `pqcrypto-kyber` genelde ek C derleyici gerektirmez. Testler çalışmıyorsa MSVC toolchain ve güncel Rust sürümü kullanın. |
+| Platform | Nasıl |
+|---|---|
+| Rust | `kaotik::{hybrid, stream, keystore, passhash, hashsig, ratchet, group}` |
+| C / C++ / Go / Swift / C# | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti) |
+| Python | [`bindings/python/kaotik.py`](bindings/python/kaotik.py) (ctypes, ek bağımlılık yok) |
+| WebAssembly | `--features wasm`, bkz. [`bindings/js/README.md`](bindings/js/README.md) |
+
+## Belgeler
+
+| Belge | İçerik |
+|---|---|
+| [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) | Tüm komutlar, adım adım |
+| [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md) | Tehdit modeli, katmanlı savunma, bilinen sınırlar |
+| [FORMAT.md](FORMAT.md) | Bayt düzeyinde dosya biçimleri (başka dilde yeniden yazılabilecek kadar) |
+| [WHITEPAPER.md](WHITEPAPER.md) | Tasarımın teknik özeti |
+| [ROADMAP.md](ROADMAP.md) | Yapılanlar ve kalanlar |
+| [OFFLINE_BUILD.md](OFFLINE_BUILD.md) | İnternetsiz derleme |

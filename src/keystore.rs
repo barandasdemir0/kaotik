@@ -34,6 +34,13 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
+    /// Güçlü profil: 2 GiB, 1 geçiş, 4 şerit (RFC 9106 §4'ün ilk önerisi). Parola başına
+    /// saldırgana 2 GiB bellek ödetir; GPU/ASIC paralelliğini bellek bant genişliğiyle sınırlar.
+    /// Parametreler kutuda saklandığından açarken ayrıca belirtmek gerekmez.
+    pub fn strong() -> Self {
+        Self { m_cost_kib: 2 * 1024 * 1024, t_cost: 1, p_cost: 4 }
+    }
+
     /// Mobil/düşük bellekli cihazlar için (64 MiB, 3 geçiş — OWASP alt sınırı).
     pub fn moderate() -> Self {
         Self { m_cost_kib: 64 * 1024, t_cost: 3, p_cost: 1 }
@@ -48,9 +55,7 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 3
     }
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password, salt, &mut key[..])
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    crate::crypto::argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password, salt, &mut key[..])?;
     Ok(key)
 }
 
@@ -188,5 +193,28 @@ mod tests {
         unlock_stream("pw", &ct[..], &mut pt).unwrap();
         assert_eq!(pt, b"buyuk dosya");
         assert!(unlock_stream("px", &ct[..], &mut Vec::new()).is_err());
+    }
+
+    /// Profiller sabittir: dosyada saklandıkları için değiştirmek eski kutuları bozmaz,
+    /// ama zayıflatmak yeni kutuları zayıflatır.
+    #[test]
+    fn kdf_profiles_are_pinned() {
+        assert_eq!(KdfParams::default(), KdfParams { m_cost_kib: 262_144, t_cost: 4, p_cost: 1 });
+        assert_eq!(KdfParams::moderate(), KdfParams { m_cost_kib: 65_536, t_cost: 3, p_cost: 1 });
+        assert_eq!(KdfParams::strong(), KdfParams { m_cost_kib: 2_097_152, t_cost: 1, p_cost: 4 });
+        // Güçlü profil açma sınırları içinde kalır (zararlı dosya sınırı 4 GiB).
+        let s = KdfParams::strong();
+        assert!(s.m_cost_kib <= 4 * 1024 * 1024 && s.p_cost <= 16);
+        // Sınırın hemen üstü reddedilir, tam sınır kabul edilir (bellek ayrılmadan önce).
+        let over = KdfParams { m_cost_kib: 4 * 1024 * 1024 + 1, t_cost: 1, p_cost: 1 };
+        assert!(matches!(derive(b"pw", &[0; 32], over), Err(Error::Format(_))));
+        for bad in [
+            KdfParams { m_cost_kib: 8, t_cost: 65, p_cost: 1 },
+            KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 0 },
+            KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 17 },
+        ] {
+            assert!(matches!(derive(b"pw", &[0; 32], bad), Err(Error::Format(_))), "{bad:?}");
+        }
+        assert!(derive(b"pw", &[0; 32], KdfParams { m_cost_kib: 8 * 16, t_cost: 64, p_cost: 16 }).is_ok());
     }
 }
