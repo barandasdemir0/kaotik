@@ -964,6 +964,37 @@ mod tests {
         assert_eq!(&dec[..], &plain[..]);
     }
 
+    /// Birden çok toplu iş (batch: çekirdek başına 32 parça) süren AES v8 dosyası: batch sınırına
+    /// tam denk gelen ve artıklı uzunluklar, şifrelemede ve çözmede.
+    #[test]
+    fn test_aes_multi_batch_roundtrip() {
+        let per_batch = par::batch_len() * AES_CHUNK_SIZE;
+        for len in [2 * per_batch, 2 * per_batch + 1234] {
+            let plain: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8).collect();
+            let mut cipher = Vec::new();
+            encrypt_aes(Cursor::new(&plain[..]), &mut cipher, TEST_PASSWORD).unwrap();
+            let chunks = len.div_ceil(AES_CHUNK_SIZE);
+            assert_eq!(cipher.len(), AES_HDR_LEN + chunks * (4 + crypto::TAG_LEN) + len + 4, "len {len}");
+            let mut dec = Vec::new();
+            decrypt_aes(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap();
+            assert!(dec == plain, "len {len}");
+        }
+    }
+
+    /// v8 parça uzunluk alanı en çok 64 KiB + etiket olabilir; bir fazlası (ardında yeterli veri
+    /// olsa bile) tek tip çözme hatasıyla reddedilir.
+    #[test]
+    fn test_aes_v8_rejects_oversized_chunk_len() {
+        let mut c = Vec::new();
+        encrypt_aes(Cursor::new(&b"x"[..]), &mut c, TEST_PASSWORD).unwrap();
+        c.truncate(AES_HDR_LEN);
+        c.extend_from_slice(&((AES_CHUNK_SIZE + crypto::TAG_LEN + 1) as u32).to_le_bytes());
+        c.extend_from_slice(&vec![0u8; AES_CHUNK_SIZE + crypto::TAG_LEN + 1]);
+        c.extend_from_slice(&0u32.to_le_bytes());
+        let e = decrypt_aes(Cursor::new(&c), &mut Vec::new(), TEST_PASSWORD).unwrap_err();
+        assert!(matches!(&e, Error::Crypto(m) if m == "Decryption failed"), "{e:?}");
+    }
+
     #[test]
     fn test_kyber_roundtrip() {
         let plain = b"Hello, Kyber mode!";
@@ -1229,6 +1260,29 @@ mod tests {
         assert_eq!(dec, plain);
     }
 
+    /// v4 parça uzunluk sınırı tam 16 MiB: sınırdaki uzunluk kabul edilip veri okunmaya çalışılır
+    /// (kesik → G/Ç hatası), bir fazlası veri okunmadan biçim hatasıyla reddedilir.
+    #[test]
+    fn test_aes_legacy_v4_chunk_limit() {
+        let mut head = Vec::new();
+        format::write_header(&mut head, format::VERSION_AES_CHUNKED, format::FORMAT_AES).unwrap();
+        format::write_aes_chunked_start(&mut head, &[3u8; 32], crypto::KDF_ARGON2, &[5u8; 12]).unwrap();
+        for (len, over) in [(16usize << 20, false), ((16 << 20) + 1, true)] {
+            let mut c = head.clone();
+            c.extend_from_slice(&(len as u32).to_le_bytes());
+            c.extend_from_slice(&[0u8; 64]);
+            let d = decrypt_aes(Cursor::new(&c), &mut Vec::new(), TEST_PASSWORD);
+            let v = verify_file(Cursor::new(&c));
+            for r in [d, v] {
+                match r {
+                    Err(Error::Format(_)) => assert!(over, "len {len}"),
+                    Err(Error::Io(_)) => assert!(!over, "len {len}"),
+                    other => panic!("len {len}: {other:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_empty_data_roundtrip() {
         let plain: &[u8] = &[];
@@ -1304,6 +1358,49 @@ mod tests {
         assert!(verify_file(Cursor::new(&cipher)).is_ok());
         let bad: &[u8] = b"KAOS\x00\x00\x01\x00";
         assert!(verify_file(Cursor::new(bad)).is_err());
+        // Eski etiketli biçimler (kaotik v5, AES v8) ve Kyber dosyaları da yapıca doğrulanır.
+        for f in [&include_bytes!("../tests/fixtures/msg.v5.kao")[..], include_bytes!("../tests/fixtures/empty.v5.kao"), include_bytes!("../tests/fixtures/msg.v8.aes")] {
+            verify_file(Cursor::new(f)).unwrap();
+        }
+        let (mut kyber, mut sk) = (Vec::new(), Vec::new());
+        encrypt_kyber(Cursor::new(&plain[..]), &mut kyber, TEST_PASSWORD, &mut sk).unwrap();
+        verify_file(Cursor::new(&kyber)).unwrap();
+        // v9: KDF baytı Argon2id değilse, ya da bilinmeyen (gelecekteki) sürümse reddedilir.
+        let mut buf = apply_random_padding(&plain[..]).unwrap();
+        let mut v9 = cascade::encrypt_v9(TEST_PASSWORD, &mut buf).unwrap().to_vec();
+        v9.extend_from_slice(&buf);
+        verify_file(Cursor::new(&v9)).unwrap();
+        v9[7 + SALT_LEN] ^= 0xff;
+        let e = verify_file(Cursor::new(&v9)).unwrap_err().to_string();
+        assert!(e.contains("Unsupported KDF"), "{e}");
+        let mut future = format::MAGIC.to_vec();
+        future.extend_from_slice(&99u16.to_le_bytes());
+        future.push(format::FORMAT_KAOTIK);
+        future.extend_from_slice(&[0u8; 200]);
+        let e = verify_file(Cursor::new(&future)).unwrap_err().to_string();
+        assert!(e.contains("Unsupported kaotik version"), "{e}");
+        // v9 öneki: başlık + en az iki etiket boyu gövde gerekir.
+        v9[7 + SALT_LEN] ^= 0xff;
+        let min = cascade::HEADER_LEN + cascade::OVERHEAD;
+        verify_file(Cursor::new(&v9[..min])).unwrap();
+        assert!(verify_file(Cursor::new(&v9[..min - 1])).is_err());
+        // Eski kaotik önek: v2'de KDF baytı yok (tuz + nonce), v3+'da var.
+        for (version, need) in [(format::VERSION_LEGACY, SALT_LEN + 12), (format::VERSION_KAOTIK_PADDED, SALT_LEN + 1 + 12)] {
+            let mut f = format::MAGIC.to_vec();
+            f.extend_from_slice(&version.to_le_bytes());
+            f.push(format::FORMAT_KAOTIK);
+            f.extend_from_slice(&vec![0xffu8; need]);
+            verify_file(Cursor::new(&f)).unwrap();
+            assert!(verify_file(Cursor::new(&f[..f.len() - 1])).is_err(), "v{version}");
+        }
+        // AES v3 (tek blok) öneki parça çerçevesi olarak okunmaz; v8 sonlandırıcısız ise reddedilir.
+        let mut v3 = format::MAGIC.to_vec();
+        v3.extend_from_slice(&format::VERSION_CURRENT.to_le_bytes());
+        v3.push(format::FORMAT_AES);
+        v3.extend_from_slice(&[0xffu8; SALT_LEN + 1 + 12 + 64]);
+        verify_file(Cursor::new(&v3)).unwrap();
+        let v8 = include_bytes!("../tests/fixtures/msg.v8.aes");
+        assert!(verify_file(Cursor::new(&v8[..v8.len() - 4])).is_err());
     }
 
     /// v12 gizli biçim: etiket/uzunluk alanı yok, boyut tam hesaplanabilir, kurcalama, kesme,
@@ -1376,6 +1473,10 @@ mod tests {
             let mut dec = Vec::new();
             decrypt_kaotik_seekable(Cursor::new(&file), &mut dec, TEST_PASSWORD).unwrap();
             assert_eq!(dec, visible);
+            // Görünen içerik tam olarak ilk yarıdır: ikinci yarı (gizli ya da rastgele) gerçekten yazıldı.
+            let mut dec = Vec::new();
+            decrypt_kaotik_seekable(Cursor::new(&file[..file.len() / 2]), &mut dec, TEST_PASSWORD).unwrap();
+            assert_eq!(dec, visible);
             let mut dec = Vec::new();
             let r = decrypt_kaotik_seekable(Cursor::new(&file), &mut dec, hidden_pw);
             if with_hidden {
@@ -1386,6 +1487,19 @@ mod tests {
             }
             assert!(decrypt_kaotik_seekable(Cursor::new(&file), &mut Vec::new(), "Wrong-Password-For-Test-99!x").is_err());
         }
+        // Yazıcının flush hatası yutulmaz.
+        struct NoFlush(Vec<u8>);
+        impl Write for NoFlush {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush"))
+            }
+        }
+        let none: Option<(Cursor<&[u8]>, u64, &str)> = None;
+        assert!(encrypt_deniable(Cursor::new(&visible), visible.len() as u64, TEST_PASSWORD, none, 0, NoFlush(Vec::new())).is_err());
         // Normal gizli dosya da aynı fonksiyonla açılır.
         let mut one = Vec::new();
         encrypt_kaotik(Cursor::new(&visible), &mut one, TEST_PASSWORD).unwrap();
@@ -1481,6 +1595,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("disk gone"), "{e}");
+        // AES akış şifrelemesi de düz metni okurken kesintiyi yeniden dener, gerçek hatayı bildirir.
+        let mut c = Vec::new();
+        encrypt_aes(Flaky { data: plain, pos: 0, calls: 0, fail: false }, &mut c, TEST_PASSWORD).unwrap();
+        let mut out = Vec::new();
+        decrypt_aes(Cursor::new(&c), &mut out, TEST_PASSWORD).unwrap();
+        assert_eq!(&out[..], &plain[..]);
+        let e = encrypt_aes(Flaky { data: plain, pos: 0, calls: 0, fail: true }, &mut Vec::new(), TEST_PASSWORD).unwrap_err();
+        assert!(e.to_string().contains("disk gone"), "{e}");
     }
 
     /// Etiketli ama bilinmeyen (gelecekteki) sürüm açık bir hatayla reddedilir.
@@ -1500,6 +1622,69 @@ mod tests {
         let t = Instant::now();
         assert!(decrypt_kaotik(Cursor::new(b"xyz"), &mut Vec::new(), TEST_PASSWORD).is_err());
         assert!(t.elapsed() >= MIN_DECRYPT_DURATION, "{:?}", t.elapsed());
+    }
+
+    /// Eski biçimlerde (v5, v9) okuma tavanı 256 MiB civarındadır: daha uzun bir gövde sonuna kadar
+    /// belleğe okunmaz, tavanda kesilip "too large" ile reddedilir (bellek tüketimi koruması).
+    #[test]
+    fn legacy_bodies_over_the_read_cap_are_cut_off() {
+        struct Count<R>(R, u64);
+        impl<R: Read> Read for Count<R> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(b)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+        }
+        let body = (MAX_KAOTIK_SIZE + (8 << 20)) as u64;
+        for version in [format::VERSION_KAOTIK_PADDED, format::VERSION_KAOTIK_CASCADE] {
+            let mut head = Vec::new();
+            format::write_header(&mut head, version, format::FORMAT_KAOTIK).unwrap();
+            head.extend_from_slice(&[0u8; 32]);
+            head.push(crypto::KDF_ARGON2);
+            let mut r = Count(Cursor::new(head.clone()).chain(std::io::repeat(0).take(body)), 0);
+            let e = decrypt_kaotik(&mut r, &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
+            assert!(e.contains("too large"), "v{version}: {e}");
+            assert!(r.1 < head.len() as u64 + body - (4 << 20), "v{version}: {} bayt okundu", r.1);
+        }
+    }
+
+    /// Konumlanabilir çözme, tuzdan bile kısa etiketsiz girdide akış yoluyla aynı tek tip hatayı
+    /// verir (G/Ç hatası değil): hata türü girdinin uzunluğunu ele vermez.
+    #[test]
+    fn seekable_short_inputs_fail_uniformly() {
+        for n in [0usize, 2, 3, 4, 10, 31, 32, 40, 64, 66, 95, 127] {
+            let f = vec![0x55u8; n];
+            let e = decrypt_kaotik_seekable(Cursor::new(&f), &mut Vec::new(), TEST_PASSWORD).err().unwrap();
+            assert!(matches!(&e, Error::Crypto(m) if m == "Decryption failed"), "n={n}: {e:?}");
+        }
+    }
+
+    /// Etiketin 4 baytı var ama 7 baytlık başlık yarımsa "Truncated header"; etiket bile tam değilse
+    /// gizli biçim yoluna gidilir (orada da reddedilir ama başka bir hatayla).
+    #[test]
+    fn truncated_labeled_header_is_reported_as_such() {
+        for f in [&b"KAOS"[..], &b"KAOS\x0b\x00"[..]] {
+            let e = decrypt_kaotik(Cursor::new(f), &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
+            assert!(e.contains("Truncated header"), "{f:?}: {e}");
+        }
+        let e = decrypt_kaotik(Cursor::new(&b"KAO"[..]), &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
+        assert!(!e.contains("Truncated header"), "{e}");
+    }
+
+    /// Tampon yalnızca kalan süre kadar uyur: 100 ms önce başlamış bir işlem ~20 ms bekler,
+    /// süresi dolmuş olan hiç beklemez.
+    #[test]
+    fn min_decrypt_duration_sleeps_only_the_remainder() {
+        let start = Instant::now().checked_sub(Duration::from_millis(100)).unwrap();
+        let t = Instant::now();
+        enforce_min_decrypt_duration(start);
+        assert!(start.elapsed() >= MIN_DECRYPT_DURATION);
+        assert!(t.elapsed() < Duration::from_millis(150), "{:?}", t.elapsed());
+        let start = Instant::now().checked_sub(Duration::from_millis(500)).unwrap();
+        let t = Instant::now();
+        enforce_min_decrypt_duration(start);
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
     }
 
     /// Konumlanabilir çözme: etiketli eski dosya doğru yola gider; okuyucu dosyanın başında değil
