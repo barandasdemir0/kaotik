@@ -25,8 +25,9 @@ cargo build --release
 
 ### 2.0 Parolasız (anahtarla) şifreleme — önerilen
 
-Parola gerekmez. Rastgele 256-bit hibrit kuantum sonrası anahtar (X25519 + ML-KEM-1024) kullanılır;
-parola tahmini (yapay zekâ destekli olsa bile) diye bir saldırı yoktur. Boyut sınırı yoktur.
+Parola gerekmez. Dosya anahtarı rastgele 256 bittir ve alıcının kartındaki üç bağımsız açık
+anahtara bağlanır: X25519 (eliptik eğri) + ML-KEM-1024 (kafes) + HQC-256 (hata düzelten kod).
+Parola tahmini (yapay zekâ destekli olsa bile) diye bir saldırı yoktur. Boyut sınırı yoktur.
 
 ```bash
 kaotik keygen -o ben                          # ben.key (gizli, 0600) + ben.pub (paylaşılır)
@@ -98,7 +99,7 @@ AES modu:
 kaotik encrypt --input video.mp4 --output video.kaos --mode aes --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
-Kyber modu:
+Kyber modu (eski, hibrit olmayan Kyber-768; yalnızca uyumluluk için, yeni işlerde §2.0'daki `seal`):
 
 ```bash
 kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "mavi-kedi-yagmur-kalem-orman" --key-out benim.key
@@ -115,10 +116,11 @@ kaotik decrypt -i gizli.kao -o gizli.pdf --strong-kdf
 
 ### 2.2 Çözme
 
-Kaotik veya AES:
+Çözerken şifrelemedeki `--mode` verilir (varsayılan `kaotik`):
 
 ```bash
-kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-yagmur-kalem-orman" --mode kaotik
+kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-yagmur-kalem-orman"
+kaotik decrypt --input video.kaos --output video.mp4 --mode aes --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
 Kyber:
@@ -130,29 +132,43 @@ kaotik decrypt --input gizli.kaos --output gizli_acik.txt --mode kyber --passwor
 ### 2.3 Doğrulama
 
 ```bash
-kaotik verify --input belge.kaos
+kaotik verify --input video.kaos
 ```
+
+`verify` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v9–v11) yapısını parola olmadan
+denetler. Varsayılan `encrypt` çıktısı (kaotik v12) ve `seal` dosyaları etiketsizdir: tasarım
+gereği rastgele veriden ayırt edilemezler, bu yüzden `verify` onlar için "Invalid magic" der.
+Onları doğrulamanın tek yolu doğru parola ya da anahtarla açmaktır.
 
 ## 3. Mod Seçimi
 
-1. `kaotik`: Ana mod. Çok katmanlı kaotik dönüşüm + AES-256-GCM.
-2. `aes`: Büyük dosya ve hız önceliği için stream tabanlı AES-256-GCM.
-3. `kyber`: Post-quantum anahtar kapsülleme + AES katmanı.
+1. `kaotik`: Ana mod (v12). Argon2id + HKDF ile üç bağımsız anahtar: 8 katman kaotik +
+   XChaCha20-Poly1305 + AES-256-GCM. Etiketsiz, 1 MiB'lık parçalar, boyut sınırı yok.
+2. `aes`: Hız önceliği için AES-256-GCM akışı (v8, 64 KiB'lık parçalar).
+3. `kyber`: Eski Kyber-768 modu (yalnızca kafes). Yalnızca uyumluluk için; kuantum sonrası
+   koruma için `seal` (X25519 + ML-KEM-1024 + HQC-256) kullanın.
 
 ## 4. Parola Politikası
 
-Parola şu koşulları sağlamalıdır:
+Yeni şifrelemede parola şu koşulları sağlamalıdır:
 
-1. En az 16 karakter
-2. En az bir büyük harf
-3. En az bir rakam
-4. En az bir özel karakter
+1. En az 16 karakter.
+2. Yaygın parolalar listesinde olmamalı.
+3. Tahmini güç en az 64 bit. Ölçüm kalıp farkındalıklıdır: sözlük sözcükleri, yıllar, klavye
+   dizileri, tekrarlar ve leetspeak (`P@ssw0rd`) düşük puan alır. Büyük harf / rakam / özel
+   karakter zorunlu değildir; uzunluk ve rastgelelik önemlidir.
+
+`kaotik check-password` gücü gösterir. Birkaç rastgele sözcükten oluşan uzun bir parola en iyisidir
+(ör. `mavi-kedi-yagmur-kalem-orman` ~133 bit). Çözerken kural uygulanmaz: eski dosyalar açılır.
 
 Parolayı komut satırında görünür vermek yerine ortam değişkeni kullanın:
 
 ```bash
+# Linux / macOS
+export KAOTIK_PASSWORD='mavi-kedi-yagmur-kalem-orman'
 # Windows PowerShell
-$env:KAOTIK_PASSWORD="GucluParola16!"
+$env:KAOTIK_PASSWORD="mavi-kedi-yagmur-kalem-orman"
+
 kaotik encrypt --input belge.txt --output belge.kaos
 ```
 
@@ -199,85 +215,90 @@ siler; ama değişken onu başlatan kabukta kalır. İkisi birlikte verilirse pr
 
 ## 7. Dağıtım Öncesi Kontrol
 
+CI'ın çalıştırdığı temel kapılar:
+
 ```bash
-cargo fmt --all -- --check
-cargo clippy --release -- -D warnings
+cargo clippy --offline --features ffi --all-targets -- -D warnings
 cargo test --release
+cargo test --release --no-default-features        # yalnızca kriptografik çekirdek
+scripts/compat_check.sh target/release/kaotik     # eski biçimler hâlâ açılıyor mu
 ```
 
-Bu üç kontrol yeşil ise temel kalite kapısı geçilmiş olur.
+## 8. Ek katmanlar ve kolaylık özellikleri
 
-## 8. Gelismis Guvenlik Modlari
+Bu bölümdeki özelliklerin bir kısmı kriptografik koruma sağlamaz; hangilerinin olduğu her
+başlıkta yazılıdır. Asıl güvenlik §2'deki modlardan gelir.
 
-### 8.1 Honey Decrypt (Tuzak Cikti)
+### 8.1 Honey decrypt (tuzak çıktı)
 
-Yanlis parola durumunda hata yerine sahte ama anlamli gorunen cikti uretilir:
+Yanlış parola verildiğinde hata yerine sahte ama anlamlı görünen bir çıktı üretilir:
 
 ```bash
 kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "mavi-kedi-yagmur-kalem-orman" --honey
 ```
 
-### 8.2 Chaffing and Winnowing
+### 8.2 Chaffing and winnowing
 
-Gercek payload etrafina sahte paketler ekleme:
+Gerçek yükün etrafına sahte paketler eklemek (Argon2id + HMAC ile etiketlenir):
 
 ```bash
 kaotik chaff-pack --input payload.bin --output payload.chaff --password "mavi-kedi-yagmur-kalem-orman" --fake-packets 128
 ```
 
-Gercek payload'u geri cikarma:
+Gerçek yükü geri çıkarmak:
 
 ```bash
 kaotik chaff-unpack --input payload.chaff --output payload_real.bin --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
-### 8.3 Dead Man's Switch
+### 8.3 Dead man's switch
 
-Varolan sifreli dosyaya zaman kilidi zarfi ekleme:
+Var olan şifreli dosyaya son kullanma zarfı eklemek (`1924992000` = 1 Ocak 2031, Unix saniyesi).
+Bu kriptografik bir kilit değildir (bkz. §8.8 notu); gerçek zaman kilidi için §12'deki `timelock-lock`:
 
 ```bash
-kaotik seal-switch --input belge.kaos --output belge.switch --not-after-unix 1760000000 --emergency-key "AcilAnahtar!"
+kaotik seal-switch --input belge.kaos --output belge.switch --not-after-unix 1924992000 --emergency-key "AcilAnahtar!"
 ```
 
-Zarfi acma:
+Zarfı açmak:
 
 ```bash
 kaotik unseal-switch --input belge.switch --output belge.kaos --emergency-key "AcilAnahtar!"
 ```
 
-### 8.4 Steganographic Chaos
+### 8.4 Steganografi
 
-Sifreli veriyi tasiyici dosya icine LSB tabanli gizleme:
+Şifreli veriyi taşıyıcı bir dosyanın en düşük anlamlı bitlerine (LSB) gömmek:
 
 ```bash
 kaotik stego-embed --carrier video.bin --input belge.kaos --output video_stego.bin --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
-Gomulu veriyi cikarma:
+Gömülü veriyi çıkarmak:
 
 ```bash
 kaotik stego-extract --input video_stego.bin --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman"
 ```
 
-### 8.5 Multi-Dimensional Key
+### 8.5 Çok boyutlu anahtar
 
-Parolaya ek baglam katmanlari (GPS ve zaman slotu):
+Parolaya ek bağlam katmanları (GPS ve zaman dilimi):
 
 ```bash
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --gps "41.0082,28.9784" --time-slot "night-03"
 ```
 
-Ayni baglam decrypt tarafinda da birebir verilmelidir.
+Çözerken aynı bağlam birebir verilmelidir. Bu değerler düşük entropilidir; parolanın yerine geçmez.
 
-### 8.6 Self-Mutating Mode
+### 8.6 Kendini değiştiren mod
 
-Her basarili sifrelemeden sonra lokal durum hash'i guncellenir; sonraki islemde anahtar baglami evrimlesir:
+Her başarılı şifrelemeden sonra yerel durum özeti güncellenir; sonraki işlemde anahtar bağlamı değişir:
 
 ```bash
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
-Not: mutation state dosyasi calisma dizininde `.kaotik_mutation_state` olarak tutulur.
+Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur.
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 
@@ -293,15 +314,15 @@ bu modun kullanıldığını gösterir. `--reserve` her yarının en küçük bo
 değeri (ör. hep 50M) kullanırsanız, küçük bir görünen içeriğin büyük dolgusu dikkat çekmez. Eski
 `PDN1` kapları `plausible-open` ile açılmaya devam eder.
 
-### 8.8 Entropy Poisoning + Polymorphic + Quantum Canary
+### 8.8 Entropi zehirleme, polimorfik sarma, kuantum kanaryası
 
-Bu uc katmani encrypt/decrypt akisina opsiyonel olarak ekleyebilirsin:
+Bu üç katman şifreleme/çözme akışına isteğe bağlı olarak eklenebilir:
 
 ```bash
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --entropy-poison --polymorphic --quantum-canary
 ```
 
-Decrypt tarafinda ayni bayraklar verilmeli:
+Çözerken aynı bayraklar verilmelidir:
 
 ```bash
 kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-yagmur-kalem-orman" --entropy-poison --polymorphic --quantum-canary
@@ -309,10 +330,11 @@ kaotik decrypt --input belge.kaos --output belge_acik.txt --password "mavi-kedi-
 
 Not:
 
-1. `--polymorphic` dosyada sabit bir acik header izi birakmadan sarma katmani uygular.
-2. `--entropy-poison` runtime kosullariyla ek maskeleme katmani uygular.
-3. `--quantum-canary` tasima/bozma durumlarina karsi canary dogrulamasi yapar (v2: Argon2id + HMAC).
-4. Dead-man switch ve `--mutating` kriptografik koruma saglamaz; bkz. GUVENLIK_MODELI.md.
+1. `--polymorphic` dosyada sabit bir açık başlık izi bırakmadan sarma katmanı uygular.
+2. `--entropy-poison` çalışma anı koşullarıyla ek maskeleme katmanı uygular.
+3. `--quantum-canary` taşıma/bozma durumlarına karşı kanarya doğrulaması yapar (v2: Argon2id + HMAC).
+4. Bu ek katmanlar kullanıldığında dosya belleğe alınarak işlenir (akış yok).
+5. Dead-man switch ve `--mutating` kriptografik koruma sağlamaz; bkz. GUVENLIK_MODELI.md.
 
 ## 9. İmzalama ve sürüm yayınlama
 
@@ -419,12 +441,13 @@ kaotik selftest           # bilinen-cevap testleri (zaten her açılışta otoma
 ## 12. Etiketsiz biçimler, eşikli açma, onarım, zaman kilidi
 
 ### Dosyalar artık hiçbir etiket taşımıyor
-Yeni parolalı dosyalar (`encrypt`, kaotik v12) ve anahtarlı dosyalar (`seal`, v4) **ilk bayttan son
+Yeni parolalı dosyalar (`encrypt`, kaotik v12) ve anahtarlı dosyalar (`seal`, v4 ve v5) **ilk bayttan son
 bayta kadar rastgele veriden ayırt edilemez**: sihirli sözcük, sürüm, alıcı sayısı, uzunluk alanı
 yoktur. Sürüm yalnızca şifrenin içine (anahtar türetme etiketleri ve doğrulanan ek veri) bağlıdır.
 - Anahtarlı dosyada geçici X25519 anahtarı **Elligator 2** ile, ML-KEM-1024 şifreli metni
   **Kemeleon** kodlamasıyla rastgele görünen baytlara çevrilir (ikisi de geri çevrilip standart
-  çözme yapılır).
+  çözme yapılır). v5'teki HQC-256 şifreli metni zaten rastgele görünür; dolgu bitleri de rastgele
+  doldurulur.
 - Görünen tek şey **boyuttur** (PADMÉ ile yuvarlanmış). `.kao` / `.kpq` uzantısı da bir ipucudur:
   istediğiniz adı verebilirsiniz, açarken uzantıya bakılmaz.
 - Eski dosyalar her zaman açılır. Etiketli eski biçim gerekiyorsa: `seal --labeled`.
@@ -493,8 +516,9 @@ kaotik seal -i rapor.pdf -o r.kpq --to ali.pub --size-class 16M   # her dosya ta
 ```
 Varsayılan PADMÉ boyutu ~%12 içinde yuvarlar. `pow2` daha kabadır: 70 KB'lık bir dosya ile 120 KB'lık
 bir dosya aynı görünür. Sabit boyut en güçlüsüdür: o sınıftaki her dosya aynı uzunluktadır. Bedeli
-disk alanıdır. `seal` dosyasında her alıcı 1974 bayt ekler: alıcı sayısı farklı dosyalar farklı
-boyda olur. Bunu da gizlemek istiyorsanız alıcı sayısını sabit tutun.
+disk alanıdır. `seal` dosyasında her alıcı ayrıca başlık ekler: v5'te (üç aile, v3 kartlar) alıcı
+başına 16 411 bayt, v4'te (iki aile) 1974 bayt. Alıcı sayısı farklı dosyalar farklı boyda olur;
+bunu da gizlemek istiyorsanız alıcı sayısını sabit tutun.
 
 ### Ana anahtar → günlük anahtarlar (onaylı kartlar)
 ```bash

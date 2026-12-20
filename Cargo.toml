@@ -2,7 +2,7 @@
 name = "kaotik"
 version = "0.1.0"
 edition = "2021"
-description = "Kaotik Sifreleme - platform-independent crypto library and CLI"
+description = "Post-quantum file encryption library and CLI: X25519 + ML-KEM-1024 + HQC-256, Ed25519 + ML-DSA-87 + SLH-DSA"
 license = "MIT"
 
 [lib]
@@ -56,7 +56,7 @@ x25519-dalek = "3.0.0"
 curve25519-dalek = "5.1.0"   # Elligator 2 için kirli geçici anahtar (EIGHT_TORSION)
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 chacha20poly1305 = "0.11.0"
-slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }   # sürüm adayı: tam sürüm sabit
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"], optional = true }
 wasm-bindgen = { version = "0.2.100", optional = true }
 clap_complete = "4.5"

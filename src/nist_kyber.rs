@@ -1,4 +1,6 @@
-//! NIST FIPS 203 ML-KEM (Kyber-768): keypair, encapsulate, decapsulate. Kuantum direnci.
+//! Eski `kyber` dosya modu: Kyber-768 (NIST 3. tur sürümü, `pqcrypto-kyber`; FIPS 203 ML-KEM'den önceki
+//! tanım, onunla bayt düzeyinde uyumlu değildir). Yalnızca geri uyumluluk için; yeni kuantum sonrası
+//! şifreleme `hybrid` / `seal` (libcrux ML-KEM-1024) üzerindedir.
 use crate::crypto;
 use crate::error::{Error, Result};
 use pqcrypto_kyber::kyber768;

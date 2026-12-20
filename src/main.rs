@@ -257,7 +257,7 @@ enum Commands {
         #[arg(long, default_value = "aes")]
         to: String,
     },
-    /// Parolasız şifreleme için anahtar çifti üretir (X25519 + ML-KEM-1024, kuantum sonrası hibrit).
+    /// Parolasız şifreleme için anahtar çifti üretir: X25519 + ML-KEM-1024 + HQC-256 (üç matematik ailesi, kuantum sonrası).
     /// `<ad>.pub` paylaşılır; `<ad>.key` gizli tutulur (0600 izinle yazılır).
     Keygen {
         /// Dosya adı öneki: <ad>.key ve <ad>.pub yazılır.

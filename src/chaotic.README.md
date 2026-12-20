@@ -1,89 +1,78 @@
-# chaotic.rs Teknik Dokumantasyon
+# chaotic.rs — kaotik katmanlar
 
-Bu dokuman, [chaotic.rs](chaotic.rs) dosyasinin amacini, ic akislarini ve sinirlarini aciklar.
+Bu belge [`chaotic.rs`](chaotic.rs) dosyasının ne yaptığını ve sınırlarını anlatır. Kesin tanım
+koddur; biçimin bayt düzeyindeki yeri için bkz. [FORMAT.md §3](../FORMAT.md#3-parolalı-dosya-kaotik-v12).
 
-## Amac
+## Amaç
 
-[chaotic.rs](chaotic.rs), parola ve salt girdisinden deterministik bir kaotik dizi uretip bunu cok katmanli bir bayt donusum zincirinde kullanir.
+Parolalı dosyada (kaotik mod) her 1 MiB'lık parça, iki standart AEAD'den (XChaCha20-Poly1305,
+AES-256-GCM) önce 8 kaotik katmandan geçer. Katmanın anahtarı (`k_kaos`) Argon2id + HKDF ile
+diğer iki anahtardan **bağımsız** türetilir. Katman uzunluğu korur ve tamamen terslenebilir.
 
-Uygulanan katmanlar:
-1. HKDF tabanli XOR akisi
-2. Deterministik permutasyon
-3. Kaotik S-box substitusyonu
+Güvenlik iddiası bu katmana dayanmaz: en içte durur, dışındaki iki AEAD'den biri sağlam olduğu
+sürece kaotik çıktı ne olursa olsun hiçbir şey görünmez. Katman yalnızca "iki standart katman
+birden kırılırsa" senaryosu için ek derinliktir.
 
-Bu islem [apply_chaotic_xor_layers](chaotic.rs#L285) ile uygulanir ve [reverse_chaotic_xor_layers](chaotic.rs#L311) ile terslenir.
+## Bir katman
 
-## Genel Akis
+Her katman `k` (0–7) için:
 
-1. Parametre turetimi: [derive_extended_params](chaotic.rs#L22)
-2. Hibrit kaotik dizi: [generate_hybrid_sequence](chaotic.rs#L124)
-3. Dizi hash zinciri: [layer_hashes](chaotic.rs#L266)
-4. Her katmanda:
-   - HKDF anahtar akisi ile XOR
-   - Permutasyon
-   - S-box substitusyonu
+1. **Parametreler** (`derive_extended_params`): `SHA-256(k_kaos || k || tuz || önceki_katmanın_dizi_özeti)`
+   tabanından 12 adet 64 bitlik parametre. Her biri π'nin onaltılık basamaklarıyla (“kolumda bir şey
+   yok” sabitleri) XOR'lanır; gizlilik sabitlerden değil, anahtardan gelir.
+2. **Dizi** (`ChaosGen`): altı tam sayı tabanlı durum geçişinin çapraz bağlanmış birleşimi:
+   lojistik, Hénon, Lorenz, Rössler, tent ve kübik eşlemler. 512 tur ısınma; her çıktı elemanı
+   için 8 iç tur. Veri baytı başına bir 64 bitlik eleman üretilir.
+3. **Dönüşüm** (`forward_layer`):
+   - HKDF-SHA256 anahtar akışı ile XOR (`xor_keystream`; PRK = `SHA-256(dizi || tuz || anahtar)`),
+   - dizinin belirlediği Fisher–Yates yer değiştirmesi (`permute`),
+   - dizinin ilk elemanlarından türetilen 256 baytlık S-kutusu ile sabit zamanlı yerine koyma
+     (`chaos_sbox`, `ct_substitute`).
 
-Katman sayisi [LAYERS](chaotic.rs#L6) ile sabitlenmistir.
+Katman `k+1`'in dizisi yalnızca katman `k`'nin **dizi özetine** bağlıdır (veriye değil); bu
+yüzden bir katman uygulanırken bir sonrakinin dizisi paralel üretilebilir.
 
-## Kullanilan Kaotik Bilesenler
+## Determinizm
 
-Hibrit dizi asagidaki sistemleri birlestirir:
-1. Logistic map
-2. Henon map
-3. Lorenz sistemi
-4. Rossler sistemi
-5. Tent map
-6. Cubic map
+Tüm aritmetik tam sayıdır (kayan nokta yok): aynı anahtar, tuz ve uzunluk her platformda bayt
+bayt aynı çıktıyı verir. Bu, altın vektörlerle (`GOLDEN`: uzunluk → çıktının SHA-256'sı) sabitlenir;
+davranış sessizce değişemez. CI testleri x86-64 (taşınabilir, SSSE3, AVX2) ve ARM64 (NEON, qemu)
+üzerinde çalıştırır.
 
-Bu birlestirme [generate_hybrid_sequence](chaotic.rs#L124) icinde agirlikli ortalama ile normalize edilerek tek bir [0,1) diziye indirgenir.
+## Sabit zamanlılık
 
-## Fonksiyon Ozeti
+S-kutusu gizli bir dizinle bellekten okunmaz (önbellek zamanlaması hangi baytın okunduğunu göremez):
 
-1. [wrap01](chaotic.rs#L14): Degeri [0,1) araligina sarar.
-2. [derive_extended_params](chaotic.rs#L22): Parola, salt, katman ve onceki katman hash degerinden 12 adet parametre turetir.
-3. [lorenz_step](chaotic.rs#L52), [rossler_step](chaotic.rs#L66): Surekli sistemlerin sayisal adimlarini uygular.
-4. [tent_map](chaotic.rs#L80), [cubic_map](chaotic.rs#L91): Ayrik map guncellemesi yapar.
-5. [chaotic_sequence_to_prk](chaotic.rs#L98): Kaotik diziyi byte dizisine cevirip parola ve salt ile birlestirerek PRK ham girdisi olusturur.
-6. [generate_chaotic_key_hkdf](chaotic.rs#L112): HKDF cikisindan katman uzunlugunda anahtar akisi uretir.
-7. [chaos_sbox](chaotic.rs#L188): Deterministik 256 elemanli S-box turetir.
-8. [chaos_permutation](chaotic.rs#L228): Diziye bagli Fisher-Yates benzeri permutasyon olusturur.
-9. [apply_chaotic_xor_layers](chaotic.rs#L285): Sifreleme yonu katman uygulamasi.
-10. [reverse_chaotic_xor_layers](chaotic.rs#L311): Cozme yonu ters katman uygulamasi.
+- x86-64 (SSSE3/AVX2) ve ARM64 (NEON): tablo yazmaçlarda durur; her bayt için 16 alt tablonun
+  hepsine `pshufb` / `tbl` ile bakılır, doğru sonuç maskeyle seçilir.
+- Diğer hedefler: tablo her bayt için tamamen taranır (`subtle`).
 
-## Determinizm ve Uyumluluk
+`src/timing.rs` bunu dudect (Welch t-testi) ile ölçer; CI'daki `timing` işi bir gerilemeyi yakalar.
 
-Bu dosya tasarimi geregi deterministiktir: ayni parola, ayni salt ve ayni veri boyu icin ayni donusum uretilir.
+## Performans
 
-Sayisal hesaplarda [f64] kullanildigindan, platformlar arasi tam bit-duzey esdegerlikte asagidaki noktalar izlenmelidir:
-1. Derleyici surumu sabitlenmeli
-2. Hedef platform karmasi test edilmeli
-3. Girdi formati ve katman sirasi degistirilmemeli
+- Dizi hiç saklanmaz (8n bayt); yalnızca Fisher–Yates seçimleri (4n bayt) tutulur.
+- Üreteç ayrı bir iş parçacığında koşar, özetleme ve seçimler eşzamanlı yapılır.
+- Çözmede saklanmayan katmanlar kontrol noktalarından (`ChaosGen` kopyaları) paralel yeniden üretilir.
+- Aynı uzunluktaki 2–4 kaydın üreteçleri aynı çekirdekte iç içe koşar (`fill_multi`,
+  `apply_layers_group`); çıktı tek tek işlemeyle bayt bayt aynıdır.
+- Kalan maliyet, tasarım gereği seri olan üreteç zinciridir.
 
-## Guvenlik Notlari
+## Giriş noktaları
 
-Bu dosya bir donusum katmani saglar. Tek basina tum guvenlik gereksinimlerini kapsadigi varsayilmamalidir.
+| Fonksiyon | Kullanım |
+|---|---|
+| `apply_layers` / `reverse_layers` | Bir parçanın 8 katmanı (v10–v12) |
+| `apply_layers_group` / `reverse_layers_group` | Eşit uzunluklu 2–4 parça birlikte |
+| `apply_chaotic_xor_layers` / `reverse_chaotic_xor_layers` | Tek parça, tam paralel (eski v9 ve genel API) |
+| `GeneratorStream` | Ham üreteç akışı; yalnızca istatistik araçları için (`examples/chaos_stream.rs`) |
 
-Ozellikle:
-1. Butunluk/dogrulama (auth tag) ayri olarak garanti edilmelidir.
-2. Salt tekrar kullanimi engellenmelidir.
-3. Parola gucu kritik oldugu icin dis katmanda guclu parola turetme politikasi uygulanmalidir.
+Uzunluk sınırı parça başına 2³² − 1 bayttır (`check_len`); dosya düzeyinde sınır yoktur.
 
-## Performans Notlari
+## Testler
 
-Maliyet, veri boyu ve katman sayisi ile lineer artar; her katmanda birden cok kaotik iterasyon calistirildigi icin buyuk dosyalarda gecikme beklenir.
-
-Ayarlanabilir sabitler:
-1. [LAYERS](chaotic.rs#L6)
-2. [LORENZ_ITER](chaotic.rs#L8)
-3. [ROSSLER_ITER](chaotic.rs#L10)
-
-## Bakim ve Gelistirme Onerisi
-
-1. Fonksiyonel esitlik testleri: `apply` ardindan `reverse` tum veri setlerinde bire bir donmeli.
-2. Cok platformlu regresyon testleri: Windows/Linux farkli hedeflerde ayni girdiye ayni cikti.
-3. Determinizm testleri: katman hash zinciri surumler arasi korunmali.
-4. Performans benchmarklari: buyuk veri boyutlarinda katman maliyeti olculmeli.
-
-## Kapsam
-
-Bu dokuman sadece [chaotic.rs](chaotic.rs) icin hazirlanmistir ve diger modullerin (format, FFI, UI, paketleme) davranisini kapsamaz.
+- `GOLDEN` altın vektörleri ve ters dönüşüm (`apply` → `reverse` her uzunlukta aynı veriyi verir).
+- Gruplu ve tek tek işlemenin bayt bayt aynı olması (`group_tests`).
+- SIMD ve taşınabilir S-kutusu yollarının aynı sonucu vermesi (`substitute_tests`).
+- İstatistik: monobit, bit konumları, bayt ki-kare, koşular ve seri korelasyon (`stat_*`);
+  `cargo run --release --example chaos_stream | dieharder -a -g 200`.

@@ -7,9 +7,10 @@ Ulaşılabilecek en iyi hedef şudur:
 
 1. **Matematik:** Bilinen her saldırıya (kuantum dahil) karşı büyük güvenlik payı olan, kamuya açık
    ve on yıllardır analiz edilen algoritmalar kullanmak.
-2. **Hibritlik:** Birbirinden bağımsız iki zor probleme aynı anda dayanmak; biri kırılırsa diğeri korur.
-3. **Çevikleştirme (crypto-agility):** Her çıktıda sürüm/suite etiketi; yarın bir algoritma zayıflarsa
-   veriyi yeni suite ile yeniden sarmak mümkün olsun.
+2. **Hibritlik:** Birbirinden bağımsız zor problemlere (iki ya da üç aile) aynı anda dayanmak; biri kırılırsa diğerleri korur.
+3. **Çevikleştirme (crypto-agility):** Her biçimin sürümü anahtar türetme etiketlerine ve doğrulanan
+   ek veriye bağlıdır (etiketsiz dosyalarda dışarıdan görünmez); yarın bir algoritma zayıflarsa
+   veri `kaotik migrate` ile yeni biçime taşınabilir.
 4. **Gerçekçi tehdit:** Pratikte saldırılar matematiği değil cihazı, parolayı, anahtar saklamayı ve
    insanı hedef alır. Uzun ömürlü güvenlik çoğunlukla burada kazanılır/kaybedilir.
 
@@ -23,6 +24,7 @@ Ulaşılabilecek en iyi hedef şudur:
 |-------|-------|-----------|--------------------|
 | `hybrid` | Simetrik `seal`/`open` | XChaCha20-Poly1305, 256-bit | Grover sonrası ~128 bit |
 | `hybrid` | Anahtar anlaşması, `seal_to` | X25519 **+** ML-KEM-1024 (FIPS 203), X-Wing tarzı birleştirici | Eğri **ve** kafes |
+| CLI `seal` v5 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (FIPS 207) | Eğri, kafes **ve** kod |
 | `hybrid` | İmza | Ed25519 **+** ML-DSA-87 (FIPS 204); ikisi de doğrulanmalı | Eğri **ve** kafes |
 | `hashsig` | Kök kimlik imzası | SLH-DSA-SHAKE-256s (FIPS 205) | Yalnızca hash (en muhafazakâr) |
 | `ratchet` | Birebir sohbet | KEM tabanlı Double Ratchet + **başlık şifreleme** + imzalı ön anahtar + karşılıklı kimlik doğrulama | İleri gizlilik + ele geçirme sonrası iyileşme |
@@ -92,8 +94,11 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 - [x] 15. Fuzz'lar gerçekten çalıştırıldı (cargo-fuzz, nightly); CI'da her PR'da tekrar koşar.
 - [x] 16. `vendor_hashes.txt` taşınabilir biçimde yeniden üretildi; CI'da `scripts/vendor_hashes.sh --check`.
 - [x] 17. Masaüstü arayüzü (Tauri) kaldırıldı: proje kriptografi çekirdeğine odaklanır; saldırı yüzeyi küçüldü.
-- [x] 19. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
-- [ ] 18. **Bağımsız profesyonel güvenlik denetimi** — kod yazarak yapılamaz; dış uzman gerekir.
+- [x] 18. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
+- [x] 19. Üç matematik ailesi (seal v5: + HQC-256), etiketsiz biçimler (v12, seal v4/v5).
+- [x] 20. ML-KEM / ML-DSA'nın biçimsel olarak doğrulanmış libcrux'a taşınması; çekirdek / çevre ayrımı.
+- [x] 21. Mutasyon testiyle test boşluklarının kapatılması (sürüyor; bkz. ROADMAP.md).
+- [ ] 22. Bağımsız güvenlik denetimi (henüz yapılmadı).
 
 ### Kapatılan açıklar (iç tarama, Aralık 2026)
 
@@ -128,8 +133,8 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 
 | Katman | Ne kırılırsa kırılsın ayakta kalan |
 |---|---|
-| Kaotik v11 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası). |
-| `seal` | X25519 + ML-KEM-1024: kuantum bilgisayar X25519'u kırsa ML-KEM, ML-KEM'de hata çıksa X25519 korur. |
+| Kaotik v12 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası); dosya etiketsiz. |
+| `seal` | X25519 + ML-KEM-1024 + HQC-256 (v5): kuantum bilgisayar X25519'u kırsa ML-KEM ve HQC, kafes problemlerinde bir atılım olsa X25519 ve HQC korur. |
 | İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
 | Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
 | Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
@@ -186,10 +191,9 @@ her zaman **uygulama hatası, zayıf parola ve ele geçirilmiş cihazdır**.
 
 ### Gözetleme saldırıları: parolanın yazılışını izlemek
 
-2026 sonunda yayımlanan genel amaçlı yapay zekâ modellerinin, dışarıdan görünmeyen bir bardaktaki
-zarı ya da kâğıt öğütücüden geçen sayfaları el/nesne hareketlerinden doğru çıkarabildiği
-gösterildi. Aynı yetenek **parola yazan bir eli**, klavye sesini ya da ekrandaki yansımayı
-çözümlemeye de uygulanabilir. Bu, matematiği değil **parolayı** hedef alır; hiçbir şifreleme,
+Genel amaçlı yapay zekâ modelleri, görüntü ve sesten dolaylı bilgiyi (el ve nesne hareketleri,
+yansımalar, tuş sesleri) çıkarmada hızla gelişiyor. Aynı yetenek **parola yazan bir eli**, klavye
+sesini ya da ekrandaki yansımayı çözümlemeye de uygulanabilir. Bu, matematiği değil **parolayı** hedef alır; hiçbir şifreleme,
 gözlemlenen parolayı koruyamaz.
 
 | Önlem | Ne sağlar |

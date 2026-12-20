@@ -7,7 +7,7 @@
 //! * Parçalar **serpiştirilerek** gruplara dağıtılır (parça t → grup t mod G): diskteki bitişik
 //!   bir bozulma tek bir gruba yığılmaz, birçok gruba birer parça olarak dağılır.
 //! * Her grup K veri parçası için m **eşlik** parçası alır: GF(2⁸) üzerinde Cauchy matrisiyle
-//!   (C[i][j] = 1 / (xᵢ ⊕ yⱼ)). Cauchy matrisinin her kare alt matrisi tersinirdir: grubun
+//!   (`C[i][j]` = 1 / (xᵢ ⊕ yⱼ)). Cauchy matrisinin her kare alt matrisi tersinirdir: grubun
 //!   K + m parçasından **herhangi K tanesi** grubu geri kurar (MDS kod).
 //! * `.krep` başlığı iki kez yazılır (başta ve sonda), her biri kendi özetiyle: biri bozulsa diğeri
 //!   kullanılır. Eşlik parçalarının da özeti vardır; bozuk eşlik kullanılmaz.

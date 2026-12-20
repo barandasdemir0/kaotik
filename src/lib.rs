@@ -1,7 +1,9 @@
-//! # Kaotik — platform-bağımsız şifreleme kütüphanesi
+//! # Kaotik — kuantum sonrası dosya şifreleme kütüphanesi
 //!
-//! Modlar: **kaotik** (parola + kaotik katman + AES), **aes** (sadece AES-256-GCM, streaming),
-//! **kyber** (NIST ML-KEM Kyber-768 + parola ile korunan anahtar dosyası).
+//! - Anahtarlı şifreleme ve imza: [`hybrid`] (X25519 + ML-KEM-1024, Ed25519 + ML-DSA-87),
+//!   [`hashsig`] (SLH-DSA), [`stream`] (büyük dosyalar). CLI `seal` bunlara HQC-256'yı ekler.
+//! - Parolalı modlar: **kaotik** (Argon2id → kaotik katmanlar + XChaCha20-Poly1305 + AES-256-GCM,
+//!   etiketsiz v12), **aes** (AES-256-GCM akışı, v8), **kyber** (eski Kyber-768 modu, uyumluluk için).
 
 // ---------------------------------------------------------------------------
 // ÇEKİRDEK: şifreleme, anahtarlar, imza ve eski biçimlerin okuyucuları. Güvenlik iddiası yalnızca
@@ -450,7 +452,7 @@ pub fn encrypt_deniable<R1: Read, R2: Read, W: Write>(
     Ok(())
 }
 
-/// Kyber mod: NIST ML-KEM Kyber-768. Paylaşılan gizlilik AES anahtarı olur; gizli anahtar `secret_key_out`'a parola ile şifrelenmiş yazılır.
+/// Eski Kyber modu: Kyber-768 (NIST 3. tur; FIPS 203 öncesi). Paylaşılan gizlilik AES anahtarı olur; gizli anahtar `secret_key_out`'a parola ile şifrelenmiş yazılır.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encrypt_kyber<R: Read, W: Write>(
     mut reader: R,
