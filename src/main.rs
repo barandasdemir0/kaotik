@@ -1408,6 +1408,13 @@ fn harden_process() {
         unsafe {
             libc::setrlimit(libc::RLIMIT_CORE, &none);
         }
+        // Çıktı kapanmış bir boruya giderse (`kaotik info x | head -1`) panik mesajı yerine olağan
+        // Unix davranışı: süreç sessizce sonlanır. Dosya çıktıları geçici dosyaya yazılıp atomik
+        // olarak yerine konduğu için yarım dosya kalmaz; core dump zaten kapalıdır.
+        // SAFETY: yalnızca bu sürecin SIGPIPE eylemini varsayılana döndürür.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     #[cfg(target_os = "linux")]
     // SAFETY: argümanları tam sayı olan, yalnızca bu sürecin bir bayrağını değiştiren çağrı.

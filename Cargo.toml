@@ -25,6 +25,10 @@ required-features = ["extras"]
 name = "cli_yubikey"
 path = "tests/cli_yubikey.rs"
 required-features = ["extras"]
+[[test]]
+name = "cli_pipe"
+path = "tests/cli_pipe.rs"
+required-features = ["extras"]
 
 [features]
 default = ["extras"]
