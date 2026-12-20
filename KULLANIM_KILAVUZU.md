@@ -359,7 +359,9 @@ kaotik verify-sig -i program.zip --pub yayin.sigpub
    ve sürümü yayımlar. İmza anahtarı yoksa yayımlamaz.
 
 Kullanıcı tarafında: `sha256sum -c SHA256SUMS` ve
-`kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub`. Herkes
+`kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub`. Resmî sürüm anahtarının
+parmak izi `C239-EE61-E3F4-5585-05EE-7EE4-158A-F927`'dir (`kaotik fingerprint keys/release.sigpub`);
+`verify-sig` çıktısındaki imzacı bununla aynı olmalıdır. Herkes
 `scripts/reproducible_build.sh` ile aynı SHA-256'yı kendisi üretebilir.
 
 ## 10. Test altyapısı

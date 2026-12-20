@@ -51,9 +51,10 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ## Sürüm yayınlama
 
-- [ ] Sürüm imza anahtarı (`kaotik sign-keygen -o release --protect`) depo sahibinin kendi
-      bilgisayarında üretilir; açık anahtar `keys/release.sigpub` olarak eklenir. Adımlar:
-      [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) §9.
+- [x] Sürüm imza anahtarı üretildi; açık anahtar `keys/release.sigpub`
+      (parmak izi `C239-EE61-E3F4-5585-05EE-7EE4-158A-F927`).
+- [ ] Gizli anahtar ve parolası GitHub Actions sırları olarak eklenir; ardından ilk sürüm etiketi
+      (`v0.1.0`). Adımlar: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) §9.
 
 ## Bilinçli olarak yapılmayanlar
 
