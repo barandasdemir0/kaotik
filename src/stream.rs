@@ -315,15 +315,36 @@ mod tests {
 
     #[test]
     fn stream_sizes() {
-        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, 3 * CHUNK_SIZE + 5] {
+        let per_batch = crate::par::batch_len() * CHUNK_SIZE;
+        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, 3 * CHUNK_SIZE + 5, 2 * per_batch, 2 * per_batch + 5] {
             roundtrip(len);
         }
+    }
+
+    /// Başlıktaki etiket ve sürüm baytları AAD'ye girmez (sabitler girer), bu yüzden ayrıca
+    /// denetlenir: değiştirilmiş başlık reddedilir. Sınırı aşan parça uzunluğu panik değil hatadır.
+    #[test]
+    fn stream_header_and_chunk_len_checked() {
+        let key = hybrid::generate_key().unwrap();
+        let mut ct = Vec::new();
+        seal_stream(&key, b"f", &b"header check"[..], &mut ct).unwrap();
+        open_stream(&key, b"f", &ct[..], &mut Vec::new()).unwrap();
+        for i in [0, 4] {
+            let mut bad = ct.clone();
+            bad[i] ^= 1;
+            assert!(open_stream(&key, b"f", &bad[..], &mut Vec::new()).is_err(), "bayt {i}");
+        }
+        let mut big = ct[..4 + 1 + PREFIX_LEN].to_vec();
+        big.extend_from_slice(&((CHUNK_SIZE + TAG_LEN + 1) as u32).to_be_bytes());
+        big.extend_from_slice(&vec![0u8; CHUNK_SIZE + TAG_LEN + 1]);
+        assert!(open_stream(&key, b"f", &big[..], &mut Vec::new()).is_err());
     }
 
     #[test]
     fn stealth_stream_sizes_and_tamper() {
         let key = hybrid::generate_key().unwrap();
-        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, 3 * CHUNK_SIZE + 5] {
+        let per_batch = crate::par::batch_len() * CHUNK_SIZE;
+        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, 3 * CHUNK_SIZE + 5, 2 * per_batch, 2 * per_batch + 5] {
             let data: Vec<u8> = (0..len).map(|i| (i * 13) as u8).collect();
             let mut ct = Vec::new();
             seal_stream_stealth(&key, b"f", &data[..], &mut ct).unwrap();
