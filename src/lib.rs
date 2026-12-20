@@ -1393,4 +1393,132 @@ mod tests {
         decrypt_kaotik_seekable(Cursor::new(&one), &mut dec, TEST_PASSWORD).unwrap();
         assert_eq!(dec, visible);
     }
+
+    /// CLI'ın parola dönüşümü (sabit test dosyaları CLI ile üretildi).
+    fn fixture_password() -> String {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(TEST_PASSWORD.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        format!("{TEST_PASSWORD}|CTX:{}A1!", &hex[..16])
+    }
+
+    /// Eski AES v8 ve kaotik v5 sabit dosyaları da kütüphane testlerinde açılır: AES parça boyu
+    /// (64 KiB) gibi biçim sabitleri değişirse yeni dosyalar kendi içinde tutarlı kalır, yalnızca
+    /// eski dosyalar bunu yakalar.
+    #[test]
+    fn legacy_aes_v8_and_kaotik_v5_fixtures_open() {
+        let pw = fixture_password();
+        let msg: &[u8] = include_bytes!("../tests/fixtures/msg.bin");
+        let aes: [(&[u8], &[u8]); 2] =
+            [(include_bytes!("../tests/fixtures/msg.v8.aes"), msg), (include_bytes!("../tests/fixtures/empty.v8.aes"), b"")];
+        for (i, (file, want)) in aes.iter().enumerate() {
+            let mut out = Vec::new();
+            decrypt_aes(Cursor::new(file), &mut out, &pw).unwrap_or_else(|e| panic!("aes case {i}: {e}"));
+            assert_eq!(&out[..], *want, "aes case {i}");
+        }
+        let v5: [(&[u8], &[u8]); 2] =
+            [(include_bytes!("../tests/fixtures/msg.v5.kao"), msg), (include_bytes!("../tests/fixtures/empty.v5.kao"), b"")];
+        for (i, (file, want)) in v5.iter().enumerate() {
+            let mut out = Vec::new();
+            decrypt_kaotik(Cursor::new(file), &mut out, &pw).unwrap_or_else(|e| panic!("v5 case {i}: {e}"));
+            assert_eq!(&out[..], *want, "v5 case {i}");
+        }
+    }
+
+    /// MiB'larca gövdeli eski v9 dosyası da açılır (okuma sınırı 256 MiB'dir, birkaç KiB değil).
+    #[test]
+    fn legacy_v9_multi_mib_body_opens() {
+        let plain: Vec<u8> = (0..2 * 1024 * 1024 + 3).map(|i: usize| (i.wrapping_mul(7) ^ (i >> 9)) as u8).collect();
+        let mut buf = apply_random_padding(&plain).unwrap();
+        let header = cascade::encrypt_v9(TEST_PASSWORD, &mut buf).unwrap();
+        let mut file = header.to_vec();
+        file.extend_from_slice(&buf);
+        let mut dec = Vec::new();
+        decrypt_kaotik(Cursor::new(&file), &mut dec, TEST_PASSWORD).unwrap();
+        assert!(dec == plain);
+    }
+
+    /// Eski dolgu: boş içerik (yalnızca 8 baytlık uzunluk) ve dolgusuz (uzunluk = yük) geçerlidir.
+    #[test]
+    fn legacy_padding_edges() {
+        assert!(remove_random_padding(&[0u8; 7]).is_err());
+        assert_eq!(remove_random_padding(&0u64.to_le_bytes()).unwrap(), b"");
+        let with = |n: u64, body: &[u8]| [&n.to_le_bytes()[..], body].concat();
+        assert_eq!(remove_random_padding(&with(3, b"abc")).unwrap(), b"abc");
+        assert_eq!(remove_random_padding(&with(2, b"abc")).unwrap(), b"ab");
+        assert!(remove_random_padding(&with(4, b"abc")).is_err());
+    }
+
+    /// Başlık okunurken kesintiye uğrayan okuma yeniden denenir; gerçek okuma hatası yutulmaz.
+    #[test]
+    fn decrypt_retries_interrupted_reads_and_reports_errors() {
+        struct Flaky<'a> {
+            data: &'a [u8],
+            pos: usize,
+            calls: u32,
+            fail: bool,
+        }
+        impl Read for Flaky<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => return Err(std::io::ErrorKind::Interrupted.into()),
+                    2 if self.fail => return Err(std::io::Error::other("disk gone")),
+                    _ => {}
+                }
+                let n = buf.len().min(3).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let plain = b"interrupted reads";
+        let mut file = Vec::new();
+        encrypt_kaotik(Cursor::new(&plain[..]), &mut file, TEST_PASSWORD).unwrap();
+        let mut out = Vec::new();
+        decrypt_kaotik(Flaky { data: &file, pos: 0, calls: 0, fail: false }, &mut out, TEST_PASSWORD).unwrap();
+        assert_eq!(&out[..], &plain[..]);
+        let e = decrypt_kaotik(Flaky { data: &file, pos: 0, calls: 0, fail: true }, &mut Vec::new(), TEST_PASSWORD)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("disk gone"), "{e}");
+    }
+
+    /// Etiketli ama bilinmeyen (gelecekteki) sürüm açık bir hatayla reddedilir.
+    #[test]
+    fn labeled_unknown_kaotik_version_is_reported() {
+        let mut f = format::MAGIC.to_vec();
+        f.extend_from_slice(&99u16.to_le_bytes());
+        f.push(format::FORMAT_KAOTIK);
+        f.extend_from_slice(&[0u8; 200]);
+        let e = decrypt_kaotik(Cursor::new(&f), &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
+        assert!(e.contains("Unsupported kaotik version"), "{e}");
+    }
+
+    /// Hızlı başarısız olan çözme de en az MIN_DECRYPT_DURATION sürer (zamanlama farkı yok).
+    #[test]
+    fn decrypt_failures_take_the_minimum_time() {
+        let t = Instant::now();
+        assert!(decrypt_kaotik(Cursor::new(b"xyz"), &mut Vec::new(), TEST_PASSWORD).is_err());
+        assert!(t.elapsed() >= MIN_DECRYPT_DURATION, "{:?}", t.elapsed());
+    }
+
+    /// Konumlanabilir çözme: etiketli eski dosya doğru yola gider; okuyucu dosyanın başında değil
+    /// de bir önekten sonra konumlanmışsa (başka bir kabın içindeki dosya) uzunluk oradan ölçülür.
+    #[test]
+    fn seekable_decrypt_handles_labeled_files_and_offsets() {
+        let pw = fixture_password();
+        let mut out = Vec::new();
+        decrypt_kaotik_seekable(Cursor::new(&include_bytes!("../tests/fixtures/msg.v11.kao")[..]), &mut out, &pw).unwrap();
+        assert_eq!(&out[..], &include_bytes!("../tests/fixtures/msg.bin")[..]);
+
+        let plain = b"embedded after a prefix";
+        let mut file = Vec::new();
+        encrypt_kaotik(Cursor::new(&plain[..]), &mut file, TEST_PASSWORD).unwrap();
+        let prefix = b"PREFIX-0123";
+        let mut c = Cursor::new([&prefix[..], &file[..]].concat());
+        c.set_position(prefix.len() as u64);
+        let mut dec = Vec::new();
+        decrypt_kaotik_seekable(c, &mut dec, TEST_PASSWORD).unwrap();
+        assert_eq!(&dec[..], &plain[..]);
+    }
 }
