@@ -271,6 +271,64 @@ mod tests {
         }
     }
 
+    fn bits_eq(p: &str, want: f64) {
+        let got = estimate_bits(p);
+        assert!((got - want).abs() < 1e-9, "{p}: {got} != {want}");
+    }
+
+    #[test]
+    fn pattern_costs_are_exact() {
+        let l26 = 26f64.log2();
+        // Kelime: 11 bit; baş harf / tamamen büyük +1; karışık büyük harf log2(n+1)+1; leet +1.
+        bits_eq("pass", 11.0);
+        bits_eq("Pass", 12.0);
+        bits_eq("PASS", 12.0);
+        bits_eq("paSs", 13.0);
+        bits_eq("PaSs", 12.0 + 3f64.log2());
+        bits_eq("p4ss", 12.0);
+        // En uzun kelime seçilir ("admin" değil).
+        bits_eq("administrator", 11.0);
+        bits_eq("1999", 7.0);
+        // Dizi: 4 + log2(uzunluk) (+ büyük harf); ileri ve geri.
+        bits_eq("bcdefg", 4.0 + 6f64.log2());
+        bits_eq("gfedcb", 4.0 + 6f64.log2());
+        bits_eq("Bcdefg", 5.0 + 6f64.log2());
+        // Tekrar: havuz + log2(tekrar); iki harf dizi sayılmaz.
+        bits_eq("aaab", l26 + 3f64.log2() + l26);
+        bits_eq("ab", 2.0 * l26);
+        // Tümüyle tekrar eden blok.
+        bits_eq("abab", 2.0 * l26 + 1.0);
+        // Aynı parçanın ikinci kullanımı 2 bit.
+        bits_eq("abcqabc", 4.0 + 3f64.log2() + l26 + 2.0);
+    }
+
+    #[test]
+    fn every_leet_and_turkish_substitution_is_undone() {
+        for (leet, plain) in [
+            ("l0ve", "love"),
+            ("adm1n", "admin"),
+            ("adm!n", "admin"),
+            ("s3cret", "secret"),
+            ("pa55", "pass"),
+            ("pa$$", "pass"),
+            ("7est", "test"),
+            ("8atman", "batman"),
+            ("9oogle", "google"),
+        ] {
+            bits_eq(leet, estimate_bits(plain) + 1.0);
+        }
+        for (tr, plain) in [
+            ("gızli", "gizli"),
+            ("şifre", "sifre"),
+            ("ğuclu", "guclu"),
+            ("güclu", "guclu"),
+            ("yönetici", "yonetici"),
+            ("guçlu", "guclu"),
+        ] {
+            bits_eq(tr, estimate_bits(plain));
+        }
+    }
+
     #[test]
     fn short_or_empty_rejected() {
         assert!(validate_password("kX9#vL2qT!m8").is_err());
