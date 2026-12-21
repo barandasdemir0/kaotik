@@ -225,6 +225,19 @@ mod tests {
     }
 
     #[test]
+    fn params_of_reads_only_complete_kkey_headers() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 2, p_cost: 1 };
+        let blob = lock("parola", b"x", p).unwrap();
+        assert_eq!(params_of(&blob[..HEADER_LEN]), Some(p));
+        for n in 0..HEADER_LEN {
+            assert_eq!(params_of(&blob[..n]), None, "prefix {n}");
+        }
+        let mut other = blob.clone();
+        other[..4].copy_from_slice(b"KSPW");
+        assert_eq!(params_of(&other), None);
+    }
+
+    #[test]
     fn unlock_rejects_short_blobs_and_accepts_the_minimum() {
         let p = KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 };
         let blob = lock("parola", b"", p).unwrap();
