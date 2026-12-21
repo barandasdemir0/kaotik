@@ -216,3 +216,25 @@ pub fn read_encrypted_secret_key<R: Read + ?Sized>(
     r.read_to_end(&mut encrypted)?;
     Ok((2, salt, 0, nonce, encrypted))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KEM ciphertext uzunluk sınırı: 2048 kabul, 2049 bellek ayrılmadan reddedilir.
+    #[test]
+    fn kyber_ct_len_limit_is_inclusive() {
+        for (n, ok) in [(2048usize, true), (2049, false)] {
+            let mut b = (n as u32).to_le_bytes().to_vec();
+            b.resize(4 + n + NONCE_LEN + 16, 7);
+            let r = read_kyber_payload(&mut &b[..]);
+            assert_eq!(r.is_ok(), ok, "{n}");
+            if ok {
+                let (ct, _, rest) = r.unwrap();
+                assert_eq!((ct.len(), rest.len()), (n, 16));
+            } else {
+                assert!(matches!(r, Err(Error::Format(_))));
+            }
+        }
+    }
+}
