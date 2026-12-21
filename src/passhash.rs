@@ -82,4 +82,41 @@ mod tests {
         let new = hash_password("yeni kayit").unwrap();
         assert!(Argon2::default().verify_password(b"yeni kayit", &PasswordHash::new(&new).unwrap()).is_ok());
     }
+
+    fn crate_hash(pw: &str, m: u32, t: u32, p: u32) -> String {
+        use argon2::password_hash::PasswordHasher;
+        let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(m, t, p, Some(32)).unwrap());
+        a.hash_password(pw.as_bytes(), &SaltString::generate(&mut OsRng)).unwrap().to_string()
+    }
+
+    /// Başka algoritma veya sürüm etiketi taşıyan kayıt, bayt bayt argon2id-v19 çıktısı olsa da reddedilir.
+    #[test]
+    fn foreign_algorithm_or_version_label_rejected() {
+        let h = crate_hash("etiket", 64, 1, 1);
+        assert!(verify_password("etiket", &h));
+        assert!(!verify_password("etiket", &h.replacen("$argon2id$", "$argon2i$", 1)));
+        assert!(!verify_password("etiket", &h.replacen("$argon2id$", "$argon2d$", 1)));
+        assert!(!verify_password("etiket", &h.replacen("$v=19$", "$v=16$", 1)));
+    }
+
+    /// Zaman ve paralellik sınırları: sınırda kabul, bir fazlası (doğru parolayla bile) red.
+    #[test]
+    fn cost_limits_are_enforced_at_the_boundary() {
+        assert!(verify_password("sinir", &crate_hash("sinir", 8, 64, 1)));
+        assert!(!verify_password("sinir", &crate_hash("sinir", 8, 65, 1)));
+        assert!(verify_password("sinir", &crate_hash("sinir", 128, 1, 16)));
+        assert!(!verify_password("sinir", &crate_hash("sinir", 136, 1, 17)));
+    }
+
+    #[test]
+    fn weak_or_foreign_hashes_need_rehash() {
+        let h = hash_password("yenile").unwrap();
+        assert!(h.contains("$m=65536,t=3,p=1$"));
+        assert!(!needs_rehash(&h));
+        assert!(!needs_rehash(&h.replacen("m=65536,t=3", "m=131072,t=4", 1)));
+        assert!(needs_rehash(&h.replacen("m=65536", "m=32768", 1)));
+        assert!(needs_rehash(&h.replacen("t=3", "t=2", 1)));
+        assert!(needs_rehash(&h.replacen("$argon2id$", "$argon2i$", 1)));
+        assert!(needs_rehash("garbage"));
+    }
 }

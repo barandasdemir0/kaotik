@@ -330,6 +330,17 @@ mod tests {
     }
 
     #[test]
+    fn strength_threshold_is_inclusive() {
+        // 5 kelime (55) + 2 baş harf (2) + yıl (7) = tam 64 bit; bir baş harf eksik: 63.
+        let p = "DragonMonkeyhellosecretwinter1999";
+        bits_eq(p, MIN_STRENGTH_BITS);
+        assert!(validate_password(p).is_ok());
+        let q = "Dragonmonkeyhellosecretwinter1999";
+        assert!(estimate_bits(q) < MIN_STRENGTH_BITS);
+        assert!(validate_password(q).is_err());
+    }
+
+    #[test]
     fn short_or_empty_rejected() {
         assert!(validate_password("kX9#vL2qT!m8").is_err());
         assert!(check_decrypt_password("").is_err());
