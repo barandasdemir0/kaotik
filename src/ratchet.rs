@@ -646,6 +646,37 @@ mod tests {
     }
 
     #[test]
+    fn skip_limit_is_inclusive_and_counted_from_receive_position() {
+        let (mut a, mut b) = pair();
+        let m: Vec<_> = (0..=MAX_SKIP + 2).map(|i| a.encrypt(&i.to_be_bytes(), b"").unwrap()).collect();
+        let mut b2 = b.clone();
+        b.decrypt(&m[0], b"").unwrap();
+        let last = MAX_SKIP as usize + 1;
+        assert_eq!(&b.decrypt(&m[last], b"").unwrap()[..], &(last as u32).to_be_bytes());
+        b2.decrypt(&m[0], b"").unwrap();
+        assert!(b2.decrypt(&m[last + 1], b"").is_err());
+    }
+
+    #[test]
+    fn stored_skipped_keys_are_capped() {
+        let (mut a, mut b) = pair();
+        let total = MAX_SKIPPED_STORED + 1000;
+        let m: Vec<_> = (0..=total).map(|i| a.encrypt(&(i as u32).to_be_bytes(), b"").unwrap()).collect();
+        for i in (1000..=total).step_by(1000) {
+            b.decrypt(&m[i], b"").unwrap();
+        }
+        assert_eq!(b.skipped.len(), MAX_SKIPPED_STORED);
+        // Tam sınırdaki durum içe aktarılabilir, bir fazlası reddedilir.
+        let full = Session::from_bytes(&b.to_bytes()).unwrap();
+        assert_eq!(full.skipped.len(), MAX_SKIPPED_STORED);
+        let mut over = b.clone();
+        over.skipped.push((key32(&[1; 32]), 0, key32(&[2; 32])));
+        assert!(Session::from_bytes(&over.to_bytes()).is_err());
+        assert!(b.decrypt(&m[0], b"").is_err());
+        assert_eq!(&b.decrypt(&m[total - 1], b"").unwrap()[..], &(total as u32 - 1).to_be_bytes());
+    }
+
+    #[test]
     fn forged_bundle_and_init_rejected() {
         let bob_id = HybridSigningKey::generate().unwrap();
         let mallory = HybridSigningKey::generate().unwrap();
