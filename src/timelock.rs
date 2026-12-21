@@ -469,6 +469,34 @@ mod tests {
     }
 
     #[test]
+    fn montgomery_handles_operands_near_the_modulus() {
+        // Üst limbleri dolu modül ve m−1'e yakın işlenenler: CIOS'taki t[n+1] taşması gerçekten oluşur.
+        for n in [1usize, 2, 4, 32] {
+            let mut m = vec![u64::MAX; n];
+            m[0] = u64::MAX - 58;
+            let mont = Mont::new(&m);
+            for k in 1..4u64 {
+                let mut a = m.clone();
+                a[0] -= k;
+                let mut b = m.clone();
+                b[0] -= 2 * k + 1;
+                let got = mont.from(&mont.mul(&mont.to(&a), &mont.to(&b)));
+                assert_eq!(got, mulmod(&a, &b, &m), "n={n} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_remainder_matches_long_division() {
+        let a = from_be(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76]);
+        for &p in &SMALL_PRIMES {
+            assert_eq!(vec![rem_small(&a, p)], rem(&a, &[p]), "p={p}");
+        }
+        assert_eq!(rem_small(&[0, 1], 7), 2); // 2^64 ≡ 2 (mod 7)
+        assert_eq!(rem_small(&[21, 0], 7), 0);
+    }
+
+    #[test]
     fn montgomery_matches_schoolbook() {
         let m = from_be(&[0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xed]);
         let mont = Mont::new(&m);
