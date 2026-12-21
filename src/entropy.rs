@@ -151,6 +151,40 @@ mod tests {
         assert!(per < std::time::Duration::from_millis(5));
     }
 
+    /// Donanım üreteci (bu işlemcide varsa): başarılı adımlar gerçek, birbirinden farklı değer verir
+    /// ve `hardware` 4 × 8 bayt ekler.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hardware_source_returns_real_values() {
+        let (seed, rand) = (std::is_x86_feature_detected!("rdseed"), std::is_x86_feature_detected!("rdrand"));
+        for (have, step) in [(seed, rdseed as unsafe fn(&mut u64) -> bool), (rand, rdrand)] {
+            if !have {
+                continue;
+            }
+            let mut got = Vec::new();
+            for _ in 0..256 {
+                let mut v = 0u64;
+                // SAFETY: özellik az önce doğrulandı.
+                if unsafe { step(&mut v) } {
+                    got.push(v);
+                }
+            }
+            assert!(got.len() >= 8, "{} successes", got.len());
+            let mut d = got.clone();
+            d.sort_unstable();
+            d.dedup();
+            assert!(d.len() == got.len() && !got.contains(&0));
+        }
+        if seed || rand {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            hardware(&mut a);
+            hardware(&mut b);
+            assert_eq!((a.len(), b.len()), (32, 32));
+            assert_ne!(a, b);
+            assert!(a.chunks(8).all(|c| c != [0; 8]));
+        }
+    }
+
     #[test]
     fn jitter_source_varies() {
         let (mut a, mut b) = (Vec::new(), Vec::new());
