@@ -593,6 +593,59 @@ mod tests {
     }
 
     #[test]
+    fn associated_data_binds_both_identities_in_order() {
+        let a = HybridSigningKey::generate().unwrap().verifying_key();
+        let b = HybridSigningKey::generate().unwrap().verifying_key();
+        let c = HybridSigningKey::generate().unwrap().verifying_key();
+        let ab = ad_for(&a, &b);
+        assert_ne!(ab, ad_for(&b, &a));
+        assert_ne!(ab, ad_for(&a, &c));
+        assert_ne!(ab, ad_for(&c, &b));
+        assert_eq!(ab, ad_for(&a, &b));
+        let root = Session::root0(&[7u8; 32]);
+        assert_eq!(hex(&root[..]), "7e4f432c1d0a70f1e63da950f3065f41a5c35abb2614f7f2481195a4982037e2");
+        assert_ne!(&root[..], &Session::root0(&[8u8; 32])[..]);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn split_message_bounds() {
+        let min = 5 + ENC_HEADER_LEN + hybrid::SEAL_OVERHEAD;
+        let mut msg = vec![0u8; min];
+        msg[0] = VERSION;
+        msg[1..5].copy_from_slice(&(ENC_HEADER_LEN as u32).to_be_bytes());
+        let (h, body) = split_message(&msg).unwrap();
+        assert_eq!((h.len(), body.len()), (ENC_HEADER_LEN, hybrid::SEAL_OVERHEAD));
+        assert!(split_message(&msg[..min - 1]).is_err());
+        for n in 0..5 {
+            assert!(split_message(&msg[..n]).is_err());
+        }
+        let mut bad = msg.clone();
+        bad[0] ^= 1;
+        assert!(split_message(&bad).is_err());
+        let mut bad = msg.clone();
+        bad.push(0);
+        bad[1..5].copy_from_slice(&(ENC_HEADER_LEN as u32 + 1).to_be_bytes());
+        assert!(split_message(&bad).is_err());
+    }
+
+    #[test]
+    fn init_with_wrong_version_rejected() {
+        let alice_id = HybridSigningKey::generate().unwrap();
+        let bob_id = HybridSigningKey::generate().unwrap();
+        let (bundle, prekey_sk) = PrekeyBundle::new(&bob_id).unwrap();
+        let (_, mut init) = Session::initiate(&alice_id, &bundle).unwrap();
+        init[0] ^= 1;
+        assert!(Session::respond(&bob_id, &prekey_sk, &init).is_err());
+        init[0] ^= 1;
+        assert!(Session::respond(&bob_id, &prekey_sk, &init[..init.len() - 1]).is_err());
+        assert!(Session::respond(&bob_id, &prekey_sk, &init).is_ok());
+    }
+
+    #[test]
     fn forged_bundle_and_init_rejected() {
         let bob_id = HybridSigningKey::generate().unwrap();
         let mallory = HybridSigningKey::generate().unwrap();
