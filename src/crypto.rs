@@ -165,3 +165,69 @@ pub fn secure_zero(buf: &mut [u8]) {
         unsafe { write_volatile(b, 0u8) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Eski (v2/v3 PBKDF2) dosyaların anahtarı: PBKDF2-HMAC-SHA512, 500 000 tur (bağımsız hesap).
+    #[test]
+    fn pbkdf2_known_answer() {
+        let salt: Vec<u8> = (0..32).collect();
+        let want = hex("c4b908415530655fe3797f90fb5f28e8881e50e9014741c90b0aed96b9bb93f6");
+        assert_eq!(derive_key("kaotik", &salt, KDF_PBKDF2).unwrap().to_vec(), want);
+        assert!(matches!(derive_key("kaotik", &salt, 2), Err(Error::Format(_))));
+    }
+
+    /// RFC 5869 A.1 ve aynı girdiyle tuzsuz hâl.
+    #[test]
+    fn hkdf_rfc5869() {
+        let ikm = [0x0b; 22];
+        let salt: Vec<u8> = (0..13).collect();
+        let info: Vec<u8> = (0xf0..0xfa).collect();
+        assert_eq!(
+            hkdf_expand(&ikm, &info, 42, Some(&salt)).unwrap(),
+            hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        );
+        assert_eq!(
+            hkdf_expand(&ikm, &info, 42, None).unwrap(),
+            hex("abbafb13f5c1bc489d4203135817956dd521b39e3bd61d1cc85cef884d1f8e2e2ca9c19f23df620dd394")
+        );
+    }
+
+    #[test]
+    fn strong_profile_is_two_gib() {
+        assert_eq!(STRONG_M_KIB, 2_097_152);
+    }
+
+    #[test]
+    fn aes_gcm_aad_roundtrip_and_binding() {
+        let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);
+        let ct = aes_gcm_encrypt_aad(&k, &n, b"ileti", b"baslik").unwrap();
+        assert_eq!(ct.len(), 5 + TAG_LEN);
+        assert_eq!(aes_gcm_decrypt_aad(&k, &n, &ct, b"baslik").unwrap(), b"ileti");
+        assert!(aes_gcm_decrypt_aad(&k, &n, &ct, b"baslij").is_err());
+        assert_ne!(ct, aes_gcm_encrypt_aad(&k, &n, b"ileti", b"").unwrap());
+    }
+
+    #[test]
+    fn nonces_are_fresh_and_chunk_nonces_xor_the_index() {
+        assert_ne!(gen_nonce().unwrap(), gen_nonce().unwrap());
+        let base = [0xaa; NONCE_LEN];
+        let n = nonce_for_chunk(&base, 0x0102_0304);
+        assert_eq!(n[..8], [0xaa; 8]);
+        assert_eq!(n[8..], [0xaa ^ 4, 0xaa ^ 3, 0xaa ^ 2, 0xaa ^ 1]);
+        assert_eq!(nonce_for_chunk(&base, 0), base);
+    }
+
+    #[test]
+    fn secure_zero_clears() {
+        let mut b = [0x5a; 33];
+        secure_zero(&mut b);
+        assert_eq!(b, [0; 33]);
+    }
+}
