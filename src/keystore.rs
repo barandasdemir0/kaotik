@@ -216,5 +216,22 @@ mod tests {
             assert!(matches!(derive(b"pw", &[0; 32], bad), Err(Error::Format(_))), "{bad:?}");
         }
         assert!(derive(b"pw", &[0; 32], KdfParams { m_cost_kib: 8 * 16, t_cost: 64, p_cost: 16 }).is_ok());
+        // Bellek sınırının içi (tam 4 GiB ve güçlü profil) sınır denetimini geçer; t_cost = 0 ile
+        // Argon2 parametre denetiminde, bellek ayrılmadan düşer (Format değil Crypto hatası).
+        for m in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+            let p = KdfParams { m_cost_kib: m, t_cost: 0, p_cost: 1 };
+            assert!(matches!(derive(b"pw", &[0; 32], p), Err(Error::Crypto(_))), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn unlock_rejects_short_blobs_and_accepts_the_minimum() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 };
+        let blob = lock("parola", b"", p).unwrap();
+        assert_eq!(blob.len(), HEADER_LEN + hybrid::SEAL_OVERHEAD);
+        assert!(unlock("parola", &blob).unwrap().is_empty());
+        for n in 0..blob.len() {
+            assert!(unlock("parola", &blob[..n]).is_err(), "prefix {n}");
+        }
     }
 }
