@@ -454,6 +454,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bit_length_and_canonical_zero() {
+        assert_eq!(bits(&[]), 0);
+        assert_eq!(bits(&[0, 0]), 0);
+        assert_eq!(bits(&[1]), 1);
+        assert_eq!(bits(&[0x80]), 8);
+        assert_eq!(bits(&[u64::MAX]), 64);
+        assert_eq!(bits(&[5, 1, 0]), 65);
+        assert_eq!(bits(&[0, 1 << 62]), 127);
+        assert_eq!(trim(vec![0, 0, 0]), vec![0]);
+        assert_eq!(trim(vec![0]), vec![0]);
+        assert_eq!(trim(vec![7, 0, 3, 0]), vec![7, 0, 3]);
+        assert_eq!(from_be(&[0, 0]), vec![0]);
+    }
+
+    #[test]
     fn montgomery_matches_schoolbook() {
         let m = from_be(&[0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xed]);
         let mont = Mont::new(&m);
