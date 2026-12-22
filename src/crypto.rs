@@ -176,6 +176,21 @@ mod tests {
         assert_eq!(STRONG_M_KIB, 2_097_152);
     }
 
+    /// Başvuru Argon2 kütüphanesi (C) ve OpenSSL'den bağımsız yanıtlar.
+    #[test]
+    fn argon2id_and_aes_gcm_known_answers() {
+        let salt: Vec<u8> = (0..32).collect();
+        let normal = hex("7d79a88d5638d46b80a1575abb817fbd63103e04715cfab956091506b290677d");
+        assert_eq!(derive_key("kaotik", &salt, KDF_ARGON2).unwrap().to_vec(), normal);
+        let strong = hex("435906e79b927276794972d45faba857e26b4878f1a25f38ebecb69eccd4d18d");
+        assert_eq!(derive_key_argon2_strong("kaotik", &salt).unwrap().to_vec(), strong);
+        let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);
+        let ct = hex("4ee9e1e0d7167bb5a8e69068c22739f09fd3a05f3d");
+        assert_eq!(aes_gcm_encrypt(&k, &n, b"ileti").unwrap(), ct);
+        assert_eq!(aes_gcm_decrypt(&k, &n, &ct).unwrap(), b"ileti");
+        assert!(aes_gcm_decrypt(&k, &n, &ct[1..]).is_err());
+    }
+
     #[test]
     fn aes_gcm_aad_roundtrip_and_binding() {
         let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);

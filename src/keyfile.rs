@@ -1625,6 +1625,14 @@ mod tests {
         assert_eq!(pt, b"one");
     }
 
+    /// Her okuması başarısız olan kaynak.
+    struct BadDisk;
+    impl Read for BadDisk {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("okuma hatasi"))
+        }
+    }
+
     /// Her yazması başarısız olan hedef.
     struct FullDisk;
     impl Write for FullDisk {
@@ -1692,6 +1700,10 @@ mod tests {
             // Çıktı yazılamıyorsa bildirilen hata odur, iç borunun kapanması değil.
             let err = rekey(&sk, &[fresh.public_key()], &ct[..], FullDisk).unwrap_err().to_string();
             assert!(err.contains("disk dolu"), "{err}");
+            // Okuma da başarısızsa asıl neden odur: çözme hatası yazma hatasından önce gelir.
+            let cut = ct[..ct.len() - 100].chain(BadDisk);
+            let err = rekey(&sk, &[fresh.public_key()], cut, FullDisk).unwrap_err().to_string();
+            assert!(err.contains("okuma hatasi"), "{err}");
             // Bozuk gövde: legacy rekey hatayı bildirir.
             let mut bad = ct.clone();
             let n = bad.len();

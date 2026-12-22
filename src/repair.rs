@@ -203,7 +203,7 @@ struct Sidecar {
 }
 
 fn parse_header(b: &[u8]) -> Option<Sidecar> {
-    if b.len() < FIXED + 32 {
+    if b.len() < FIXED {
         return None;
     }
     let lay = parse_layout(b)?;

@@ -321,11 +321,8 @@ pub fn stego_embed(carrier: &[u8], secret: &[u8], password: &str) -> Result<Vec<
     Ok(out)
 }
 
-/// Verilen konum dizisinden (uzunluk önekli) yükü okur; tüm uzunluklar taşma denetimli.
+/// Verilen konum dizisinden (en az 64 konum; uzunluk önekli) yükü okur; tüm uzunluklar taşma denetimli.
 fn stego_read(bits: &[u8], pos: &[usize], base: usize) -> Option<Vec<u8>> {
-    if pos.len() < STEGO_LEN_BYTES * 8 {
-        return None;
-    }
     let mut len_bytes = [0u8; STEGO_LEN_BYTES];
     get_bits(bits, &mut len_bytes, |i| base + pos[i]);
     let payload_len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
@@ -652,5 +649,69 @@ mod tests {
             assert!(chaff_unpack(&chaff[..n], PW).is_err(), "chaff {n}");
         }
         assert!(polymorphic_unwrap(&poly[..95], PW).is_err());
+    }
+
+    #[test]
+    fn stego_accepts_every_carrier_size() {
+        for n in 0..260 {
+            // LSB'leri sıfır taşıyıcı: uzunluk 0 → boş yük; 64 bayttan kısası taşıyamaz.
+            assert_eq!(stego_extract(&vec![0u8; n], PW).ok(), (n >= 64).then(Vec::new), "{n}");
+        }
+        // Tam sığan yük: 128 tuz + 64 uzunluk + 8 veri biti.
+        let s = stego_embed(&[0x55; 200], b"x", PW).unwrap();
+        assert_eq!(stego_extract(&s, PW).unwrap(), b"x");
+        assert!(stego_embed(&[0x55; 199], b"x", PW).is_err());
+    }
+
+    #[test]
+    fn chaff_without_fakes_and_empty_payload() {
+        for data in [&b""[..], b"tek", &[7; 1025]] {
+            let c = chaff_pack(data, PW, 0).unwrap();
+            assert_eq!(chaff_unpack(&c, PW).unwrap(), data);
+        }
+        // Gerçek sayısı toplamdan büyük olamaz.
+        let mut c = chaff_pack(b"tek", PW, 0).unwrap();
+        c[21] = 2;
+        assert_eq!(chaff_unpack(&c, PW).unwrap_err(), "Malformed chaff header");
+    }
+
+    /// Acil durum anahtarı bayrağı kapalıysa saklı özet doğru olsa bile açılmaz.
+    #[test]
+    fn deadman_flag_disables_the_emergency_key() {
+        let mut d = deadman_wrap(b"veri", 0, Some("acil")).unwrap();
+        assert_eq!(d[12], 1);
+        d[12] = 0;
+        assert!(deadman_unwrap(&d, Some("acil")).is_err());
+    }
+
+    #[test]
+    fn salts_are_random_and_decoys_look_like_memos() {
+        assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
+        let decoy = |ct: &[u8], pw| String::from_utf8(generate_honey_decoy(ct, pw, "kaotik")).unwrap();
+        let d = decoy(b"ct", PW);
+        assert!(d.starts_with("=== SYSTEM MEMO (DECOY) ===\n") && d.lines().count() == 12, "{d}");
+        // Aynı deneme hep aynı metni verir; başka parola ya da dosya başka metin.
+        assert_eq!(d, decoy(b"ct", PW));
+        assert!(d != decoy(b"ct", BAD) && d != decoy(b"cu", PW));
+    }
+
+    #[test]
+    fn pdn1_opens_either_layer() {
+        const A: &str = "Zor-Parola-91!kestane.Lamba";
+        const B: &str = "mavi7Kestane!Lamba.vurgun-83";
+        let enc = |m: &[u8], pw: &str| {
+            let mut v = Vec::new();
+            kaotik::encrypt_kaotik(m, &mut v, pw).unwrap();
+            v
+        };
+        let (a, b) = (enc(b"yem", A), enc(b"gizli", B));
+        let len = |v: &[u8]| (v.len() as u32).to_le_bytes();
+        let mut c = [&PLAUSIBLE_MAGIC[..], &len(&a), &len(&b), &a, &b].concat();
+        assert_eq!(plausible_open(&c, A).unwrap(), b"yem");
+        assert_eq!(plausible_open(&c, B).unwrap(), b"gizli");
+        assert!(plausible_open(&c, "BaskaParola!2026xyz").is_err());
+        assert!(plausible_open(&c[..c.len() - 1], B).is_err());
+        c[0] = b'X';
+        assert_eq!(plausible_open(&c, B).unwrap_err(), "Invalid plausible magic");
     }
 }
