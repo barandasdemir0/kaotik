@@ -41,53 +41,31 @@ struct Keys {
     aes: Zeroizing<[u8; KEY_LEN]>,
 }
 
-const V9_LABELS: [&[u8]; 3] = [
-    b"kaotik v9 cascade: chaos layers",
-    b"kaotik v9 cascade: xchacha20-poly1305",
-    b"kaotik v9 cascade: aes-256-gcm",
-];
-const V10_LABELS: [&[u8]; 3] = [
-    b"kaotik v10 cascade: chaos layers",
-    b"kaotik v10 cascade: xchacha20-poly1305",
-    b"kaotik v10 cascade: aes-256-gcm",
-];
-
-const V11_LABELS: [&[u8]; 3] = [
-    b"kaotik v11 cascade: chaos layers",
-    b"kaotik v11 cascade: xchacha20-poly1305",
-    b"kaotik v11 cascade: aes-256-gcm",
-];
-
-const V12_LABELS: [&[u8]; 3] = [
-    b"kaotik v12 stealth cascade: chaos layers",
-    b"kaotik v12 stealth cascade: xchacha20-poly1305",
-    b"kaotik v12 stealth cascade: aes-256-gcm",
-];
-
+/// Katman anahtarlarının HKDF etiket önekleri (sürüm başına ayrı anahtarlar).
+const V9_LABEL: &str = "kaotik v9 cascade";
+const V10_LABEL: &str = "kaotik v10 cascade";
+const V11_LABEL: &str = "kaotik v11 cascade";
+const V12_LABEL: &str = "kaotik v12 stealth cascade";
 /// v12 güçlü profil (2 GiB Argon2id): ayrı etiketler, aynı dosya düzeni. Dosyada profil yazmaz.
-const V12S_LABELS: [&[u8]; 3] = [
-    b"kaotik v12 stealth cascade strong-kdf: chaos layers",
-    b"kaotik v12 stealth cascade strong-kdf: xchacha20-poly1305",
-    b"kaotik v12 stealth cascade strong-kdf: aes-256-gcm",
-];
+const V12S_LABEL: &str = "kaotik v12 stealth cascade strong-kdf";
 
 /// v12 (gizli) kayıt boyu: son olmayan her kayıt tam bu boydadır; son kayıt her zaman daha kısadır
 /// (çerçeveli düz metinde son parça < KCHUNK). Bu yüzden dosyada uzunluk alanı gerekmez.
 pub(crate) const STEALTH_RECORD: usize = KCHUNK + OVERHEAD;
 
-fn derive_keys(password: &str, salt: &[u8; SALT_LEN], labels: [&[u8]; 3]) -> Result<Keys> {
-    let master = Zeroizing::new(if labels == V12S_LABELS {
+fn derive_keys(password: &str, salt: &[u8; SALT_LEN], label: &str) -> Result<Keys> {
+    let master = Zeroizing::new(if label == V12S_LABEL {
         crypto::derive_key_argon2_strong(password, salt)?
     } else {
         crypto::derive_key(password, salt, crypto::KDF_ARGON2)?
     });
     let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(salt), &*master);
-    let expand = |label: &[u8]| -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let expand = |layer: &str| -> Result<Zeroizing<[u8; KEY_LEN]>> {
         let mut k = Zeroizing::new([0u8; KEY_LEN]);
-        hk.expand(label, &mut *k).map_err(|_| Error::Crypto("HKDF expand failed".into()))?;
+        hk.expand_multi_info(&[label.as_bytes(), layer.as_bytes()], &mut *k).map_err(|_| Error::Crypto("HKDF expand failed".into()))?;
         Ok(k)
     };
-    Ok(Keys { chaos: expand(labels[0])?, xchacha: expand(labels[1])?, aes: expand(labels[2])? })
+    Ok(Keys { chaos: expand(": chaos layers")?, xchacha: expand(": xchacha20-poly1305")?, aes: expand(": aes-256-gcm")? })
 }
 
 fn header(salt: &[u8; SALT_LEN], xnonce: &[u8; XNONCE_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; HEADER_LEN] {
@@ -113,7 +91,7 @@ pub(crate) fn encrypt_v9(password: &str, buf: &mut Zeroizing<Vec<u8>>) -> Result
     crypto::random_bytes(&mut xnonce)?;
     let nonce = crypto::gen_nonce()?;
     let hdr = header(&salt, &xnonce, &nonce);
-    let keys = derive_keys(password, &salt, V9_LABELS)?;
+    let keys = derive_keys(password, &salt, V9_LABEL)?;
     let fail = || Error::Crypto("Encryption failed".into());
 
     // Etiketler için yer: yeniden ayırma (ve eski tamponun sıfırlanmadan serbest kalması) olmasın.
@@ -165,7 +143,7 @@ pub(crate) fn decrypt_v9<R: Read>(mut reader: R, password: &str, max_body: usize
     if buf.len() < OVERHEAD {
         return Err(bad());
     }
-    let keys = derive_keys(password, &salt, V9_LABELS)?;
+    let keys = derive_keys(password, &salt, V9_LABEL)?;
 
     // 3) AES-256-GCM
     let n = buf.len() - TAG_LEN;
@@ -231,13 +209,13 @@ impl Ctx {
     fn with_profile(password: &str, salt: [u8; SALT_LEN], version: u16, strong: bool) -> Result<Self> {
         use aes_gcm::aead::KeyInit as _;
         use chacha20poly1305::aead::KeyInit;
-        let labels = match version {
-            format::VERSION_KAOTIK_STEALTH if strong => V12S_LABELS,
-            format::VERSION_KAOTIK_STEALTH => V12_LABELS,
-            format::VERSION_KAOTIK_FRAMED => V11_LABELS,
-            _ => V10_LABELS,
+        let label = match version {
+            format::VERSION_KAOTIK_STEALTH if strong => V12S_LABEL,
+            format::VERSION_KAOTIK_STEALTH => V12_LABEL,
+            format::VERSION_KAOTIK_FRAMED => V11_LABEL,
+            _ => V10_LABEL,
         };
-        let keys = derive_keys(password, &salt, labels)?;
+        let keys = derive_keys(password, &salt, label)?;
         Ok(Self {
             xchacha: chacha20poly1305::XChaCha20Poly1305::new((&*keys.xchacha).into()),
             aes: aes_gcm::Aes256Gcm::new((&*keys.aes).into()),
@@ -248,35 +226,31 @@ impl Ctx {
     }
 
     fn aad(&self, index: u64, last: bool) -> [u8; V10_HEADER_LEN + 9] {
-        let mut a = [0u8; V10_HEADER_LEN + 9];
-        a[..V10_HEADER_LEN].copy_from_slice(&self.header);
-        a[V10_HEADER_LEN..V10_HEADER_LEN + 8].copy_from_slice(&index.to_be_bytes());
-        a[V10_HEADER_LEN + 8] = last as u8;
-        a
+        indexed(&self.header, index, last)
     }
 
     /// Kaotik tuzu: dosya tuzu || parça no || son bayrağı (her parçanın dizisi farklı).
     fn chaos_salt(&self, index: u64, last: bool) -> [u8; SALT_LEN + 9] {
-        let mut s = [0u8; SALT_LEN + 9];
-        s[..SALT_LEN].copy_from_slice(&self.salt);
-        s[SALT_LEN..SALT_LEN + 8].copy_from_slice(&index.to_be_bytes());
-        s[SALT_LEN + 8] = last as u8;
-        s
+        indexed(&self.salt, index, last)
     }
 }
 
+/// `prefix || parça no(8, BE) || son bayrağı(1) || 0…`: parçaya özgü AAD, tuz ve nonce'lar.
+fn indexed<const N: usize>(prefix: &[u8], index: u64, last: bool) -> [u8; N] {
+    let mut a = [0u8; N];
+    let (head, tail) = a.split_at_mut(prefix.len());
+    head.copy_from_slice(prefix);
+    tail[..8].copy_from_slice(&index.to_be_bytes());
+    tail[8] = last as u8;
+    a
+}
+
 fn xnonce(index: u64, last: bool) -> chacha20poly1305::XNonce {
-    let mut n = [0u8; XNONCE_LEN];
-    n[..8].copy_from_slice(&index.to_be_bytes());
-    n[8] = last as u8;
-    chacha20poly1305::XNonce::from(n)
+    indexed::<XNONCE_LEN>(&[], index, last).into()
 }
 
 fn anonce(index: u64, last: bool) -> [u8; NONCE_LEN] {
-    let mut n = [0u8; NONCE_LEN];
-    n[..8].copy_from_slice(&index.to_be_bytes());
-    n[8] = last as u8;
-    n
+    indexed(&[], index, last)
 }
 
 struct KChunk {
@@ -290,6 +264,35 @@ impl KChunk {
     fn new() -> Self {
         Self { buf: Zeroizing::new(vec![0u8; MAX_RECORD]), len: 0, index: 0, last: false }
     }
+}
+
+/// Toplu iş döngüsü: `read` sıradaki parçayı doldurur (`len`, `last`; `index` hazırdır), parçalar
+/// çekirdeklere dağıtılıp işlenir, `write` sırayla yazar. `last` işaretli parçadan sonra durur.
+fn run_chunks(
+    ctx: &Ctx,
+    seal: bool,
+    mut read: impl FnMut(&mut KChunk) -> Result<()>,
+    mut write: impl FnMut(&KChunk) -> Result<()>,
+) -> Result<()> {
+    let group = if seal { SEAL_GROUP } else { OPEN_GROUP };
+    let mut batch: Vec<KChunk> = (0..batch_len(group)).map(|_| KChunk::new()).collect();
+    let mut index = 0u64;
+    let mut done = false;
+    while !done {
+        let mut n = 0;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            c.index = index;
+            read(c)?;
+            done = c.last;
+            index = index.checked_add(1).ok_or_else(|| Error::Format("Too many chunks".into()))?;
+            n += 1;
+        }
+        // Tek parça varsa çekirdekler parçanın içinde paylaşılır; çok parçada parça grupları.
+        run_batch(ctx, &mut batch[..n], seal)?;
+        batch[..n].iter().try_for_each(&mut write)?;
+    }
+    Ok(())
 }
 
 fn seal_chunk(ctx: &Ctx, c: &mut KChunk, parallel: bool) -> Result<()> {
@@ -496,36 +499,25 @@ fn encrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, layout:
     } else {
         w.write_all(&ctx.header)?;
     }
-    let mut batch: Vec<KChunk> = (0..batch_len(SEAL_GROUP)).map(|_| KChunk::new()).collect();
-    let mut index = 0u64;
-    let mut done = false;
-    while !done {
-        let mut n = 0;
-        while n < batch.len() && !done {
-            let c = &mut batch[n];
+    run_chunks(
+        &ctx,
+        true,
+        |c| {
             c.len = fill(&mut r, &mut c.buf[..KCHUNK])?;
-            c.index = index;
             // Tam dolmayan parça sondur (veri KCHUNK'ın katıysa son parça boştur).
             c.last = c.len < KCHUNK;
-            if c.last {
-                if !framed {
-                    add_padding(c)?;
-                }
-                done = true;
+            if c.last && !framed {
+                add_padding(c)?;
             }
-            index = index.checked_add(1).ok_or_else(|| Error::Format("Too many chunks".into()))?;
-            n += 1;
-        }
-        // Tek parça varsa çekirdekler parçanın içinde paylaşılır; çok parçada parça grupları.
-        run_batch(&ctx, &mut batch[..n], true)?;
-        for c in &batch[..n] {
+            Ok(())
+        },
+        |c| {
             if !stealth {
                 w.write_all(&(c.len as u32).to_le_bytes())?;
             }
-            w.write_all(&c.buf[..c.len])?;
-        }
-    }
-    Ok(())
+            Ok(w.write_all(&c.buf[..c.len])?)
+        },
+    )
 }
 
 /// v12 gizli dosyayı çözer (tuz dahil tüm girdi `r`'dedir). Çerçeve bilgisini döndürür.
@@ -579,37 +571,23 @@ impl StealthProbe {
 
     /// Tuzdan sonraki kayıtları çözer.
     pub(crate) fn decrypt<R: Read, W: Write>(&self, mut r: R, w: W) -> Result<crate::frame::FrameInfo> {
-        let bad = || Error::Crypto("Decryption failed".into());
-        let ctx = &self.ctx;
         let mut fw = crate::frame::FrameWriter::new(w);
-        let mut batch: Vec<KChunk> = (0..batch_len(OPEN_GROUP)).map(|_| KChunk::new()).collect();
-        let mut index = 0u64;
-        loop {
-            let mut n = 0;
-            let mut done = false;
-            while n < batch.len() && !done {
-                let c = &mut batch[n];
-                let len = fill(&mut r, &mut c.buf[..STEALTH_RECORD])?;
+        run_chunks(
+            &self.ctx,
+            false,
+            |c| {
+                c.len = fill(&mut r, &mut c.buf[..STEALTH_RECORD])?;
                 // Tam boy kayıt hiçbir zaman son değildir; kısa kayıt sondur. Sondan önce kesilmiş
                 // dosya (0 bayt) ya da OVERHEAD'den kısa kayıt reddedilir.
-                if len < OVERHEAD {
-                    return Err(bad());
+                if c.len < OVERHEAD {
+                    return Err(Error::Crypto("Decryption failed".into()));
                 }
-                c.len = len;
-                c.index = index;
-                c.last = len < STEALTH_RECORD;
-                done = c.last;
-                index = index.checked_add(1).ok_or_else(bad)?;
-                n += 1;
-            }
-            run_batch(ctx, &mut batch[..n], false)?;
-            for c in &batch[..n] {
-                fw.write_all(&c.buf[..c.len])?;
-            }
-            if done {
-                return Ok(fw.finish()?.1);
-            }
-        }
+                c.last = c.len < STEALTH_RECORD;
+                Ok(())
+            },
+            |c| Ok(fw.write_all(&c.buf[..c.len])?),
+        )?;
+        Ok(fw.finish()?.1)
     }
 }
 
@@ -642,53 +620,35 @@ fn decrypt_chunks<R: Read, W: Write>(mut r: R, mut w: W, password: &str, version
     }
     let mut pending = read_len(&mut r)?.ok_or_else(bad)?;
     let ctx = Ctx::new(password, salt, version)?;
-    let mut batch: Vec<KChunk> = (0..batch_len(OPEN_GROUP)).map(|_| KChunk::new()).collect();
-    let mut index = 0u64;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() && !done {
-            let len = pending;
-            if !range.contains(&len) {
+    run_chunks(
+        &ctx,
+        false,
+        |c| {
+            c.len = pending;
+            if !range.contains(&c.len) {
                 return Err(bad());
             }
-            let c = &mut batch[n];
-            r.read_exact(&mut c.buf[..len]).map_err(|_| bad())?;
-            c.len = len;
-            c.index = index;
-            index = index.checked_add(1).ok_or_else(bad)?;
-            match read_len(&mut r)? {
-                None => {
-                    c.last = true;
-                    done = true;
-                }
-                Some(next) => {
-                    // Son olmayan her parça tam boydadır.
-                    if len != KCHUNK + OVERHEAD {
-                        return Err(bad());
-                    }
-                    c.last = false;
-                    pending = next;
-                }
+            r.read_exact(&mut c.buf[..c.len]).map_err(|_| bad())?;
+            let next = read_len(&mut r)?;
+            c.last = next.is_none();
+            // Son olmayan her parça tam boydadır.
+            if !c.last && c.len != KCHUNK + OVERHEAD {
+                return Err(bad());
             }
-            n += 1;
-        }
-        run_batch(&ctx, &mut batch[..n], false)?;
-        for c in &batch[..n] {
+            pending = next.unwrap_or(0);
+            Ok(())
+        },
+        |c| {
             let mut end = c.len;
             if c.last && !framed {
-                let mut p = [0u8; 4];
-                p.copy_from_slice(&c.buf[end - 4..end]);
-                let pad = u32::from_le_bytes(p) as usize;
-                end = (end - 4).checked_sub(pad).ok_or_else(bad)?;
+                end -= 4;
+                let pad = u32::from_le_bytes(c.buf[end..end + 4].try_into().expect("4")) as usize;
+                end = end.checked_sub(pad).ok_or_else(bad)?;
             }
-            w.write_all(&c.buf[..end])?;
-        }
-        if done {
-            w.flush()?;
-            return Ok(());
-        }
-    }
+            Ok(w.write_all(&c.buf[..end])?)
+        },
+    )?;
+    Ok(w.flush()?)
 }
 
 /// v10/v11 dosya yapısını denetler (parola gerekmez).

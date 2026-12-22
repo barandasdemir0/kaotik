@@ -20,6 +20,7 @@ const VERSION: u8 = 1;
 const PREFIX_LEN: usize = 19;
 pub const CHUNK_SIZE: usize = 64 * 1024;
 const TAG_LEN: usize = 16;
+const RECORD: usize = CHUNK_SIZE + TAG_LEN;
 
 fn nonce(prefix: &[u8; PREFIX_LEN], counter: u32, last: bool) -> XNonce {
     let mut n = [0u8; 24];
@@ -42,10 +43,69 @@ struct Chunk {
     last: bool,
 }
 
-fn chunks(n: usize) -> Vec<Chunk> {
-    (0..n)
-        .map(|_| Chunk { buf: Zeroizing::new(vec![0u8; CHUNK_SIZE + TAG_LEN]), len: 0, counter: 0, last: false })
-        .collect()
+/// Bir akışın parça şifreleyicisi: anahtar, nonce öneki ve her parçanın bağlandığı AAD.
+struct ChunkCipher {
+    cipher: XChaCha20Poly1305,
+    prefix: [u8; PREFIX_LEN],
+    aad: Vec<u8>,
+}
+
+impl ChunkCipher {
+    /// Yerinde şifreler; `len` etiketi de kapsayacak biçimde büyür.
+    fn seal(&self, c: &mut Chunk) -> Result<()> {
+        let (msg, tag_slot) = c.buf.split_at_mut(c.len);
+        let tag = self
+            .cipher
+            .encrypt_inout_detached(&nonce(&self.prefix, c.counter, c.last), &self.aad, msg.into())
+            .map_err(|_| Error::Crypto("Encryption failed".into()))?;
+        tag_slot[..TAG_LEN].copy_from_slice(&tag);
+        c.len += TAG_LEN;
+        Ok(())
+    }
+
+    /// Doğrulayıp yerinde çözer (`len` en az [`TAG_LEN`]); `len` düz metin boyu olur.
+    fn open(&self, c: &mut Chunk) -> Result<()> {
+        let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - TAG_LEN);
+        let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
+        self.cipher
+            .decrypt_inout_detached(&nonce(&self.prefix, c.counter, c.last), &self.aad, msg.into(), tag)
+            .map_err(|_| bad())?;
+        c.len -= TAG_LEN;
+        Ok(())
+    }
+}
+
+fn bad() -> Error {
+    Error::Crypto("Decryption failed".into())
+}
+
+/// Toplu iş döngüsü: `read` sıradaki parçayı doldurur (`len`, `last`), `work` parçaları çekirdeklere
+/// dağıtılmış olarak işler, `write` sırayla yazar. `last` işaretli parçadan sonra durur.
+fn run(
+    mut read: impl FnMut(&mut Chunk) -> Result<()>,
+    work: impl Fn(&mut Chunk) -> Result<()> + Sync + Send,
+    mut write: impl FnMut(&Chunk) -> Result<()>,
+) -> Result<()> {
+    let new = |_| Chunk { buf: Zeroizing::new(vec![0u8; RECORD]), len: 0, counter: 0, last: false };
+    let mut batch: Vec<Chunk> = (0..crate::par::batch_len()).map(new).collect();
+    let mut counter: u32 = 0;
+    let mut done = false;
+    while !done {
+        let mut n = 0;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            c.counter = counter;
+            read(c)?;
+            done = c.last;
+            if !done {
+                counter = counter.checked_add(1).ok_or_else(|| Error::Crypto("Stream too long".into()))?;
+            }
+            n += 1;
+        }
+        crate::par::for_each_mut(&mut batch[..n], &work)?;
+        batch[..n].iter().try_for_each(&mut write)?;
+    }
+    Ok(())
 }
 
 /// 32 baytlık anahtarla akışı şifreler. Parçalar toplu olarak okunur, çekirdeklere dağıtılıp
@@ -53,51 +113,26 @@ fn chunks(n: usize) -> Vec<Chunk> {
 pub fn seal_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
     let mut prefix = [0u8; PREFIX_LEN];
     random_bytes(&mut prefix)?;
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let base_aad = header_aad(&prefix, aad);
-    w.write_all(MAGIC)?;
-    w.write_all(&[VERSION])?;
-    w.write_all(&prefix)?;
-    let mut batch = chunks(crate::par::batch_len());
+    let cc = ChunkCipher { cipher: XChaCha20Poly1305::new(key.into()), prefix, aad: header_aad(&prefix, aad) };
+    w.write_all(&header_aad(&prefix, b""))?;
     // İleri okuma tamponu: bir parçanın son parça olup olmadığı bir sonrakinin boşluğundan anlaşılır.
-    let mut look = Zeroizing::new(vec![0u8; CHUNK_SIZE + TAG_LEN]);
+    let mut look = Zeroizing::new(vec![0u8; RECORD]);
     let mut look_len = fill(&mut r, &mut look[..CHUNK_SIZE])?;
-    let mut counter: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() {
-            let c = &mut batch[n];
+    run(
+        |c| {
             std::mem::swap(&mut c.buf, &mut look);
             c.len = look_len;
             look_len = if c.len == CHUNK_SIZE { fill(&mut r, &mut look[..CHUNK_SIZE])? } else { 0 };
             c.last = look_len == 0;
-            c.counter = counter;
-            n += 1;
-            if c.last {
-                done = true;
-                break;
-            }
-            counter = counter.checked_add(1).ok_or_else(|| Error::Crypto("Stream too long".into()))?;
-        }
-        crate::par::for_each_mut(&mut batch[..n], |c| {
-            let (msg, tag_slot) = c.buf.split_at_mut(c.len);
-            let tag = cipher
-                .encrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into())
-                .map_err(|_| Error::Crypto("Encryption failed".into()))?;
-            tag_slot[..TAG_LEN].copy_from_slice(&tag);
             Ok(())
-        })?;
-        for c in &batch[..n] {
-            w.write_all(&((c.len + TAG_LEN) as u32).to_be_bytes())?;
-            w.write_all(&c.buf[..c.len + TAG_LEN])?;
-        }
-        if done {
-            break;
-        }
-    }
-    w.flush()?;
-    Ok(())
+        },
+        |c| cc.seal(c),
+        |c| {
+            w.write_all(&(c.len as u32).to_be_bytes())?;
+            Ok(w.write_all(&c.buf[..c.len])?)
+        },
+    )?;
+    Ok(w.flush()?)
 }
 
 /// Parça uzunluk alanını okur: temiz dosya sonu → `None`, yarım alan → hata.
@@ -113,63 +148,34 @@ fn read_len<R: Read>(r: &mut R) -> Result<Option<usize>> {
 /// `seal_stream` çıktısını çözer. Son parça, arkasından dosya sonu gelen parçadır; yalnızca
 /// "son" bayrağıyla doğrulanabilir. Böylece kesme, ekleme ve sıra değişikliği reddedilir.
 pub fn open_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
-    let bad = || Error::Crypto("Decryption failed".into());
     let mut hdr = [0u8; 4 + 1 + PREFIX_LEN];
     if fill(&mut r, &mut hdr)? != hdr.len() || &hdr[..4] != MAGIC || hdr[4] != VERSION {
         return Err(bad());
     }
     let prefix: [u8; PREFIX_LEN] = hdr[5..].try_into().expect("19");
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let base_aad = header_aad(&prefix, aad);
-    let mut batch = chunks(crate::par::batch_len());
+    let cc = ChunkCipher { cipher: XChaCha20Poly1305::new(key.into()), prefix, aad: header_aad(&prefix, aad) };
     let mut next = read_len(&mut r)?;
-    let mut counter: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() {
-            let len = next.ok_or_else(bad)?;
-            if !(TAG_LEN..=CHUNK_SIZE + TAG_LEN).contains(&len) {
-                return Err(bad());
-            }
-            let c = &mut batch[n];
-            if fill(&mut r, &mut c.buf[..len])? != len {
+    run(
+        |c| {
+            c.len = next.filter(|len| (TAG_LEN..=RECORD).contains(len)).ok_or_else(bad)?;
+            if fill(&mut r, &mut c.buf[..c.len])? != c.len {
                 return Err(bad());
             }
             next = read_len(&mut r)?;
-            c.len = len;
             c.last = next.is_none();
-            c.counter = counter;
             // Son olmayan her parça tam boyutlu olmalı.
-            if !c.last && len != CHUNK_SIZE + TAG_LEN {
+            if !c.last && c.len != RECORD {
                 return Err(bad());
             }
-            n += 1;
-            if c.last {
-                done = true;
-                break;
-            }
-            counter = counter.checked_add(1).ok_or_else(bad)?;
-        }
-        crate::par::for_each_mut(&mut batch[..n], |c| {
-            let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - TAG_LEN);
-            let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
-            cipher
-                .decrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into(), tag)
-                .map_err(|_| bad())
-        })?;
-        for c in &batch[..n] {
-            w.write_all(&c.buf[..c.len - TAG_LEN])?;
-        }
-        if done {
-            w.flush()?;
-            return Ok(());
-        }
-    }
+            Ok(())
+        },
+        |c| cc.open(c),
+        |c| Ok(w.write_all(&c.buf[..c.len])?),
+    )?;
+    Ok(w.flush()?)
 }
 
 const STEALTH_LABEL: &[u8] = b"kaotik stealth stream v1";
-const STEALTH_RECORD: usize = CHUNK_SIZE + TAG_LEN;
 
 /// Gizli akış: `nonce_prefix(19) || kayıtlar`. Etiket, sürüm ve uzunluk alanı yoktur; son olmayan
 /// her kayıt tam boydadır, son kayıt her zaman daha kısadır (veri parça boyunun katıysa son parça
@@ -177,87 +183,44 @@ const STEALTH_RECORD: usize = CHUNK_SIZE + TAG_LEN;
 pub fn seal_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
     let mut prefix = [0u8; PREFIX_LEN];
     random_bytes(&mut prefix)?;
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let base_aad = [STEALTH_LABEL, &prefix, aad].concat();
+    let cc = stealth_cipher(key, prefix, aad);
     w.write_all(&prefix)?;
-    let mut batch = chunks(crate::par::batch_len());
-    let mut counter: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() && !done {
-            let c = &mut batch[n];
+    run(
+        |c| {
             c.len = fill(&mut r, &mut c.buf[..CHUNK_SIZE])?;
             c.last = c.len < CHUNK_SIZE;
-            c.counter = counter;
-            done = c.last;
-            n += 1;
-            if !done {
-                counter = counter.checked_add(1).ok_or_else(|| Error::Crypto("Stream too long".into()))?;
-            }
-        }
-        crate::par::for_each_mut(&mut batch[..n], |c| {
-            let (msg, tag_slot) = c.buf.split_at_mut(c.len);
-            let tag = cipher
-                .encrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into())
-                .map_err(|_| Error::Crypto("Encryption failed".into()))?;
-            tag_slot[..TAG_LEN].copy_from_slice(&tag);
             Ok(())
-        })?;
-        for c in &batch[..n] {
-            w.write_all(&c.buf[..c.len + TAG_LEN])?;
-        }
-        if done {
-            w.flush()?;
-            return Ok(());
-        }
-    }
+        },
+        |c| cc.seal(c),
+        |c| Ok(w.write_all(&c.buf[..c.len])?),
+    )?;
+    Ok(w.flush()?)
+}
+
+fn stealth_cipher(key: &[u8; 32], prefix: [u8; PREFIX_LEN], aad: &[u8]) -> ChunkCipher {
+    ChunkCipher { cipher: XChaCha20Poly1305::new(key.into()), prefix, aad: [STEALTH_LABEL, &prefix, aad].concat() }
 }
 
 /// [`seal_stream_stealth`] çıktısını çözer.
 pub fn open_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
-    let bad = || Error::Crypto("Decryption failed".into());
     let mut prefix = [0u8; PREFIX_LEN];
     if fill(&mut r, &mut prefix)? != PREFIX_LEN {
         return Err(bad());
     }
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let base_aad = [STEALTH_LABEL, &prefix, aad].concat();
-    let mut batch = chunks(crate::par::batch_len());
-    let mut counter: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() && !done {
-            let c = &mut batch[n];
-            let len = fill(&mut r, &mut c.buf[..STEALTH_RECORD])?;
-            if len < TAG_LEN {
+    let cc = stealth_cipher(key, prefix, aad);
+    run(
+        |c| {
+            c.len = fill(&mut r, &mut c.buf[..RECORD])?;
+            c.last = c.len < RECORD;
+            if c.len < TAG_LEN {
                 return Err(bad());
             }
-            c.len = len;
-            c.last = len < STEALTH_RECORD;
-            c.counter = counter;
-            done = c.last;
-            n += 1;
-            if !done {
-                counter = counter.checked_add(1).ok_or_else(bad)?;
-            }
-        }
-        crate::par::for_each_mut(&mut batch[..n], |c| {
-            let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - TAG_LEN);
-            let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
-            cipher
-                .decrypt_inout_detached(&nonce(&prefix, c.counter, c.last), &base_aad, msg.into(), tag)
-                .map_err(|_| bad())
-        })?;
-        for c in &batch[..n] {
-            w.write_all(&c.buf[..c.len - TAG_LEN])?;
-        }
-        if done {
-            w.flush()?;
-            return Ok(());
-        }
-    }
+            Ok(())
+        },
+        |c| cc.open(c),
+        |c| Ok(w.write_all(&c.buf[..c.len])?),
+    )?;
+    Ok(w.flush()?)
 }
 
 /// Alıcının hibrit açık anahtarına akış şifreleme: `kem_ct || seal_stream(...)`.
@@ -365,7 +328,7 @@ mod tests {
             let mut ct = Vec::new();
             seal_stream_stealth(&key, b"f", &data[..], &mut ct).unwrap();
             let body = ct.len() - PREFIX_LEN;
-            assert!(body % STEALTH_RECORD >= TAG_LEN && body % STEALTH_RECORD < STEALTH_RECORD);
+            assert!(body % RECORD >= TAG_LEN && body % RECORD < RECORD);
             let mut pt = Vec::new();
             open_stream_stealth(&key, b"f", &ct[..], &mut pt).unwrap();
             assert_eq!(pt, data, "len {len}");
@@ -374,7 +337,7 @@ mod tests {
             ext.push(0);
             assert!(open_stream_stealth(&key, b"f", &ext[..], &mut Vec::new()).is_err());
             if len > CHUNK_SIZE {
-                let cut = PREFIX_LEN + STEALTH_RECORD;
+                let cut = PREFIX_LEN + RECORD;
                 assert!(open_stream_stealth(&key, b"f", &ct[..cut], &mut Vec::new()).is_err());
             }
         }

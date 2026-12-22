@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::signfile::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256, Sha512};
 use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
 
 pub const KIND_DATA: u8 = 0;
 pub const KIND_SIG: u8 = 1;
@@ -178,7 +179,8 @@ pub struct FrameReader<'a, R> {
     inner: R,
     opts: FrameOptions<'a>,
     stage: Stage,
-    buf: Vec<u8>,
+    /// Düz metin taşır: bırakılırken sıfırlanır, tam boyda ayrılır ki büyüyüp kopya bırakmasın.
+    buf: Zeroizing<Vec<u8>>,
     pos: usize,
     emitted: u64,
     pad_left: u64,
@@ -187,7 +189,8 @@ pub struct FrameReader<'a, R> {
 
 impl<'a, R: Read> FrameReader<'a, R> {
     pub fn new(inner: R, opts: FrameOptions<'a>) -> Self {
-        Self { inner, opts, stage: Stage::Meta, buf: Vec::new(), pos: 0, emitted: 0, pad_left: 0, hasher: Sha512::new() }
+        let buf = Zeroizing::new(Vec::with_capacity(FRAME_HDR + DATA_FRAME));
+        Self { inner, opts, stage: Stage::Meta, buf, pos: 0, emitted: 0, pad_left: 0, hasher: Sha512::new() }
     }
 
     /// Sıradaki çıktı parçasını `buf`'a hazırlar.

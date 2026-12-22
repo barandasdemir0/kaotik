@@ -661,6 +661,17 @@ mod tests {
         assert!(b2.decrypt(&m[last + 1], b"").is_err());
     }
 
+    /// Birkaç bekleyen anahtarlı durum da ayrılan yere sığar ve geri okunur.
+    #[test]
+    fn a_state_with_a_few_skipped_keys_roundtrips() {
+        let (mut a, mut b) = pair();
+        let m: Vec<_> = (0..41u8).map(|i| a.encrypt(&[i], b"").unwrap()).collect();
+        b.decrypt(&m[40], b"").unwrap();
+        let mut b = Session::from_bytes(&b.to_bytes()).unwrap();
+        assert_eq!(b.skipped.len(), 40);
+        assert!((0..40u8).all(|i| b.decrypt(&m[i as usize], b"").unwrap()[..] == [i]));
+    }
+
     #[test]
     fn stored_skipped_keys_are_capped() {
         let (mut a, mut b) = pair();

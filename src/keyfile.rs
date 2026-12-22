@@ -1873,4 +1873,24 @@ mod tests {
             assert!(seal_with(&pks, o, &data[..], &mut Vec::new()).is_err());
         }
     }
+
+    /// Etiketsiz dosyanın 5. baytı rastgele olarak eski bir sürüm numarasına eşit olabilir (1–3):
+    /// etiket olmadan bu dosya eski biçim sanılmamalı.
+    #[test]
+    fn label_free_files_that_resemble_an_old_version_byte() {
+        let (a, b) = (HybridKemSecretKey::generate().unwrap(), HybridKemSecretKey::generate().unwrap());
+        let ct = (0..)
+            .map(|_| {
+                let mut ct = Vec::new();
+                seal_with(&[a.public_key()], SealOptions::default(), &b"x"[..], &mut ct).unwrap();
+                ct
+            })
+            .find(|ct| (VERSION..=VERSION_V3).contains(&ct[4]))
+            .unwrap();
+        let (mut re, mut pt) = (Vec::new(), Vec::new());
+        rekey(&a, &[b.public_key()], &ct[..], &mut re).unwrap();
+        open(&b, &re[..], &mut pt).unwrap();
+        open(&a, &ct[..], &mut pt).unwrap();
+        assert_eq!(pt, b"xx");
+    }
 }

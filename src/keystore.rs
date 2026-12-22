@@ -269,6 +269,18 @@ mod tests {
         assert!(unlock_stream("px", &ct[..], &mut Vec::new()).is_err());
     }
 
+    /// Sürüm ve etiket ayrı ayrı denetlenir; bilinmeyen sürüm için Argon2id hiç çalışmaz.
+    #[test]
+    fn box_key_checks_magic_and_version() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 };
+        let (hdr, key) = new_box(MAGIC, "parola", p).unwrap();
+        assert_eq!(*box_key(MAGIC, "parola", &hdr).unwrap(), *key);
+        assert!(box_key(STREAM_MAGIC, "parola", &hdr).is_err());
+        let mut newer = hdr.clone();
+        newer[4] = VERSION + 1;
+        assert!(box_key(MAGIC, "parola", &newer).is_err());
+    }
+
     /// Profiller sabittir: dosyada saklandıkları için değiştirmek eski kutuları bozmaz,
     /// ama zayıflatmak yeni kutuları zayıflatır.
     #[test]
