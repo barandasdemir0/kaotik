@@ -489,6 +489,28 @@ mod tests {
     }
 
     #[test]
+    fn fill_retries_interrupts_and_reports_errors() {
+        struct R(u8, std::io::ErrorKind);
+        impl Read for R {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(self.1.into()),
+                    2 => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut buf = [0u8; 8];
+        assert_eq!(fill(&mut R(0, std::io::ErrorKind::Interrupted), &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(fill(&mut R(0, std::io::ErrorKind::Other), &mut buf).is_err());
+    }
+
+    #[test]
     fn intact_file_checks_clean() {
         for n in [0, 1, 4095, 4096, 100_000, 3_000_000] {
             let d = data(n);
