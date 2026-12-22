@@ -2,10 +2,12 @@
 
 Bu belge, Kaotik'in **yazdığı** biçimleri başka bir dilde yeniden yazılabilecek kadar ayrıntılı
 anlatır. Kaynak kod (`src/`) bağlayıcıdır; bu belge ile kod çelişirse kod doğrudur ve belge
-düzeltilmelidir. Kaotik v5/v9/v10/v11 ve seal v1/v2 komut satırından yazılmaz, yalnızca
-okunur. AES v8 (`--mode aes`), seal v3 (`--labeled`), eski Kyber modu ile anahtar, pay ve imza
-dosyalarının (KKEY, KPQS, KSPW, KSGS, KSGP, KSIG, KSHR, KREV, KTPM, KYBK) bayt düzeni burada anlatılmaz;
-ilgili modüllerin başındaki belgelerdedir.
+düzeltilmelidir. Kaotik v2/v3 (PBKDF2), v5/v9/v10/v11, AES v3/v4 ve seal v1/v2 komut satırından
+yazılmaz, yalnızca okunur. AES v8 (`--mode aes`), seal v3 (`--labeled`), eski Kyber modu, anahtar, pay
+ve imza dosyaları (KKEY, KPQS, KSPW, KSGS, KSGP, KSIG, KSHR, KREV, KTPM, KYBK) ile CLI'ın isteğe bağlı
+katmanlarının (DMS1/DMS2 dead-man zarfı, kuantum kanaryası, polimorfik sarma, entropi zehirleme,
+chaff, stego) bayt düzeni burada anlatılmaz; ilgili modüllerin (`src/cli_ext.rs` dâhil) başındaki
+belgelerdedir.
 
 Kurallar: `||` art arda ekleme; `u16/u32/u64 BE` büyük-endian işaretsiz tamsayı; aksi
 belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve tırnaksız yazılır.
@@ -238,10 +240,10 @@ hiçbir stanzayı açamaz.
    Ayrıca yarı olasılıkla `u`'nun 57637 anlamlı bitinin tümü çevrilir (`u ← u + J`). Gerçek `u`'nun
    paritesi her zaman açık anahtardaki `s`'ninkine eşittir (ağırlıklar tek); çevirme olmasa bu,
    kartı bilen herkese dosyayı rastgele bayttan ayırt ettirirdi. Çözücü, dolgu bitlerini sıfırladıktan
-   sonra parite(`u`) ≠ parite(`s`) ise `u`'yu geri çevirir; `ct_q` (ss3 transkripti) çevrilmemiş
-   hâlidir. Bu kuraldan önce yazılmış dosyalarda parite hep tutar, onlar aynen açılır; bu kuraldan
+   sonra parite(`u`) ≠ parite(`s`) ise `u`'yu geri çevirir. Aşağıda `ct_q_kablo` dosyadaki baytlardır
+   (çevrilmiş olabilir, dolgu bitleri dâhil); `ct_q'` çevrilmemiş ve dolgu bitleri sıfır hâlidir. Bu kuraldan önce yazılmış dosyalarda parite hep tutar, onlar aynen açılır; bu kuraldan
    sonra yazılan dosyaların yarısını eski sürümler açamaz.
-4. Üç aileli sır (`ct_q'` = dolgu bitleri sıfırlanmış `ct_q`):
+4. Üç aileli sır:
 
 ```
 ss3   = derive(ss_h || ss_q, "kaotik-kem3/x25519+mlkem1024+hqc256",
@@ -249,7 +251,7 @@ ss3   = derive(ss_h || ss_q, "kaotik-kem3/x25519+mlkem1024+hqc256",
 maske = derive(ss3, "kpqf5 mask", ct_h)          → yükün değer alanı (32 bayt) ⊕ maske
 sarma = derive(ss_h, "kpqf5 wrap", ct_h)         → §5'teki gibi XChaCha20-Poly1305, AAD = ct_h
 denetim = XChaCha20-Poly1305(derive(ss3, "kpqf5 check", ct_h), nonce 0^24,
-                              AAD = stanza_i || ct_q, düz metin = boş) etiketi
+                              AAD = stanza_i || ct_q_kablo, düz metin = boş) etiketi
 ```
 
 Hibrit kısmı kıran (`ss_h`'yi bilen) saldırgan yalnızca alıcı sayısını ve maskeli değeri görür;
@@ -288,7 +290,16 @@ parmak izleri farklıdır.
 "KCRT" || 1 || kart_özeti(32) || verilme_günü(u32 BE) || u16 BE |ad| || ad(UTF-8, ≤ 256)
        || u32 BE |imzacı| || imzacı_açık_anahtarı || u32 BE |imza| || imza
 kart_özeti = SHA-256("kaotik-card-cert-v1" || kartın tamamı)
-imza       = üçlü imza( "kaotik-card-cert-v1" || kart_özeti || verilme_günü || u16 BE |ad| || ad )
+ileti      = "kaotik-card-cert-v1" || kart_özeti || verilme_günü || u16 BE |ad| || ad
+imza       = KSIG dosya imzası (§ imza dosyası): üçlü imza( SHA-512("kaotik-file-digest-v1" || ileti) ),
+             bağlam "kaotik file signature v1"
+```
+
+Dosya imzası (`sign`), `"kaotik-card-cert-v1"` ile başlayan içeriği imzalamayı, doğrulama (`verify-sig`)
+da kabul etmeyi reddeder: bir dosya imzası sertifika, sertifika imzası da dosya imzası olarak
+kullanılamaz.
+
+```
 ```
 
 ## 7. Klasör arşivi (KDIR v2)

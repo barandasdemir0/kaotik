@@ -199,12 +199,12 @@ pub unsafe extern "C" fn kaotik_decrypt_aes(
             return KAOTIK_ERR_ARG;
         }
         let pw = arg!(input_str(password, password_len));
-        let mut plain = Vec::new();
-        if crate::decrypt_aes(Cursor::new(arg!(input(cipher, cipher_len))), &mut plain, pw).is_err() {
-            crate::crypto::secure_zero(&mut plain);
+        // Zeroizing: hata yolunda ayrılmış kapasitenin tamamı sıfırlanır.
+        let mut plain = zeroize::Zeroizing::new(Vec::new());
+        if crate::decrypt_aes(Cursor::new(arg!(input(cipher, cipher_len))), &mut *plain, pw).is_err() {
             return KAOTIK_ERR_CRYPTO;
         }
-        emit(out, plain);
+        emit(out, std::mem::take(&mut *plain));
         KAOTIK_OK
     })
 }

@@ -699,7 +699,7 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
             // Eski v4: geri uyumluluk için okunur. Bu sürümde sonun kesilmesi tespit edilemez;
             // dosyaları yeniden şifreleyip v8'e taşıyın.
             let (salt, kdf, base_nonce) = format::read_aes_chunked_start(&mut reader)?;
-            let mut key = crypto::derive_key(password, &salt, kdf)?;
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
             let mut chunk_index: u32 = 0;
             loop {
                 let mut len_buf = [0u8; 4];
@@ -709,7 +709,6 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
                     break;
                 }
                 if len > MAX_AES_CHUNK_SIZE {
-                    crypto::secure_zero(&mut key);
                     return Err(Error::Format("Chunk size exceeds limit".into()));
                 }
                 let mut ct = vec![0u8; len];
@@ -719,18 +718,14 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
                 writer.write_all(&pt)?;
                 chunk_index = chunk_index.saturating_add(1);
                 if chunk_index == u32::MAX {
-                    crypto::secure_zero(&mut key);
                     return Err(Error::Format("Too many chunks".into()));
                 }
             }
-            crypto::secure_zero(&mut key);
         } else {
             let (salt, kdf, nonce, ciphertext_with_tag) = format::read_kaotik_payload(&mut reader, version)?;
-            let mut key = crypto::derive_key(password, &salt, kdf)?;
-            let mut plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
+            let plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
             writer.write_all(&plaintext)?;
-            crypto::secure_zero(plaintext.as_mut_slice());
-            crypto::secure_zero(&mut key);
         }
         Ok(())
     })();

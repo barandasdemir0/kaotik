@@ -107,7 +107,7 @@ impl Certificate {
         if card_hash(card_raw) != self.card_hash {
             return Err(Error::Crypto("Certificate is for a different card".into()));
         }
-        self.signer.verify(&signed_message(&self.card_hash, self.issued_days, &self.label)[..], &self.sig)
+        self.signer.verify_any(&signed_message(&self.card_hash, self.issued_days, &self.label)[..], &self.sig)
     }
 
     /// `verify` + imzacı güvenilenlerden biri mi (açık anahtarı bayt bayt aynı)?
@@ -178,6 +178,12 @@ mod tests {
         let msg = signed_message(&card_hash(&card()), 20_000, "Ali");
         assert!(master.sign(&msg[..]).is_err());
         assert!(master.sign(DOMAIN).is_err());
+        // Ters yön: sertifikadaki imza ayıklanıp dosya imzası diye doğrulanamaz.
+        let cert = certify(&master, &card(), "Ali", 20_000).unwrap();
+        let parsed = Certificate::parse(&cert).unwrap();
+        let msg = signed_message(&parsed.card_hash, parsed.issued_days, &parsed.label);
+        assert!(master.verifying_key().verify_any(&msg[..], &parsed.sig).is_ok());
+        assert!(master.verifying_key().verify(&msg[..], &parsed.sig).is_err());
         // Önek tam değilse sıradan dosyadır ve imzası olduğu gibi doğrulanır.
         for file in [&DOMAIN[..DOMAIN.len() - 1], b"", b"x"] {
             let sig = master.sign(file).unwrap();

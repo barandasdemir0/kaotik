@@ -85,6 +85,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ErrorReporting",
     "Win32_System_LibraryLoader",
     "Win32_System_Kernel",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
 ] }
 
 # En yüksek performans: tüm crate'ler arası satır içi açma (fat LTO) ve tek kod üretim birimi.

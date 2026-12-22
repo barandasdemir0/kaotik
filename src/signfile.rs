@@ -149,7 +149,19 @@ impl VerifyingKey {
     }
 
     /// Üç imzanın üçü de geçerliyse `Ok`.
-    pub fn verify<R: Read>(&self, r: R, sig: &[u8]) -> Result<()> {
+    /// Kart sertifikası iletisiyle başlayan içerik dosya imzası olarak kabul edilmez: sertifikadaki imza
+    /// ayıklanıp "ana anahtarın imzaladığı belge" diye gösterilemesin (bkz. [`SigningKey::sign`]).
+    pub fn verify<R: Read>(&self, mut r: R, sig: &[u8]) -> Result<()> {
+        let mut head = Vec::new();
+        r.by_ref().take(CERT_DOMAIN.len() as u64).read_to_end(&mut head)?;
+        if head == CERT_DOMAIN {
+            return Err(Error::Crypto("This is a card certificate message, not a signed file".into()));
+        }
+        self.verify_any((&head[..]).chain(r), sig)
+    }
+
+    /// [`Self::verify`], içerik denetimi olmadan (yalnızca `cert` için).
+    pub(crate) fn verify_any<R: Read>(&self, r: R, sig: &[u8]) -> Result<()> {
         self.verify_digest(&digest(r)?, sig)
     }
 

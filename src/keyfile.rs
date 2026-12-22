@@ -1,13 +1,13 @@
 //! **Parolasız, anahtarla şifreleme** (dosya düzeyi).
 //!
 //! Parola yerine rastgele üretilmiş hibrit kuantum sonrası anahtar çifti kullanılır
-//! (X25519 + ML-KEM-1024). Şifreleyen yalnızca alıcının **açık** anahtarını bilir; çözmek için
+//! (X25519 + ML-KEM-1024, v3 kartlarda + HQC-256). Şifreleyen yalnızca alıcının **açık** anahtarını bilir; çözmek için
 //! **gizli** anahtar dosyası gerekir. Parola tahmini diye bir saldırı yüzeyi yoktur: anahtar 256
 //! bit rastgeledir, yapay zekâ destekli tahmin işe yaramaz.
 //!
-//! Güncel biçim (v3, [`seal_with`]): `"KPQF" || 3 || adet || sarmalar || KSTR(çerçeveler)` — gönderen
-//! imzası, PADMÉ boyut gizleme ve ucuz alıcı değişikliği ([`rekey`]) içerir; ayrıntı [`crate::frame`].
-//! Aşağıdaki v1/v2 biçimleri hâlâ okunur.
+//! Güncel biçim ([`seal_with`]): etiketsiz v5 (tüm alıcı kartları HQC'li ise) ya da v4; `--labeled` ile
+//! `"KPQF" || 3 || adet || sarmalar || KSTR(çerçeveler)`. Hepsi gönderen imzası, PADMÉ boyut gizleme ve
+//! ucuz alıcı değişikliği ([`rekey`]) içerir; ayrıntı [`crate::frame`]. Aşağıdaki v1/v2 biçimleri hâlâ okunur.
 //!
 //! Dosya biçimi (tek alıcı, v1): `"KPQF" || 1 || kem_ct || KSTR akışı`.
 //! Çok alıcı (v2): `"KPQF" || 2 || adet(u16 BE) || adet × (kem_ct || sarılı_anahtar(48))
@@ -868,7 +868,7 @@ fn recipients_ctx(recipients: &[HybridKemPublicKey]) -> Vec<u8> {
 
 /// Bir ya da çok alıcıya; isteğe bağlı gönderen imzası, PADMÉ dolgusu, şifreli üst bilgi ve eşik.
 ///
-/// **v4 (varsayılan)**: `adet × gizli_kapsül(1974) || gizli_akış(çerçeveler)`. Etiket, sürüm,
+/// **Varsayılan**: tüm kartlar HQC'li (v3) ise v5, değilse **v4**: `adet × gizli_kapsül(1974) || gizli_akış(çerçeveler)`. Etiket, sürüm,
 /// alıcı sayısı yoktur; dosyanın tamamı rastgele bayttan ayırt edilemez. Alıcı sayısı şifreli yükün
 /// içindedir; açan taraf kapsülleri sırayla dener.
 ///

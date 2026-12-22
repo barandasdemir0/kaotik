@@ -14,6 +14,7 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `msg.deniable.kao` | inkâr edilebilir: görünen `empty.bin` (ortak parola), gizli `msg.bin` (parola `Hd7!qZ2#pM9vL4$xR8wT`) | bu sürüm |
 | `msg.v4.kpq` | `seal` v4 etiketsiz (Elligator 2 + Kemeleon), `test2`/`test`, `test.sigkey` ile imzalı | bu sürüm |
 | `msg.v5.kpq` | `seal` v5 etiketsiz, üç aile (X25519 + ML-KEM-1024 + HQC-256), `test4.v3.pub`'ye, `test.sigkey` ile imzalı | bu sürüm |
+| `msg.v5j.kpq` | `msg.v5.kpq` ile aynı, ama HQC `u` vektörü çevrilmiş (parite(`u`) ≠ parite(`s`); yeni dosyaların yarısı böyledir) | bu sürüm |
 | `msg.thr.kpq` | `seal` v4 eşikli 2/3: `test`, `test2`, `test4` | bu sürüm |
 | `msg.v1.kpq` | `seal`, tek alıcı (`test.key`) | önceki sürüm |
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |

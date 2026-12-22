@@ -65,7 +65,7 @@ fn hqc_vec_parity(v: &[u8]) -> u8 {
 /// `u ← u + J`, J = 1 + x + … + x^(n−1) (anlamlı bitlerin tümü). n tek olduğundan pariteyi çevirir.
 ///
 /// Neden: F₂[x]/(xⁿ−1)'de x = 1'de değerlendirme halka homomorfizmasıdır; `u = r₁ + h·r₂` ve
-/// ağırlıklar tek (149) olduğundan parite(u) = 1 + parite(h) = parite(s) olur: açık anahtarı bilen
+/// ağırlıklar tek (r₁, r₂, e: 149; x, y: 131) olduğundan parite(u) = 1 + parite(h) = parite(s) olur: açık anahtarı bilen
 /// her v5 dosyayı rastgele bayttan (1 bit/dosya) ayırt eder. Şifreleyici J'yi yarı olasılıkla ekler,
 /// çözücü pariteyi `s`'ninkine getirip çıkarır; böylece parite düzgün dağılır. HQC'de (xⁿ−1)/(x−1)
 /// indirgenemez seçildiğinden başka böyle bir doğrusal işlev yoktur.
@@ -653,7 +653,7 @@ mod tests {
             hqc_flip_u(&mut other);
             assert!(sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], &other).unwrap() == ss);
         }
-        // 64 denemede biri hiç çıkmazsa (2⁻⁶³) J eklenmiyor demektir.
+        // 64 denemede iki türden biri 8 ya da daha az çıkarsa (rastlantıyla olasılığı ≈ 2⁻³⁰) çevirme bozuktur.
         assert!(same > 8 && flipped > 8, "same {same}, flipped {flipped}");
         // J tam 57637 bit: dolgu bitlerine dokunmaz, pariteyi çevirir.
         let mut z = vec![0u8; HQC_CT_LEN];

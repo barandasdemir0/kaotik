@@ -135,7 +135,7 @@ kaotik decrypt --input gizli.kaos --output gizli_acik.txt --mode kyber --passwor
 kaotik verify --input video.kaos
 ```
 
-`verify` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v9–v11) yapısını parola olmadan
+`verify` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v2–v11) yapısını parola olmadan
 denetler. Varsayılan `encrypt` çıktısı (kaotik v12) ve `seal` dosyaları etiketsizdir: tasarım
 gereği rastgele veriden ayırt edilemezler, bu yüzden `verify` onlar için "Invalid magic" der.
 Onları doğrulamanın tek yolu doğru parola ya da anahtarla açmaktır.
@@ -306,7 +306,9 @@ kaotik decrypt --input belge.kaos --output belge.txt --password "mavi-kedi-yagmu
 
 Not: durum çalışma dizininde `.kaotik_mutation_state`, her dosyanın tohumu `.kaotik_mutation_history`
 olarak tutulur. Dosyaları başka bir dizinde ya da makinede çözmek için geçmiş dosyası da gerekir;
-silinirse o dosyalar yalnızca tohum (bir önceki şifreli dosyanın SHA-256 özeti) yeniden bulunursa açılır.
+silinirse o dosyalar yalnızca tohum (bir önceki şifreli dosyanın SHA-256 özeti) yeniden bulunursa açılır:
+bu 32 baytı `.kaotik_mutation_state` dosyasına yazıp `decrypt --mutating` çalıştırın (geçmişte kaydı
+olmayan dosya için durum dosyasındaki tohum kullanılır).
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 
@@ -496,6 +498,7 @@ Dosya, sırayla yapılması gereken T kare alma işleminden sonra açılır (RSW
 (tipik olarak en çok ~10×) daha erken açabilir. Bu bir "en az bu kadar hesap" garantisidir, saat
 değildir. Kilitleyen kişi anahtarı bildiği için dosyayı anında açabilecek bir kopyayı kendisi
 tutmamalıdır. `.ktl` dosyası etiketlidir (açmak için N ve T gerekir).
+Bulmaca 2048 bitlik RSA'ya dayanır: kuantum bilgisayara karşı koruma sağlamaz.
 
 ### Parmak izini karşılaştırmak
 ```bash
@@ -512,7 +515,8 @@ Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağla
 - **Kabuk tamamlama ve man**: `kaotik completions bash|zsh|fish|powershell|elvish`,
   `kaotik man --dir /usr/local/share/man/man1`.
 - **Eski dosyayı yeni biçime taşımak**: `kaotik migrate -i eski.kao -o yeni.kao --to kaotik`
-  (klasörler korunur; imzalı dosya `--sign-with <anahtar>` ile yeniden imzalanır, `--strong-kdf` ile
+  (klasörler korunur; imzalı dosya aynı imzacının `--sign-with <anahtar>` ile yeniden imzalanır; başka bir
+  anahtarla imzalamak için `--new-signer` gerekir, `--strong-kdf` ile
   yazılmış eski dosyada aynı bayrak verilir; yeni dosya standart profille yazılır; isteğe bağlı
   `--new-password`). Standart Argon2id maliyeti (64 MiB) biçimin parçasıdır; etiketsiz dosyada
   maliyeti saklayacak bir alan yoktur, bu yüzden `--strong-kdf` açarken de verilmelidir. Kaba kuvvete

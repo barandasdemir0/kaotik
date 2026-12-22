@@ -16,7 +16,7 @@ pub const VERSION_KAOTIK_STEALTH: u16 = 12;
 pub const KNOWN_MAGICS: [&[u8; 4]; 22] = [
     b"KAOS", b"KAOT", b"KCRT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KPRT", b"KREP", b"KREV",
     b"KSGP", b"KSGS", b"KSHR", b"KSIG", b"KSPW", b"KSTR", b"KTLK", b"KTPM", b"KYBK",
-    // Dead-man zarfı: CLI bu etiketle başlayan girdinin ilk 29 baytını zarf sayıp soyar.
+    // Dead-man zarfı: CLI bu etiketle başlayan girdinin ilk baytlarını (DMS1: 29, DMS2: 45) zarf sayıp soyar.
     b"DMS1", b"DMS2",
 ];
 

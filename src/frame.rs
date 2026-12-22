@@ -29,7 +29,7 @@ pub const KIND_META: u8 = 4;
 pub const FRAME_HDR: usize = 9;
 /// META yükü için üst sınır (bellek tüketme saldırısına karşı).
 pub const MAX_SMALL_FRAME: u64 = 1 << 16;
-/// SIG yükü için üst sınır: 1024 alıcının kimliği (32 KiB) + üçlü imza ve açık anahtar (~37 KiB).
+/// SIG yükü için üst sınır: 1024 alıcının kimliği (32 KiB) + üçlü imza ve açık anahtar (~36 KiB).
 pub const MAX_SIG_FRAME: u64 = 1 << 17;
 const DATA_FRAME: usize = 1 << 16;
 const SIG_DOMAIN: &[u8] = b"kaotik-frames-sig-v1";
@@ -683,7 +683,7 @@ mod tests {
         for cut in 0..full.len() {
             assert!(parse(&full[..cut]).is_err(), "cut {cut}");
         }
-        // META/SIG yükü en çok tam 64 KiB.
+        // META yükü en çok tam 64 KiB (SIG: 128 KiB).
         let max = MAX_SMALL_FRAME as usize;
         let at = frame(b"x", FrameOptions { meta: Some(vec![0; max]), ..Default::default() });
         assert_eq!(parse(&at).unwrap().1.meta.map(|m| m.len()), Some(max));

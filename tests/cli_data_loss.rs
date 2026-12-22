@@ -81,6 +81,15 @@ fn migrate_keeps_folder_and_never_drops_signature() {
     ok(d, &["migrate", "-i", "i.kao", "-o", "y.kao", "--to", "kaotik", "--sign-with", "s.sigkey"]);
     ok(d, &["decrypt", "-i", "y.kao", "-o", "a2", "--from", "s.sigpub"]);
     assert_eq!(std::fs::read_to_string(d.join("a2")).unwrap(), "x");
+    // Gönderen kimliği de sessizce değişmez.
+    ok(d, &["sign-keygen", "-o", "t"]);
+    fails(d, &["migrate", "-i", "i.kao", "-o", "z.kao", "--to", "kaotik", "--sign-with", "t.sigkey"], "--new-signer");
+    assert!(!d.join("z.kao").exists());
+    ok(d, &["migrate", "-i", "i.kao", "-o", "z.kao", "--to", "kaotik", "--sign-with", "t.sigkey", "--new-signer"]);
+    ok(d, &["decrypt", "-i", "z.kao", "-o", "a3", "--from", "t.sigpub"]);
+    // --strong-kdf yalnızca kaotik girdide anlamlıdır.
+    ok(d, &["encrypt", "-m", "aes", "-i", "klasor/a", "-o", "a.aes"]);
+    fails(d, &["migrate", "-i", "a.aes", "-o", "b.aes", "--strong-kdf"], "kaotik files only");
 }
 
 #[test]
@@ -123,6 +132,7 @@ fn ignored_options_are_refused_before_any_output() {
     fails(d, &["decrypt", "-m", "aes", "-i", "a", "-o", "o", "--strong-kdf"], "works with kaotik mode");
     let o = run(d, &["encrypt", "-i", "a", "-o", "-", "--repair", "5"]);
     assert!(!o.status.success() && o.stdout.is_empty(), "nothing may be written before the refusal");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--repair"), "{o:?}");
     fails(d, &["repair-create", "-i", "a", "-o", "-"], "cannot write to stdout");
     assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
 }
@@ -181,9 +191,10 @@ mod unix {
             .env("KAOTIK_PASSWORD", PW)
             .args(["decrypt", "-i", "a.kao", "-o", "-"])
             .stdout(full)
-            .status()
+            .output()
             .unwrap();
-        assert!(!s.success());
+        assert!(!s.status.success());
+        assert!(String::from_utf8_lossy(&s.stderr).contains("No space left"), "{s:?}");
     }
 
     #[test]

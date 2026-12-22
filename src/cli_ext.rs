@@ -142,17 +142,28 @@ pub fn record_mutation<R: Read>(base_dir: &Path, ciphertext: R, seed: Option<&[u
     if let Some(s) = seed {
         rec[32..].copy_from_slice(s);
     }
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(base_dir.join(MUTATION_HISTORY_FILE))
-        .map_err(|e| e.to_string())?;
+    let mut f = private_opts().create(true).append(true).open(base_dir.join(MUTATION_HISTORY_FILE)).map_err(|e| e.to_string())?;
+    // Yarım kalmış bir önceki kayıt (disk doldu, süreç öldü) hizayı kaydırmasın: sıfırla tamamlanır.
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len % 64 != 0 {
+        f.set_len(len.next_multiple_of(64)).map_err(|e| e.to_string())?;
+    }
     f.write_all(&rec).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     Ok(digest)
 }
 
 pub fn update_mutation_seed(base_dir: &Path, digest: &[u8; 32]) -> Result<(), String> {
-    fs::write(base_dir.join(MUTATION_STATE_FILE), digest).map_err(|e| e.to_string())
+    let mut f = private_opts().create(true).truncate(true).open(base_dir.join(MUTATION_STATE_FILE)).map_err(|e| e.to_string())?;
+    f.write_all(digest).map_err(|e| e.to_string())
+}
+
+/// Durum ve geçmiş dosyaları yalnızca sahibine açık (0600) oluşturulur.
+fn private_opts() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    o.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
 }
 
 fn sha256_reader<R: Read>(mut r: R) -> Result<[u8; 32], String> {

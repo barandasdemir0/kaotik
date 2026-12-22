@@ -121,11 +121,20 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
 | Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
 | Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
+| Orta | Seal v5: HQC `u` vektörünün paritesi her zaman açık anahtardaki `s`'ninkine eşitti → kartı bilen dosyanın kendisine şifrelendiğini rastgele bayttan ayırt edebiliyordu. | `u` yarı olasılıkla tüm-birler vektörüyle çevrilir; çözücü geri çevirir. Eski dosyalar aynen açılır. |
+| Orta | Dosya imzası (`sign`) sertifika iletisiyle başlayan içeriği imzalayabiliyordu → sahte kart sertifikası; ters yönde sertifika imzası dosya imzası diye doğrulanıyordu. | İki yönde de reddedilir. |
+| Orta | 885'ten fazla alıcılı imzalı seal dosyası yazılıyor ama SIG çerçeve sınırı (64 KiB) yüzünden açılamıyordu. | SIG sınırı 128 KiB (1024 alıcı); yazıcı sınırı aşan bağlamı reddeder. |
+| Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_history`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
+| Düşük | CLI çıktıları yerinde yazılıyordu: hata ya da kesilmede yarım düz metin / bozuk hedef kalıyordu. | Geçici dosya + fsync + rename; sonlandırıcı sinyalde geçici dosya silinir, klasör açılırken sinyal bitişe ertelenir. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
 - **Dead-man switch:** son kullanma tarihi düz başlıkta ve sistem saatine bağlı; başlık silinerek veya saat
   geri alınarak aşılır.
 - **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
+  Çalışma dizinindeki `.kaotik_mutation_history` (0600), `--mutating` ile üretilen her dosyanın özetini
+  ve sırasını tutar: ele geçirilirse hangi dosyanın bu makinede, kaçıncı sırada üretildiğini gösterir.
+- **Zaman kilidi (`timelock-lock`):** RSW bulmacası 2048 bitlik RSA modülüne dayanır; kuantum
+  bilgisayar (Shor) N'yi çarpanlarına ayırıp dosyayı hemen açar. Kuantum sonrası değildir.
 - **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
 - Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
 
