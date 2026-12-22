@@ -497,6 +497,47 @@ mod tests {
     }
 
     #[test]
+    fn miller_rabin_rejects_carmichael_numbers() {
+        // 211·421·631: küçük asal çarpanı yok, Fermat testini her tabanda geçer; yalnızca
+        // Miller–Rabin'in kare alma zinciri yakalar.
+        assert!(!probably_prime(&[211 * 421 * 631], 40).unwrap());
+        assert!(probably_prime(&[(1 << 61) - 1], 40).unwrap());
+        assert!(probably_prime(&[u64::MAX, (1 << 63) - 1], 40).unwrap()); // 2^127 − 1
+        assert!(!probably_prime(&[(1 << 61) + 1], 40).unwrap());
+        // n − 1'in ikinin yüksek kuvvetine bölündüğü asallar: kare alma zinciri tam yürümeli.
+        assert!(probably_prime(&[65537], 40).unwrap()); // 2^16 + 1
+        assert!(probably_prime(&[998_244_353], 40).unwrap()); // 119·2^23 + 1
+    }
+
+    #[test]
+    fn random_primes_are_odd_with_top_two_bits_set() {
+        let mut low_bytes = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let p = random_prime(128).unwrap();
+            assert_eq!(bits(&p), 128);
+            assert!(bit(&p, 126));
+            assert!(bit(&p, 0));
+            low_bytes.insert(p[0] as u8);
+        }
+        // Yalnızca en düşük bit zorlanır; son baytın geri kalanı rastgele kalmalı.
+        assert!(low_bytes.len() > 1);
+    }
+
+    #[test]
+    fn puzzle_key_known_answer() {
+        let k = derive_key(&[0xab; 4], 5, &[7, 9]);
+        let hex: String = k.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, "8563025083b9d084fa039671fdf064050fbb6e1b1bd80a487ea86b689a62a7c6");
+    }
+
+    #[test]
+    fn squaring_rate_does_not_scale_with_measurement_time() {
+        let short = squarings_per_second(40).unwrap().max(1);
+        let long = squarings_per_second(800).unwrap().max(1);
+        assert!(long < short * 10 && short < long * 10, "short={short} long={long}");
+    }
+
+    #[test]
     fn montgomery_matches_schoolbook() {
         let m = from_be(&[0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xed]);
         let mont = Mont::new(&m);
