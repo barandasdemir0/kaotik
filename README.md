@@ -12,7 +12,7 @@ belleği güvenli sıfırlamada, işletim sistemi çağrılarında ve C arayüz�
 
 | Kullanım | Komutlar | Dayandığı matematik |
 |---|---|---|
-| **Anahtarla şifreleme** (önerilen, parolasız) | `keygen`, `seal`, `open` | X25519 (eliptik eğri) + ML-KEM-1024 (kafes, FIPS 203) + HQC-256 (hata düzelten kod, FIPS 207) |
+| **Anahtarla şifreleme** (önerilen, parolasız) | `keygen`, `seal`, `open` | X25519 (eliptik eğri) + ML-KEM-1024 (kafes, FIPS 203) + HQC-256 (hata düzelten kod; NIST seçimi, FIPS 207 olarak planlanıyor) |
 | **Parolayla şifreleme** | `encrypt`, `decrypt` | Argon2id → üç bağımsız anahtar: 8 katman kaotik + XChaCha20-Poly1305 + AES-256-GCM |
 | **İmzalama** | `sign-keygen`, `sign`, `verify-sig` | Ed25519 + ML-DSA-87 (FIPS 204) + SLH-DSA (FIPS 205) |
 

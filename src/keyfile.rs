@@ -32,7 +32,7 @@ const SEC_MAGIC: &[u8; 4] = b"KPQS";
 const VERSION: u8 = 1;
 const VERSION_MULTI: u8 = 2;
 const VERSION_V3: u8 = 3;
-/// v4 (varsayılan): etiketsiz, rastgeleden ayırt edilemez. Dosyada yazılmaz; anahtar etiketlerine bağlıdır.
+/// v4 (alıcılardan biri HQC'siz karta sahipse): etiketsiz, rastgeleden ayırt edilemez. Dosyada yazılmaz; anahtar etiketlerine bağlıdır.
 pub const VERSION_V4: u8 = 4;
 const V4_AAD: &[u8] = b"kaotik seal v4";
 const V4_WRAP: &[u8] = b"kpqf4 wrap";
@@ -438,7 +438,7 @@ pub fn combine_key(shares: &[&[u8]]) -> Result<KeyMaterial> {
     Ok(km)
 }
 
-/// Gönderim seçenekleri (v3).
+/// Gönderim seçenekleri.
 #[derive(Default)]
 pub struct SealOptions<'a> {
     /// Gönderen imzası (üç aile: Ed25519 + ML-DSA-87 + SLH-DSA). Alıcı listesine bağlanır.
@@ -896,7 +896,7 @@ pub fn seal_with<R: Read, W: Write>(
     );
     if opts.labeled {
         if opts.threshold.is_some() {
-            return Err(Error::Format("Threshold needs the v4 format".into()));
+            return Err(Error::Format("Threshold files cannot use --labeled (needs v4/v5)".into()));
         }
         w.write_all(&v3_header(recipients, &dek)?)?;
         return crate::stream::seal_stream(&dek, V3_AAD, framed, w);
@@ -907,7 +907,7 @@ pub fn seal_with<R: Read, W: Write>(
     crate::stream::seal_stream_stealth(&dek, if v5 { V5_AAD } else { V4_AAD }, framed, w)
 }
 
-/// Birden çok alıcıya, boyutu PADMÉ ile gizleyerek şifreler (v3, imzasız).
+/// Birden çok alıcıya, boyutu PADMÉ ile gizleyerek şifreler (v4/v5, imzasız).
 pub fn seal_to_many<R: Read, W: Write>(recipients: &[HybridKemPublicKey], r: R, w: W) -> Result<()> {
     seal_with(recipients, SealOptions { pad: true, ..Default::default() }, r, w)
 }
@@ -943,7 +943,7 @@ pub fn inspect<R: Read>(mut r: R) -> Result<(u8, usize)> {
     read_header(&mut r).map(|(v, n, _)| (v, n))
 }
 
-/// Tüm sürümleri (v1/v2/v3) çözer ve imza / üst bilgi bilgisini döndürür. İmza varsa ve
+/// Tüm sürümleri (v1–v5) çözer ve imza / üst bilgi bilgisini döndürür. İmza varsa ve
 /// geçersizse hata döner. `Ok` dönmeden çıktı kesin kabul edilmemelidir (akış; çağıran geçici
 /// dosyaya yazıp başarıda taşımalıdır).
 pub fn open_full<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<OpenInfo> {
@@ -959,13 +959,7 @@ pub fn open_with<R: Read, W: Write>(
     w: W,
 ) -> Result<OpenInfo> {
     let mut head = [0u8; 5];
-    let mut got = 0;
-    while got < 5 {
-        match r.read(&mut head[got..])? {
-            0 => break,
-            k => got += k,
-        }
-    }
+    let got = crate::stream::fill(&mut r, &mut head)?;
     let legacy = got == 5 && &head[..4] == FILE_MAGIC && (VERSION..=VERSION_V3).contains(&head[4]);
     let r = std::io::Cursor::new(head[..got].to_vec()).chain(r);
     if !legacy {

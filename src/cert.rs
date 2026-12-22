@@ -11,12 +11,11 @@
 //! || imzacı_açık_anahtar_uz(u32 BE) || imzacı_açık_anahtar || imza_uz(u32 BE) || imza`.
 //! İmzalanan: `"kaotik-card-cert-v1" || kart_özeti || verilme_günü || ad_uz || ad`.
 use crate::error::{Error, Result};
-use crate::signfile::{SigningKey, VerifyingKey};
+use crate::signfile::{SigningKey, VerifyingKey, CERT_DOMAIN as DOMAIN};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"KCRT";
 const VERSION: u8 = 1;
-const DOMAIN: &[u8] = b"kaotik-card-cert-v1";
 /// Ad (ör. "Ali Yılmaz <ali@ornek>") için üst sınır.
 pub const MAX_LABEL: usize = 256;
 
@@ -51,7 +50,7 @@ pub fn certify(sk: &SigningKey, card_raw: &[u8], label: &str, issued_days: u32) 
         return Err(Error::Format(format!("Label must be at most {MAX_LABEL} bytes without control characters")));
     }
     let h = card_hash(card_raw);
-    let sig = sk.sign(&signed_message(&h, issued_days, label)[..])?;
+    let sig = sk.sign_any(&signed_message(&h, issued_days, label)[..])?;
     let vk = sk.verifying_key().to_bytes();
     let mut out = Vec::with_capacity(64 + label.len() + vk.len() + sig.len());
     out.extend_from_slice(MAGIC);
@@ -89,6 +88,10 @@ impl Certificate {
             return Err(bad());
         }
         let label = String::from_utf8(take(ll)?.to_vec()).map_err(|_| bad())?;
+        // `certify` bunları yazmaz; ad terminale basılır (kaçış dizisi enjeksiyonu).
+        if label.chars().any(char::is_control) {
+            return Err(bad());
+        }
         let vl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
         let signer = VerifyingKey::from_bytes(take(vl)?)?;
         let sl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
@@ -153,6 +156,9 @@ mod tests {
         long.push(0);
         assert!(Certificate::parse(&long).is_err());
         assert!(certify(&master, &c, "a\nb", 1).is_err());
+        let mut esc = cert.clone();
+        esc[37 + 4 + 2] = 0x1b;
+        assert!(Certificate::parse(&esc).is_err());
         // Ad sınırı: tam MAX_LABEL bayt kabul, bir fazlası (yazarken de okurken de) red.
         let at = certify(&master, &c, &"a".repeat(MAX_LABEL), 1).unwrap();
         Certificate::parse(&at).unwrap().verify(&c).unwrap();
@@ -162,5 +168,20 @@ mod tests {
         over.insert(43, b'a');
         assert!(Certificate::parse(&over).is_err());
         assert!(certify(&master, b"not a card", "x", 1).is_err());
+    }
+
+    /// Dosya imzası kart sertifikası olarak kullanılamamalı: ana anahtar sahibine "belge" diye
+    /// sertifika iletisi imzalatan saldırgan kendi kartını onaylatamaz.
+    #[test]
+    fn file_signing_cannot_produce_a_certificate() {
+        let master = SigningKey::generate().unwrap();
+        let msg = signed_message(&card_hash(&card()), 20_000, "Ali");
+        assert!(master.sign(&msg[..]).is_err());
+        assert!(master.sign(DOMAIN).is_err());
+        // Önek tam değilse sıradan dosyadır ve imzası olduğu gibi doğrulanır.
+        for file in [&DOMAIN[..DOMAIN.len() - 1], b"", b"x"] {
+            let sig = master.sign(file).unwrap();
+            master.verifying_key().verify(file, &sig).unwrap();
+        }
     }
 }

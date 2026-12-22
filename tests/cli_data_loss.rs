@@ -1,0 +1,253 @@
+//! CLI: hiçbir akış veriyi ya da üst veriyi sessizce kaybetmemeli.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const PW: &str = "kX9#vL2qT!m8Rz4$wP7n";
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("kaotik-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kaotik")).current_dir(dir).env("KAOTIK_PASSWORD", PW).args(args).output().unwrap()
+}
+fn ok(dir: &Path, args: &[&str]) -> Output {
+    let o = run(dir, args);
+    assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    o
+}
+fn fails(dir: &Path, args: &[&str], why: &str) {
+    let o = run(dir, args);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && err.contains(why), "{args:?}: {err}");
+}
+
+#[test]
+fn every_mutating_file_opens_later() {
+    let t = Tmp::new("mutating");
+    let d = &t.0;
+    for i in 0..3 {
+        std::fs::write(d.join(format!("{i}")), format!("içerik {i}")).unwrap();
+        ok(d, &["encrypt", "-i", &format!("{i}"), "-o", &format!("{i}.kao"), "--mutating"]);
+    }
+    // stdout çıktısı durumu ilerletmez, ama tohumu kaydedilir.
+    let piped = ok(d, &["encrypt", "-i", "0", "-o", "-", "--mutating"]).stdout;
+    std::fs::write(d.join("piped.kao"), piped).unwrap();
+    // Araya giren şifreleme durumu ilerletir; öncekiler yine açılmalı.
+    ok(d, &["encrypt", "-i", "0", "-o", "son.kao", "--mutating"]);
+    // Şifreli dosyanın adı önemsizdir ve önceki dosya silinmiş olabilir.
+    std::fs::rename(d.join("2.kao"), d.join("tasindi.kao")).unwrap();
+    std::fs::remove_file(d.join("1.kao")).unwrap();
+    for (f, want) in [("0.kao", 0), ("tasindi.kao", 2), ("piped.kao", 0), ("son.kao", 0)] {
+        ok(d, &["decrypt", "-i", f, "-o", "out", "--mutating"]);
+        assert_eq!(std::fs::read_to_string(d.join("out")).unwrap(), format!("içerik {want}"), "{f}");
+    }
+    // Tohum gerçekten bağlamın parçası: bayraksız açılmaz.
+    fails(d, &["decrypt", "-i", "tasindi.kao", "-o", "x"], "Decryption failed");
+}
+
+#[test]
+fn migrate_keeps_folder_and_never_drops_signature() {
+    let t = Tmp::new("migrate");
+    let d = &t.0;
+    std::fs::create_dir(d.join("klasor")).unwrap();
+    std::fs::write(d.join("klasor/a"), "x").unwrap();
+    ok(d, &["encrypt", "-i", "klasor", "-o", "k.kao"]);
+    fails(d, &["migrate", "-i", "k.kao", "-o", "k.aes"], "holds a folder");
+    assert!(!d.join("k.aes").exists());
+    // Girdi = çıktı da güvenlidir.
+    ok(d, &["migrate", "-i", "k.kao", "-o", "k.kao", "--to", "kaotik"]);
+    ok(d, &["decrypt", "-i", "k.kao", "-o", "geri"]);
+    assert_eq!(std::fs::read_to_string(d.join("geri/a")).unwrap(), "x");
+
+    ok(d, &["sign-keygen", "-o", "s"]);
+    ok(d, &["encrypt", "-i", "klasor/a", "-o", "i.kao", "--sign-with", "s.sigkey"]);
+    fails(d, &["migrate", "-i", "i.kao", "-o", "y.kao", "--to", "kaotik"], "drop the signature");
+    fails(d, &["migrate", "-i", "i.kao", "-o", "y.kao"], "drop the signature");
+    fails(d, &["migrate", "-i", "i.kao", "-o", "y.kao", "--sign-with", "s.sigkey"], "needs --to kaotik");
+    assert!(!d.join("y.kao").exists());
+    ok(d, &["migrate", "-i", "i.kao", "-o", "y.kao", "--to", "kaotik", "--sign-with", "s.sigkey"]);
+    ok(d, &["decrypt", "-i", "y.kao", "-o", "a2", "--from", "s.sigpub"]);
+    assert_eq!(std::fs::read_to_string(d.join("a2")).unwrap(), "x");
+}
+
+#[test]
+fn kyber_key_file_is_never_overwritten() {
+    let t = Tmp::new("keyout");
+    let d = &t.0;
+    std::fs::write(d.join("a"), "x").unwrap();
+    let enc = |i: &str, o: &str, k: &str| run(d, &["encrypt", "-m", "kyber", "-i", i, "-o", o, "--key-out", k]);
+    assert!(enc("a", "1.kao", "k.sk").status.success());
+    let key = std::fs::read(d.join("k.sk")).unwrap();
+    for extra in [&[][..], &["--quantum-canary"][..]] {
+        let args = [&["encrypt", "-m", "kyber", "-i", "a", "-o", "2.kao", "--key-out", "k.sk"][..], extra].concat();
+        fails(d, &args, "refusing to overwrite a key");
+        assert_eq!(std::fs::read(d.join("k.sk")).unwrap(), key);
+        assert!(!d.join("2.kao").exists());
+        // Çıktı ile anahtar aynı dosya olamaz.
+        let args = [&["encrypt", "-m", "kyber", "-i", "a", "-o", "ayni", "--key-out", "./ayni"][..], extra].concat();
+        fails(d, &args, "must be different files");
+        assert!(!d.join("ayni").exists());
+        // Başarısız şifreleme geride anahtar bırakmaz.
+        let args = [&["encrypt", "-m", "kyber", "-i", "a", "-o", "yok/2.kao", "--key-out", "yeni.sk"][..], extra].concat();
+        assert!(!run(d, &args).status.success());
+        assert!(!d.join("yeni.sk").exists());
+        let args = [&["encrypt", "-m", "kyber", "-i", "a", "-o", "ok.kao", "--key-out", "ok.sk"][..], extra].concat();
+        ok(d, &args);
+        std::fs::remove_file(d.join("ok.kao")).unwrap();
+        std::fs::remove_file(d.join("ok.sk")).unwrap();
+    }
+    ok(d, &["decrypt", "-m", "kyber", "-i", "1.kao", "-o", "a2", "--key-file", "k.sk"]);
+    assert_eq!(std::fs::read(d.join("a2")).unwrap(), b"x");
+}
+
+#[test]
+fn ignored_options_are_refused_before_any_output() {
+    let t = Tmp::new("opts");
+    let d = &t.0;
+    std::fs::write(d.join("a"), "x").unwrap();
+    fails(d, &["encrypt", "-i", "a", "-o", "o", "--key-out", "k"], "kyber mode only");
+    fails(d, &["encrypt", "-i", "a", "-o", "o", "--emergency-key", "k"], "needs --not-after-unix");
+    fails(d, &["decrypt", "-m", "aes", "-i", "a", "-o", "o", "--strong-kdf"], "works with kaotik mode");
+    let o = run(d, &["encrypt", "-i", "a", "-o", "-", "--repair", "5"]);
+    assert!(!o.status.success() && o.stdout.is_empty(), "nothing may be written before the refusal");
+    fails(d, &["repair-create", "-i", "a", "-o", "-"], "cannot write to stdout");
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::process::ExitStatusExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+    fn mkfifo(p: &Path) {
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: geçerli, NUL ile biten yol.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Yazma ortasında hata (dosya boyu sınırı): yerinde işlemde özgün dosya olduğu gibi kalır.
+    #[test]
+    fn failed_write_keeps_the_original() {
+        let t = Tmp::new("atomic");
+        let d = &t.0;
+        std::fs::write(d.join("f"), vec![7u8; 200_000]).unwrap();
+        ok(d, &["encrypt", "-m", "aes", "-i", "f", "-o", "old.kao"]);
+        for (file, args) in [
+            ("f", &["encrypt", "-m", "aes", "--quantum-canary", "-i", "f", "-o", "f"][..]),
+            ("old.kao", &["migrate", "-i", "old.kao", "-o", "old.kao", "--to", "aes"][..]),
+        ] {
+            let before = std::fs::read(d.join(file)).unwrap();
+            // SIGXFSZ yok sayılınca aşan yazma EFBIG döndürür.
+            let o = Command::new("sh")
+                .current_dir(d)
+                .env("KAOTIK_PASSWORD", PW)
+                .args(["-c", "trap '' XFSZ; ulimit -f 100; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_kaotik")])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!o.status.success(), "{args:?}");
+            assert!(std::fs::read(d.join(file)).unwrap() == before, "{file} was damaged");
+        }
+        assert_eq!(std::fs::read_dir(d).unwrap().count(), 2, "no temporary file left");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdout_write_error_is_reported() {
+        let t = Tmp::new("full");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "satirsonuyok").unwrap();
+        ok(d, &["encrypt", "-i", "a", "-o", "a.kao"]);
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let s = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+            .current_dir(d)
+            .env("KAOTIK_PASSWORD", PW)
+            .args(["decrypt", "-i", "a.kao", "-o", "-"])
+            .stdout(full)
+            .status()
+            .unwrap();
+        assert!(!s.success());
+    }
+
+    #[test]
+    fn interrupted_run_leaves_no_temporary_file() {
+        let t = Tmp::new("signal");
+        let d = &t.0;
+        mkfifo(&d.join("in"));
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+                .current_dir(d)
+                .env("KAOTIK_PASSWORD", PW)
+                .args(["encrypt", "-m", "aes", "-i", "in", "-o", "out"])
+                .spawn()
+                .unwrap();
+            // Yazma ucu açık kalır: süreç, geçici dosyası açıkken girdi bekler.
+            let _w = std::fs::OpenOptions::new().write(true).open(d.join("in")).unwrap();
+            let tmp = || std::fs::read_dir(d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".kaotik-tmp"));
+            let start = std::time::Instant::now();
+            while !tmp() {
+                assert!(start.elapsed().as_secs() < 30, "temporary file never appeared");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // SAFETY: kendi başlattığımız çocuk süreç.
+            unsafe { libc::kill(c.id() as i32, sig) };
+            assert_eq!(c.wait().unwrap().signal(), Some(sig));
+            assert!(!tmp(), "temporary file left after signal {sig}");
+        }
+    }
+
+    #[test]
+    fn special_files_and_long_names() {
+        let t = Tmp::new("special");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "x").unwrap();
+        mkfifo(&d.join("fifo"));
+        fails(d, &["encrypt", "-m", "aes", "-i", "a", "-o", "fifo"], "not a regular file");
+        assert!(std::fs::metadata(d.join("fifo")).unwrap().file_type().is_fifo());
+        ok(d, &["encrypt", "-m", "aes", "-i", "a", "-o", &"u".repeat(255)]);
+    }
+
+    #[test]
+    fn restored_folder_and_repair_permissions() {
+        let t = Tmp::new("perm");
+        let d = &t.0;
+        std::fs::create_dir(d.join("k")).unwrap();
+        std::fs::write(d.join("k/a"), "x").unwrap();
+        std::fs::set_permissions(d.join("k/a"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        ok(d, &["encrypt", "-i", "k", "-o", "k.kao"]);
+        ok(d, &["decrypt", "-i", "k.kao", "-o", "geri"]);
+        assert_eq!((mode(&d.join("geri")), mode(&d.join("geri/a"))), (0o700, 0o640));
+
+        let f = d.join("k.kao");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ok(d, &["repair-create", "-i", "k.kao"]);
+        ok(d, &["repair-fix", "-i", "k.kao"]);
+        assert_eq!(mode(&f), 0o644, "intact file untouched");
+        let good = std::fs::read(&f).unwrap();
+        let mut bad = good.clone();
+        bad[10] ^= 1;
+        std::fs::write(&f, bad).unwrap();
+        ok(d, &["repair-fix", "-i", "k.kao"]);
+        assert_eq!((std::fs::read(&f).unwrap() == good, mode(&f)), (true, 0o644));
+        // Sağlam dosyada farklı hedef verilirse kopya yine yazılır.
+        ok(d, &["repair-fix", "-i", "k.kao", "-o", "kopya"]);
+        assert!(std::fs::read(d.join("kopya")).unwrap() == good);
+    }
+}

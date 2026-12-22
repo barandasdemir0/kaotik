@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 
 const SEC_MAGIC: &[u8; 4] = b"KSGS";
 const PUB_MAGIC: &[u8; 4] = b"KSGP";
+/// Kart sertifikası (`cert`, çevre modülü) iletisinin öneki; dosya imzası bununla başlayan içeriği reddeder.
+pub(crate) const CERT_DOMAIN: &[u8] = b"kaotik-card-cert-v1";
 const SIG_MAGIC: &[u8; 4] = b"KSIG";
 const VERSION: u8 = 1;
 const CTX: &[u8] = b"kaotik file signature v1";
@@ -96,8 +98,19 @@ impl SigningKey {
         Ok(Self { hybrid: HybridSigningKey::from_bytes(h)?, slh: SlhSigningKey::from_bytes(s)? })
     }
 
-    /// Akışın imzası.
-    pub fn sign<R: Read>(&self, r: R) -> Result<Vec<u8>> {
+    /// Dosya (akış) imzası. Kart sertifikası iletisiyle başlayan içerik reddedilir: sertifika v1 aynı
+    /// özeti kullanır, böyle bir "belgeyi" imzalamak saldırganın kartını onaylamak olurdu.
+    pub fn sign<R: Read>(&self, mut r: R) -> Result<Vec<u8>> {
+        let mut head = Vec::new();
+        r.by_ref().take(CERT_DOMAIN.len() as u64).read_to_end(&mut head)?;
+        if head == CERT_DOMAIN {
+            return Err(Error::Format("Refusing to sign: this content is a card certificate request; use `certify`".into()));
+        }
+        self.sign_any((&head[..]).chain(r))
+    }
+
+    /// [`Self::sign`], içerik denetimi olmadan (yalnızca `cert::certify` için).
+    pub(crate) fn sign_any<R: Read>(&self, r: R) -> Result<Vec<u8>> {
         self.sign_digest(&digest(r)?)
     }
 

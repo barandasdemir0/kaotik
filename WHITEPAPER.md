@@ -48,7 +48,7 @@ düz metin ─► çerçeveler (imza, dolgu) ─► XChaCha20-Poly1305 akışı 
 
 - **v5** (alıcıların kartı v3 ise): dosya anahtarı üç ailenin ortak sırrına birlikte bağlanır:
   eliptik eğri (X25519), modül kafesleri (ML-KEM-1024, FIPS 203) ve yarı-döngüsel hata düzelten
-  kodlar (HQC-256, FIPS 207). Hibrit kısmı kıran saldırgan, HQC'yi de kırmadan dosya anahtarını
+  kodlar (HQC-256; NIST seçimi, FIPS 207 olarak planlanıyor). Hibrit kısmı kıran saldırgan, HQC'yi de kırmadan dosya anahtarını
   öğrenemez; tersi de geçerlidir.
 - **v4** (eski v2 kartlar): X25519 + ML-KEM-1024, X-Wing tarzı birleştirici.
 - Geçici X25519 anahtarı **Elligator 2** ile, ML-KEM şifreli metni **Kemeleon** kodlamasıyla
@@ -71,7 +71,9 @@ her 1 MiB parça:  kaotik ─► XChaCha20-Poly1305 ─► AES-256-GCM
   ortak bir yapısal zayıflık paylaşmazlar.
 - Parola tahmini her yoldan Argon2id'den geçer; hiçbir katman parolayla doğrudan anahtarlanmaz.
 - Her parçanın kaotik tuzu ve iki AEAD'in ek verisi (AAD) parça numarasını ve son-parça bayrağını
-  içerir: kesme, ekleme ve sıra değiştirme reddedilir. Nonce'lar parça numarasından türetilir;
+  içerir: kesme, parça ekleme ve sıra değiştirme reddedilir. (İki yarılı inkâr
+  edilebilir dosyalar aynı yolla açıldığından, dosyanın önüne ya da arkasına **tam kendi boyu kadar**
+  bayt eklenirse özgün içerik yine açılır; içerik değiştirilemez.) Nonce'lar parça numarasından türetilir;
   anahtarlar dosya başına yeni olduğundan tekrar imkânsızdır.
 - Parçalar bağımsızdır: tüm çekirdeklerde işlenir, bellek sabittir, boyut sınırı yoktur.
 - Dosya `tuz || kayıtlar` biçimindedir; etiket ve uzunluk alanı yoktur.

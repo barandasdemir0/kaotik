@@ -379,4 +379,3 @@ mod tests {
         assert!(Qr::encode(&[0u8; 107]).is_err());
     }
 }
-

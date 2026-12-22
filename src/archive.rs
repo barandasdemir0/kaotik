@@ -211,7 +211,9 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         m if m == MAGIC_V1 => false,
         _ => return Err(bad("header")),
     };
-    std::fs::create_dir(dest)?;
+    // İzinler açma sürerken de dar tutulur: kökün izni arşivde yoktur ve dosyaların kendi izinleri
+    // ancak tamamlanınca verilir; tek dosya çıktısı gibi başkalarına kapalı başlar.
+    private_dir(dest)?;
     // Klasör zamanları en sonda, içten dışa ayarlanır (içine dosya yazmak zamanı değiştirir).
     let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let (mut dirs, mut files) = (0u64, 0u64);
@@ -249,7 +251,7 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
             return Err(bad(&format!("missing parent folder for {name:?}")));
         }
         if tag[0] == TAG_DIR {
-            std::fs::create_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
+            private_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
             set_mode(&path, mode | 0o700)?;
             if let Some(t) = mtime {
                 dir_times.push((path.clone(), t));
@@ -260,9 +262,11 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         let mut s = [0u8; 8];
         r.read_exact(&mut s).map_err(|_| bad("truncated"))?;
         let mut left = u64::from_be_bytes(s);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts
             .open(&path)
             .map_err(|_| bad(&format!("duplicate or invalid file {name:?}")))?;
         while left > 0 {
@@ -287,6 +291,14 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         set_dir_mtime(p, *t);
     }
     Ok((dirs, files))
+}
+
+fn private_dir(p: &Path) -> std::io::Result<()> {
+    #[allow(unused_mut)]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
 }
 
 fn set_dir_mtime(p: &Path, t: i64) {

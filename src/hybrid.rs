@@ -46,13 +46,35 @@ pub const KEM_SECRET_LEN: usize = 32 + MLKEM_SEED_LEN;
 pub const KEM_CIPHERTEXT_LEN: usize = 32 + MLKEM_CT_LEN;
 /// Gizli (rastgeleden ayırt edilemez) şifreli metin: Elligator 2 temsilcisi + Kemeleon.
 pub const STEALTH_CT_LEN: usize = 32 + crate::stealth::KEMELEON_LEN;
-/// HQC-256 (FIPS 207, kod tabanlı — üçüncü bağımsız matematik ailesi) açık anahtarı.
+/// HQC-256 (NIST seçimi, FIPS 207 olarak planlanıyor; kod tabanlı — üçüncü bağımsız matematik ailesi) açık anahtarı.
 pub const HQC_PUBLIC_LEN: usize = hqc_kem::hqc256::PUBLIC_KEY_SIZE;
 /// HQC-256 şifreli metni: u (7205 bayt, n = 57637 bit) || v (7200 bayt) || tuz (16 bayt).
 pub const HQC_CT_LEN: usize = hqc_kem::hqc256::CIPHERTEXT_SIZE;
 /// u'nun son baytı: üst 3 biti dolgudur (57637 = 7205·8 − 3). Gizli kipte rastgele doldurulur.
 const HQC_U_LAST: usize = 7204;
 const HQC_PAD_MASK: u8 = 0xE0;
+/// HQC-256 açık anahtarında `s` vektörünün başı (önce 32 baytlık tohum gelir).
+const HQC_S_START: usize = 32;
+
+/// `u`'nun 57637 anlamlı bitinin paritesi (dolgu bitleri hariç). `v` için `s` de aynı düzende.
+fn hqc_vec_parity(v: &[u8]) -> u8 {
+    let x = v[..HQC_U_LAST].iter().fold(v[HQC_U_LAST] & !HQC_PAD_MASK, |a, b| a ^ b);
+    (x.count_ones() & 1) as u8
+}
+
+/// `u ← u + J`, J = 1 + x + … + x^(n−1) (anlamlı bitlerin tümü). n tek olduğundan pariteyi çevirir.
+///
+/// Neden: F₂[x]/(xⁿ−1)'de x = 1'de değerlendirme halka homomorfizmasıdır; `u = r₁ + h·r₂` ve
+/// ağırlıklar tek (149) olduğundan parite(u) = 1 + parite(h) = parite(s) olur: açık anahtarı bilen
+/// her v5 dosyayı rastgele bayttan (1 bit/dosya) ayırt eder. Şifreleyici J'yi yarı olasılıkla ekler,
+/// çözücü pariteyi `s`'ninkine getirip çıkarır; böylece parite düzgün dağılır. HQC'de (xⁿ−1)/(x−1)
+/// indirgenemez seçildiğinden başka böyle bir doğrusal işlev yoktur.
+fn hqc_flip_u(u: &mut [u8]) {
+    for b in &mut u[..HQC_U_LAST] {
+        *b ^= 0xFF;
+    }
+    u[HQC_U_LAST] ^= !HQC_PAD_MASK;
+}
 /// Üç aileli gizli şifreli metin: [`STEALTH_CT_LEN`] || HQC-256 (dolgu bitleri rastgele).
 pub const STEALTH3_CT_LEN: usize = STEALTH_CT_LEN + HQC_CT_LEN;
 pub const SIGN_PUBLIC_LEN: usize = 32 + MLDSA_VK_LEN;
@@ -275,9 +297,15 @@ impl HybridKemSecretKey {
         }
         let mut q = Zeroizing::new(ct_q.to_vec());
         q[HQC_U_LAST] &= !HQC_PAD_MASK;
+        // Gerçek `u`'nun paritesi her zaman `s`'ninkidir: tutmuyorsa şifreleyici J eklemiştir.
+        // Eski dosyalarda tutar ve hiçbir şey değişmez.
+        let pk_q = dk.encapsulation_key();
+        if hqc_vec_parity(&q) != hqc_vec_parity(&pk_q.as_ref()[HQC_S_START..]) {
+            hqc_flip_u(&mut q);
+        }
         let ct = hqc_kem::hqc256::Ciphertext::try_from(&q[..]).map_err(|_| crypto_err())?;
         let ss_q = dk.decapsulate(&ct);
-        Ok(combine3(&ss_h[..], ss_q.as_ref(), ct_h, &q, dk.encapsulation_key().as_ref()))
+        Ok(combine3(&ss_h[..], ss_q.as_ref(), ct_h, &q, pk_q.as_ref()))
     }
 }
 
@@ -334,6 +362,10 @@ impl HybridKemPublicKey {
         ct.extend_from_slice(ct_q.as_ref());
         let mut pad = [0u8; 1];
         random_bytes(&mut pad)?;
+        // Bit 0: J eklensin mi (parite gizleme, bkz. `hqc_flip_u`); üst 3 bit: dolgu.
+        if pad[0] & 1 == 1 {
+            hqc_flip_u(&mut ct[start..]);
+        }
         ct[start + HQC_U_LAST] |= pad[0] & HQC_PAD_MASK;
         Ok((ct, ss_h, ss))
     }
@@ -598,6 +630,37 @@ impl EdSignFree for ed25519_dalek::SigningKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// parite(u) açık anahtardan belli olmamalı: J'li ve J'siz kapsüller aynı sıklıkta, ikisi de açılır.
+    /// J'siz olan (eski v5 dosyaları) bayt bayt değişmeden açılır.
+    #[test]
+    fn hqc_u_parity_is_hidden_and_both_kinds_open() {
+        let sk = HybridKemSecretKey::from_master_seed(&[3u8; 32]);
+        let pk = sk.public_key();
+        let s_par = hqc_vec_parity(&pk.hqc_bytes().unwrap()[HQC_S_START..]);
+        let (mut same, mut flipped) = (0, 0);
+        for _ in 0..64 {
+            let (ct, ss_h, ss) = pk.encapsulate_stealth3().unwrap();
+            let q = &ct[STEALTH_CT_LEN..];
+            if hqc_vec_parity(q) == s_par {
+                same += 1;
+            } else {
+                flipped += 1;
+            }
+            assert!(sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], q).unwrap() == ss);
+            // Diğer türü de dene: J'yi elle eklemek/çıkarmak aynı sırrı verir (çözücü düzeltir).
+            let mut other = q.to_vec();
+            hqc_flip_u(&mut other);
+            assert!(sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], &other).unwrap() == ss);
+        }
+        // 64 denemede biri hiç çıkmazsa (2⁻⁶³) J eklenmiyor demektir.
+        assert!(same > 8 && flipped > 8, "same {same}, flipped {flipped}");
+        // J tam 57637 bit: dolgu bitlerine dokunmaz, pariteyi çevirir.
+        let mut z = vec![0u8; HQC_CT_LEN];
+        hqc_flip_u(&mut z);
+        assert_eq!((z[HQC_U_LAST] & HQC_PAD_MASK, hqc_vec_parity(&z), z[HQC_U_LAST + 1]), (0, 1, 0));
+        assert_eq!(z[..=HQC_U_LAST].iter().map(|b| b.count_ones()).sum::<u32>(), 57637);
+    }
 
     #[test]
     fn hqc_three_family_roundtrip_and_pad_bits() {

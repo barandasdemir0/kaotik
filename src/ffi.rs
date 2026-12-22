@@ -5,7 +5,8 @@
 //! `kaotik_buf_free` ile serbest bırakır (içerik önce sıfırlanır). Böylece tampon taşması olamaz.
 //!
 //! Dönüş kodları: `KAOTIK_OK` (0), `KAOTIK_ERR_ARG` (1), `KAOTIK_ERR_CRYPTO` (2), `KAOTIK_ERR_PANIC` (3).
-//! Doğrulama fonksiyonları (`kaotik_verify*`) 1 = geçerli, 0 = geçersiz döndürür.
+//! Doğrulama fonksiyonları (`kaotik_verify`, `kaotik_slh_verify`, `kaotik_verify_password`) 1 = geçerli,
+//! 0 = geçersiz (panik dahil) döndürür; `kaotik_verify_file` ise dönüş kodu verir (0 = geçerli).
 #![cfg(feature = "ffi")]
 // Safety (tüm `unsafe extern "C"` fonksiyonlar için): işaretçiler NULL olabilir (len=0 ise) ya da
 // `len` bayt okunabilir belleği göstermelidir; `KaotikBuf*` çıktılar yazılabilir olmalıdır.
@@ -62,6 +63,11 @@ unsafe fn emit(out: *mut KaotikBuf, mut data: Vec<u8>) {
 
 fn guard<F: FnOnce() -> i32>(f: F) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(KAOTIK_ERR_PANIC)
+}
+
+/// 1/0 döndüren doğrulamalar için: panik "geçersiz"dir (C'de `if (kaotik_verify(...))` güvenli kalır).
+fn guard_verify<F: FnOnce() -> i32>(f: F) -> i32 {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
 }
 
 macro_rules! arg {
@@ -237,7 +243,7 @@ pub unsafe extern "C" fn kaotik_verify_password(
     password: *const u8, password_len: usize,
     phc: *const u8, phc_len: usize,
 ) -> i32 {
-    guard(|| {
+    guard_verify(|| {
         let (Some(pw), Some(h)) = (input_str(password, password_len), input_str(phc, phc_len)) else {
             return 0;
         };
@@ -370,7 +376,7 @@ pub unsafe extern "C" fn kaotik_verify(
     ctx: *const u8, ctx_len: usize,
     sig: *const u8, sig_len: usize,
 ) -> i32 {
-    guard(|| {
+    guard_verify(|| {
         let (Some(pk), Some(m), Some(c), Some(s)) = (
             input(public_key, public_len),
             input(msg, msg_len),
@@ -425,7 +431,7 @@ pub unsafe extern "C" fn kaotik_slh_verify(
     ctx: *const u8, ctx_len: usize,
     sig: *const u8, sig_len: usize,
 ) -> i32 {
-    guard(|| {
+    guard_verify(|| {
         let (Some(pk), Some(m), Some(c), Some(s)) =
             (input(public_key, public_len), input(msg, msg_len), input(ctx, ctx_len), input(sig, sig_len))
         else {
@@ -474,10 +480,13 @@ pub unsafe extern "C" fn kaotik_session_initiate(
     init_out: *mut KaotikBuf,
 ) -> i32 {
     guard(|| {
-        if session_out.is_null() || !reset(init_out) {
+        if session_out.is_null() {
             return KAOTIK_ERR_ARG;
         }
         *session_out = ptr::null_mut();
+        if !reset(init_out) {
+            return KAOTIK_ERR_ARG;
+        }
         let id = crypto!(HybridSigningKey::from_bytes(arg!(input(identity_secret, identity_len))));
         let b = crypto!(PrekeyBundle::from_bytes(arg!(input(bundle, bundle_len))));
         let (s, init) = crypto!(Session::initiate(&id, &b));
@@ -497,10 +506,13 @@ pub unsafe extern "C" fn kaotik_session_respond(
     peer_identity_out: *mut KaotikBuf,
 ) -> i32 {
     guard(|| {
-        if session_out.is_null() || !reset(peer_identity_out) {
+        if session_out.is_null() {
             return KAOTIK_ERR_ARG;
         }
         *session_out = ptr::null_mut();
+        if !reset(peer_identity_out) {
+            return KAOTIK_ERR_ARG;
+        }
         let id = crypto!(HybridSigningKey::from_bytes(arg!(input(identity_secret, identity_len))));
         let pk = crypto!(HybridKemSecretKey::from_bytes(arg!(input(prekey_secret, prekey_len))));
         let (s, peer) = crypto!(Session::respond(&id, &pk, arg!(input(init, init_len))));

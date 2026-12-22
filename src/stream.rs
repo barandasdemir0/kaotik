@@ -1,5 +1,5 @@
 //! Büyük dosyalar / akışlar için parçalı kimlik doğrulamalı şifreleme (STREAM yapısı,
-//! Hoang–Reyhanitabar–Rogaway–Vizár). Bellek kullanımı sabittir (~64 KiB).
+//! Hoang–Reyhanitabar–Rogaway–Vizár). Bellek kullanımı sabittir (çekirdek başına ~2 MiB; bkz. `par`).
 //!
 //! Biçim: `"KSTR" || ver(1) || nonce_prefix(19) || { u32 len || chunk_ct }*`
 //! Her parça nonce'u = prefix(19) || sayaç(4, BE) || son_bayrağı(1). Son parça bayrağı sayesinde
@@ -33,12 +33,14 @@ fn header_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Vec<u8> {
 }
 
 /// Okuyucunun tamamını tampon dolana kadar okur (kısa okuma toleranslı).
-fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+pub(crate) fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
     let mut n = 0;
     while n < buf.len() {
-        match r.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(n)

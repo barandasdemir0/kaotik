@@ -1,6 +1,6 @@
 //! Şifreli akışın **içindeki** çerçeve katmanı (düz metin tarafı).
 //!
-//! Şifreleme katmanı (KSTR / kaotik v11) baytları korur; bu katman o baytların ne olduğunu
+//! Şifreleme katmanı (seal akışı / kaotik v11, v12) baytları korur; bu katman o baytların ne olduğunu
 //! söyler: veri, gönderen imzası, boyut gizleyen dolgu, isteğe bağlı üst bilgi (ör. "bu bir
 //! klasör arşivi") ve açık bir **bitiş işareti**. Hepsi şifrenin içindedir: dışarıdan
 //! görünmez, değiştirilemez.
@@ -27,8 +27,10 @@ pub const KIND_PAD: u8 = 2;
 pub const KIND_END: u8 = 3;
 pub const KIND_META: u8 = 4;
 pub const FRAME_HDR: usize = 9;
-/// SIG / META yükleri için üst sınır (bellek tüketme saldırısına karşı).
+/// META yükü için üst sınır (bellek tüketme saldırısına karşı).
 pub const MAX_SMALL_FRAME: u64 = 1 << 16;
+/// SIG yükü için üst sınır: 1024 alıcının kimliği (32 KiB) + üçlü imza ve açık anahtar (~37 KiB).
+pub const MAX_SIG_FRAME: u64 = 1 << 17;
 const DATA_FRAME: usize = 1 << 16;
 const SIG_DOMAIN: &[u8] = b"kaotik-frames-sig-v1";
 
@@ -190,6 +192,10 @@ impl<'a, R: Read> FrameReader<'a, R> {
             match self.stage {
                 Stage::Meta => {
                     if let Some(m) = &self.opts.meta {
+                        // Okuyucunun reddedeceği dosya hiç yazılmaz.
+                        if m.len() as u64 > MAX_SMALL_FRAME {
+                            return Err(io::Error::other("frame: metadata too large"));
+                        }
                         self.buf.extend_from_slice(&hdr(KIND_META, m.len() as u64));
                         self.buf.extend_from_slice(m);
                     }
@@ -225,6 +231,9 @@ impl<'a, R: Read> FrameReader<'a, R> {
                         put32(&mut p, &sk.verifying_key().to_bytes());
                         put32(&mut p, &self.opts.ctx);
                         put32(&mut p, &sig);
+                        if p.len() as u64 > MAX_SIG_FRAME {
+                            return Err(io::Error::other("frame: signed context too large"));
+                        }
                         self.buf.extend_from_slice(&hdr(KIND_SIG, p.len() as u64));
                         self.buf.extend_from_slice(&p);
                     }
@@ -330,7 +339,7 @@ fn check_header(seen: u8, head: &[u8; FRAME_HDR]) -> core::result::Result<(u8, u
     if !ok || seen == 5 {
         return Err(Malformed);
     }
-    if matches!(kind, KIND_META | KIND_SIG) && len > MAX_SMALL_FRAME {
+    if (kind == KIND_META && len > MAX_SMALL_FRAME) || (kind == KIND_SIG && len > MAX_SIG_FRAME) {
         return Err(Malformed);
     }
     if kind == KIND_END && len != 0 {
@@ -678,8 +687,31 @@ mod tests {
         let max = MAX_SMALL_FRAME as usize;
         let at = frame(b"x", FrameOptions { meta: Some(vec![0; max]), ..Default::default() });
         assert_eq!(parse(&at).unwrap().1.meta.map(|m| m.len()), Some(max));
-        let over = frame(b"x", FrameOptions { meta: Some(vec![0; max + 1]), ..Default::default() });
+        let over = FrameOptions { meta: Some(vec![0; max + 1]), ..Default::default() };
+        assert!(FrameReader::new(&b"x"[..], over).read_to_end(&mut Vec::new()).is_err());
+        let over = [&hdr(KIND_META, max as u64 + 1)[..], &vec![0; max + 1], &hdr(KIND_END, 0)].concat();
         assert!(parse(&over).is_err());
+    }
+
+    #[test]
+    fn signed_context_limit_covers_every_allowed_recipient_count() {
+        let sk = SigningKey::generate().unwrap();
+        let sig_len = |ctx: usize| {
+            let f = frame(b"", FrameOptions { signer: Some(&sk), ctx: vec![7; ctx], ..Default::default() });
+            (f.len() - 2 * FRAME_HDR, f)
+        };
+        // En çok alıcı: açılabilmeli (eskiden 885'ten sonrası yazılıyor ama açılamıyordu).
+        let full = 32 * crate::keyfile::MAX_RECIPIENTS;
+        let (len, f) = sig_len(full);
+        assert_eq!(parse(&f).unwrap().1.ctx.len(), full);
+        // Tam sınır kabul; bir fazlası ne yazılır ne okunur.
+        let at = MAX_SIG_FRAME as usize - (len - full);
+        let (len, f) = sig_len(at);
+        assert_eq!(len as u64, MAX_SIG_FRAME);
+        assert!(parse(&f).is_ok());
+        let over = FrameOptions { signer: Some(&sk), ctx: vec![7; at + 1], ..Default::default() };
+        assert!(FrameReader::new(&b""[..], over).read_to_end(&mut Vec::new()).is_err());
+        assert!(check_header(0, &hdr(KIND_SIG, MAX_SIG_FRAME + 1)).is_err());
     }
 
     #[test]
@@ -769,7 +801,8 @@ mod verification {
                     assert!(before != 5, "nothing after END");
                     assert!(section > before || (section == 2 && before == 2));
                     assert!(kind != KIND_END || len == 0);
-                    assert!(!matches!(kind, KIND_META | KIND_SIG) || len <= MAX_SMALL_FRAME);
+                    assert!(kind != KIND_META || len <= MAX_SMALL_FRAME);
+                    assert!(kind != KIND_SIG || len <= MAX_SIG_FRAME);
                     assert!(kind != KIND_META || before == 0, "META only first");
                     sigs += usize::from(kind == KIND_SIG);
                     seen = section;

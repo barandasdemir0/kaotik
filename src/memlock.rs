@@ -2,8 +2,10 @@
 //! sayfalar takas alanına (swap / pagefile / hazırda bekletme dosyası) yazılmaz; bırakılırken önce
 //! sıfırlanır, sonra kilit kaldırılır. Kilit sınırı (RLIMIT_MEMLOCK) aşılırsa sessizce kilitsiz
 //! devam eder: güvenlik kazancı ek bir katmandır, çalışma şartı değildir.
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::ops::Deref;
+use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Boyutu bilinmeyen kaynaklardan (boru, FIFO) okunabilecek en fazla bayt.
@@ -67,38 +69,88 @@ impl Drop for Locked {
     }
 }
 
-#[cfg(unix)]
-fn lock(p: *const u8, n: usize) -> bool {
-    // SAFETY: p..p+n bu nesnenin sahip olduğu canlı bir ayırmadır.
-    unsafe { libc::mlock(p.cast(), n) == 0 }
+/// Kilit sayfa başınadır ve iç içe sayılmaz: aynı sayfadaki iki tampondan biri bırakılınca
+/// `munlock` ötekinin kilidini de kaldırırdı. Sayfa başına sayaç tutulur; yalnızca son kullanan açar.
+static PAGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn pages(p: *const u8, n: usize, size: usize) -> std::ops::RangeInclusive<usize> {
+    let a = p as usize;
+    a / size..=(a + n - 1) / size
 }
-#[cfg(unix)]
+
+/// `n > 0` olmalıdır.
+fn lock(p: *const u8, n: usize) -> bool {
+    let mut held = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if !sys::lock(p, n) {
+        return false;
+    }
+    for pg in pages(p, n, sys::page_size()) {
+        *held.entry(pg).or_insert(0) += 1;
+    }
+    true
+}
+
+/// Yalnızca [`lock`] başarılıysa, aynı aralıkla ve bellek hâlâ ayrılmışken çağrılır.
 fn unlock(p: *const u8, n: usize) {
-    // SAFETY: aynı aralık, hâlâ ayrılmış (Vec henüz düşmedi).
-    unsafe {
-        libc::munlock(p.cast(), n);
+    let size = sys::page_size();
+    let mut held = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for pg in pages(p, n, size) {
+        if let Some(c) = held.get_mut(&pg) {
+            *c -= 1;
+            if *c == 0 {
+                held.remove(&pg);
+                sys::unlock((pg * size) as *const u8, size);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    pub fn page_size() -> usize {
+        // SAFETY: yan etkisiz sorgu.
+        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+    }
+    pub fn lock(p: *const u8, n: usize) -> bool {
+        // SAFETY: p..p+n çağıranın sahip olduğu canlı bir ayırmadır.
+        unsafe { libc::mlock(p.cast(), n) == 0 }
+    }
+    pub fn unlock(p: *const u8, n: usize) {
+        // SAFETY: kilitlediğimiz, hâlâ eşlenmiş tam bir sayfa; munlock içeriğe dokunmaz.
+        unsafe {
+            libc::munlock(p.cast(), n);
+        }
     }
 }
 
 #[cfg(windows)]
-fn lock(p: *const u8, n: usize) -> bool {
-    // SAFETY: p..p+n bu nesnenin sahip olduğu canlı bir ayırmadır.
-    unsafe { windows_sys::Win32::System::Memory::VirtualLock(p.cast(), n) != 0 }
-}
-#[cfg(windows)]
-fn unlock(p: *const u8, n: usize) {
-    // SAFETY: aynı aralık, hâlâ ayrılmış.
-    unsafe {
-        windows_sys::Win32::System::Memory::VirtualUnlock(p.cast(), n);
+mod sys {
+    /// Windows'un desteklediği tüm mimarilerde (x86, x64, ARM64) sayfa 4 KiB'dir.
+    pub fn page_size() -> usize {
+        4096
+    }
+    pub fn lock(p: *const u8, n: usize) -> bool {
+        // SAFETY: p..p+n çağıranın sahip olduğu canlı bir ayırmadır.
+        unsafe { windows_sys::Win32::System::Memory::VirtualLock(p.cast(), n) != 0 }
+    }
+    pub fn unlock(p: *const u8, n: usize) {
+        // SAFETY: kilitlediğimiz, hâlâ eşlenmiş tam bir sayfa.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualUnlock(p.cast(), n);
+        }
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn lock(_: *const u8, _: usize) -> bool {
-    false
+mod sys {
+    pub fn page_size() -> usize {
+        4096
+    }
+    pub fn lock(_: *const u8, _: usize) -> bool {
+        false
+    }
+    pub fn unlock(_: *const u8, _: usize) {}
 }
-#[cfg(not(any(unix, windows)))]
-fn unlock(_: *const u8, _: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -115,6 +167,47 @@ mod tests {
         assert!(b.is_locked());
         drop(b);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Aynı sayfadaki tamponlardan biri bırakılınca diğerleri kilitli kalmalı.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_one_buffer_keeps_neighbours_locked() {
+        let size = sys::page_size();
+        let count = |b: &Locked| {
+            let pg = b.as_ptr() as usize / size;
+            PAGES.lock().unwrap().get(&pg).copied().unwrap_or(0)
+        };
+        // Çekirdeğin gözünden: adresi içeren eşlemenin kilitli boyutu.
+        let kernel_locked = |b: &Locked| {
+            let addr = b.as_ptr() as usize;
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for l in smaps.lines() {
+                if let Some((a, z)) = l.split(' ').next().and_then(|r| r.split_once('-')) {
+                    if let (Ok(a), Ok(z)) = (usize::from_str_radix(a, 16), usize::from_str_radix(z, 16)) {
+                        inside = (a..z).contains(&addr);
+                    }
+                }
+                if inside && l.starts_with("Locked:") {
+                    return !l.contains(" 0 kB");
+                }
+            }
+            false
+        };
+        // 16 baytlık 1000 tampon: çoğu aynı sayfayı paylaşır.
+        let mut v: Vec<_> = (0..1000).map(|_| Locked::new(Zeroizing::new(vec![1u8; 16]))).collect();
+        assert!(v.iter().all(Locked::is_locked));
+        let i = v.iter().position(|b| count(b) > 1).expect("two buffers share a page");
+        let pg = v[i].as_ptr() as usize / size;
+        let mut same: Vec<Locked> = Vec::new();
+        while let Some(j) = v.iter().position(|b| b.as_ptr() as usize / size == pg) {
+            same.push(v.swap_remove(j));
+        }
+        drop(v);
+        let last = same.pop().unwrap();
+        drop(same);
+        assert!(count(&last) >= 1 && kernel_locked(&last), "neighbour lost its lock");
     }
 
     /// Boyut bildirmeyen kaynak (FIFO, `<(...)` gibi): tamamı okunur, sınır aşılırsa hata.

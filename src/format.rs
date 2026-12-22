@@ -13,9 +13,11 @@ pub const VERSION_KAOTIK_STEALTH: u16 = 12;
 /// Kaotik'in bilinen tüm dosya etiketleri. Gizli biçimler rastgele başlangıçları bunlardan biriyle
 /// başlarsa yeniden üretilir (olasılık ~2⁻²⁸; dağılıma etkisi ölçülemez), böylece okuyucu hiçbir
 /// zaman bir gizli dosyayı eski bir biçimle karıştırmaz.
-pub const KNOWN_MAGICS: [&[u8; 4]; 20] = [
+pub const KNOWN_MAGICS: [&[u8; 4]; 22] = [
     b"KAOS", b"KAOT", b"KCRT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KPRT", b"KREP", b"KREV",
     b"KSGP", b"KSGS", b"KSHR", b"KSIG", b"KSPW", b"KSTR", b"KTLK", b"KTPM", b"KYBK",
+    // Dead-man zarfı: CLI bu etiketle başlayan girdinin ilk 29 baytını zarf sayıp soyar.
+    b"DMS1", b"DMS2",
 ];
 
 /// `b` bilinen bir Kaotik etiketiyle mi başlıyor?
@@ -24,7 +26,7 @@ pub fn starts_with_known_magic(b: &[u8]) -> bool {
 }
 /// Eski format: KDF byte yok, PBKDF2 kullanılır.
 pub const VERSION_LEGACY: u16 = 2;
-/// Güncel format: Kaotik payload'da KDF byte (Argon2id önerilir).
+/// v3 (eski): Kaotik payload'da KDF byte (Argon2id önerilir).
 pub const VERSION_CURRENT: u16 = 3;
 /// AES chunked streaming (büyük dosyalar).
 pub const VERSION_AES_CHUNKED: u16 = 4;
@@ -55,7 +57,7 @@ pub fn write_header<W: Write>(w: &mut W, version: u16, format_byte: u8) -> Resul
     Ok(())
 }
 
-/// (version, format_byte) döner. Eski dosyalar v2, yeni kaotik/aes v3.
+/// (version, format_byte) döner. Etiketli biçimler içindir (v12 etiketsizdir).
 pub fn read_header<R: Read>(r: &mut R) -> Result<(u16, u8)> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;

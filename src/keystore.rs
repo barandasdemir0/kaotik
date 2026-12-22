@@ -41,7 +41,7 @@ impl KdfParams {
         Self { m_cost_kib: 2 * 1024 * 1024, t_cost: 1, p_cost: 4 }
     }
 
-    /// Mobil/düşük bellekli cihazlar için (64 MiB, 3 geçiş — OWASP alt sınırı).
+    /// Mobil/düşük bellekli cihazlar için (64 MiB, 3 geçiş; OWASP alt sınırının üstünde).
     pub fn moderate() -> Self {
         Self { m_cost_kib: 64 * 1024, t_cost: 3, p_cost: 1 }
     }

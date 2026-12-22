@@ -2,8 +2,10 @@
 
 Bu belge, Kaotik'in **yazdığı** biçimleri başka bir dilde yeniden yazılabilecek kadar ayrıntılı
 anlatır. Kaynak kod (`src/`) bağlayıcıdır; bu belge ile kod çelişirse kod doğrudur ve belge
-düzeltilmelidir. Eski biçimler (kaotik v5/v9/v10/v11, AES v8, seal v1–v3) yalnızca okunur; burada
-kısaca anılır.
+düzeltilmelidir. Kaotik v5/v9/v10/v11 ve seal v1/v2 komut satırından yazılmaz, yalnızca
+okunur. AES v8 (`--mode aes`), seal v3 (`--labeled`), eski Kyber modu ile anahtar, pay ve imza
+dosyalarının (KKEY, KPQS, KSPW, KSGS, KSGP, KSIG, KSHR, KREV, KTPM, KYBK) bayt düzeni burada anlatılmaz;
+ilgili modüllerin başındaki belgelerdedir.
 
 Kurallar: `||` art arda ekleme; `u16/u32/u64 BE` büyük-endian işaretsiz tamsayı; aksi
 belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve tırnaksız yazılır.
@@ -71,7 +73,7 @@ sıra    = META? DATA* SIG? PAD? END            (başka her sıra reddedilir)
 | END | 3 | boş (uzunluk 0) |
 | META | 4 | üst bilgi, ör. `kaotik-dir-v1` (içerik bir klasör arşivi) |
 
-SIG ve META yükleri en çok 65536 bayttır. **İmza** şu 64 baytlık özetin üçlü imzasıdır
+META yükü en çok 65536, SIG yükü en çok 131072 bayttır. **İmza** şu 64 baytlık özetin üçlü imzasıdır
 (Ed25519 + ML-DSA-87 + SLH-DSA; bkz. `src/signfile.rs`):
 
 ```
@@ -212,7 +214,7 @@ kayıt  = XChaCha20-Poly1305(DEK, nonce, AAD, parça) || etiket
 
 Tüm alıcıların kartı v3 ise (HQC-256 açık anahtarı taşır) `seal` v5 yazar; aksi hâlde v4.
 v5 de etiketsizdir ve rastgele bayttan ayırt edilemez. Saldırganın **eliptik eğri** (X25519),
-**kafes** (ML-KEM-1024) ve **hata düzelten kod** (HQC-256, FIPS 207) problemlerinin üçünü birden
+**kafes** (ML-KEM-1024) ve **hata düzelten kod** (HQC-256; NIST seçimi, FIPS 207 olarak planlanıyor) problemlerinin üçünü birden
 kırması gerekir.
 
 ```
@@ -233,6 +235,12 @@ hiçbir stanzayı açamaz.
 2. `(ct_q, ss_q) = HQC-256.Encaps(pk_q)`; `m` (32) ve tuz (16) rastgele.
 3. `ct_q = u(7205) || v(7200) || tuz(16)`. `u` 57637 bittir; son baytının üst 3 biti
    (`0xE0`) **rastgele** doldurulur (çözücü HQC çözmesinden önce sıfırlar).
+   Ayrıca yarı olasılıkla `u`'nun 57637 anlamlı bitinin tümü çevrilir (`u ← u + J`). Gerçek `u`'nun
+   paritesi her zaman açık anahtardaki `s`'ninkine eşittir (ağırlıklar tek); çevirme olmasa bu,
+   kartı bilen herkese dosyayı rastgele bayttan ayırt ettirirdi. Çözücü, dolgu bitlerini sıfırladıktan
+   sonra parite(`u`) ≠ parite(`s`) ise `u`'yu geri çevirir; `ct_q` (ss3 transkripti) çevrilmemiş
+   hâlidir. Bu kuraldan önce yazılmış dosyalarda parite hep tutar, onlar aynen açılır; bu kuraldan
+   sonra yazılan dosyaların yarısını eski sürümler açamaz.
 4. Üç aileli sır (`ct_q'` = dolgu bitleri sıfırlanmış `ct_q`):
 
 ```
@@ -331,10 +339,10 @@ akış    = §5'teki akış; AAD sonu "kaotik seal v4" yerine "kaotik timelock v
 |---|---|
 | §1–§3'ün kendisi: v12 dosyası yalnızca bu belgedeki adımlarla (kütüphanenin çözücüsü olmadan) açılır | `tests/format_spec.rs` |
 | Her biçimden bilinen dosyalar (parola `kX9#vL2qT!m8Rz4$wP7n`, test anahtarları) | `tests/fixtures/`, açıklama `tests/fixtures/README.md`; `scripts/compat_check.sh` hepsini açar |
-| Elligator 2 eşlemesi: RFC 9380 Ek J.7 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |
+| Elligator 2 eşlemesi: RFC 9380 Ek J.4 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |
 | ML-KEM sıkıştırması (FIPS 203), tüm girdiler | `src/stealth.rs` → `compression_matches_fips203_exhaustively` |
 | Kaotik katmanlar: uzunluk → SHA-256(çıktı) | `src/chaotic.rs` → `GOLDEN` |
 | QR: ISO 18004 Ek I RS örneği | `src/qr.rs` → `rs_matches_known_vector` |
 
 **Bilinen etiketler** (etiketsiz dosyanın ilk 4 baytı bunlardan biri olamaz):
-`KAOS KAOT KCRT KDIR KKEY KPQF KPQP KPQS KPRT KREP KREV KSGP KSGS KSHR KSIG KSPW KSTR KTLK KTPM KYBK`.
+`KAOS KAOT KCRT KDIR KKEY KPQF KPQP KPQS KPRT KREP KREV KSGP KSGS KSHR KSIG KSPW KSTR KTLK KTPM KYBK DMS1 DMS2`.

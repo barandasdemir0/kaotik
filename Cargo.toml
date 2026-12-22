@@ -30,6 +30,11 @@ name = "cli_pipe"
 path = "tests/cli_pipe.rs"
 required-features = ["extras"]
 
+[[test]]
+name = "cli_data_loss"
+path = "tests/cli_data_loss.rs"
+required-features = ["extras"]
+
 [features]
 default = ["extras"]
 # Çevre modülleri (arşiv, kart onayı, grup, QR, ratchet, onarım, timelock). Kapalıyken yalnızca

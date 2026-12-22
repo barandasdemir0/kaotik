@@ -1,1 +1,6 @@
 vendor/** -text
+# Bayt bayt karşılaştırılan dosyalar ve kabuk betikleri Windows'ta CRLF'ye çevrilmez.
+vendor_hashes.txt -text
+tests/fixtures/** -text
+tests/vectors/** -text
+*.sh text eol=lf

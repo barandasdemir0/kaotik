@@ -1,6 +1,6 @@
 //! Kaotik kaskad: bağımsız anahtarlı üç katman.
 //!
-//! **v10 (yazılan biçim)**: veri 1 MiB'lık parçalara bölünür; her parça kendi kaotik tuzuyla
+//! **v10–v12** (yazılan biçim: etiketsiz v12): veri 1 MiB'lık parçalara bölünür; her parça kendi kaotik tuzuyla
 //! (dosya tuzu || parça no || son-parça bayrağı) kaotik katmanlardan, sonra XChaCha20-Poly1305 ve
 //! AES-256-GCM'den geçer. Parça no ve son-parça bayrağı her iki AEAD'de AAD'dir (kesme, ekleme,
 //! sıra değiştirme reddedilir). Parçalar bağımsız olduğundan tüm çekirdeklerde aynı anda işlenir;

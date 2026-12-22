@@ -4,7 +4,8 @@
  * Memory: every output is a KaotikBuf allocated by the library.
  * Always release it with kaotik_buf_free() (contents are zeroed first).
  * Return codes: 0 OK, 1 bad argument, 2 crypto/auth failure, 3 internal panic.
- * kaotik_verify / kaotik_verify_password return 1 = valid, 0 = invalid.
+ * kaotik_verify / kaotik_slh_verify / kaotik_verify_password return 1 = valid, 0 = invalid.
+ * kaotik_verify_file is different: it returns a return code (0 = valid file structure).
  */
 #ifndef KAOTIK_H
 #define KAOTIK_H

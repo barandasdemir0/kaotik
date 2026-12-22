@@ -298,7 +298,15 @@ Her başarılı şifrelemeden sonra yerel durum özeti güncellenir; sonraki iş
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
-Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur.
+Çözerken de `--mutating` verilir; doğru tohum, şifreli dosyanın özetiyle geçmişten bulunur:
+
+```bash
+kaotik decrypt --input belge.kaos --output belge.txt --password "mavi-kedi-yagmur-kalem-orman" --mutating
+```
+
+Not: durum çalışma dizininde `.kaotik_mutation_state`, her dosyanın tohumu `.kaotik_mutation_history`
+olarak tutulur. Dosyaları başka bir dizinde ya da makinede çözmek için geçmiş dosyası da gerekir;
+silinirse o dosyalar yalnızca tohum (bir önceki şifreli dosyanın SHA-256 özeti) yeniden bulunursa açılır.
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 
@@ -358,7 +366,7 @@ kaotik verify-sig -i program.zip --pub yayin.sigpub
    bayt bayt aynı olduğunu doğrular, `SHA256SUMS`'u imzalar, imzayı depodaki açık anahtarla doğrular
    ve sürümü yayımlar. İmza anahtarı yoksa yayımlamaz.
 
-Kullanıcı tarafında: `sha256sum -c SHA256SUMS` ve
+Kullanıcı tarafında: `sha256sum -c --ignore-missing SHA256SUMS` ve
 `kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub`. Resmî sürüm anahtarının
 parmak izi `C239-EE61-E3F4-5585-05EE-7EE4-158A-F927`'dir (`kaotik fingerprint keys/release.sigpub`);
 `verify-sig` çıktısındaki imzacı bununla aynı olmalıdır. Herkes
@@ -402,8 +410,8 @@ dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
 ```bash
 kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
 ```
-v3 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
-bellekte (diske düz metin yazmadan) v3'e çevrilir.
+v3, v4 ve v5 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
+bellekte (diske düz metin yazmadan) v4/v5'e çevrilir.
 
 ### Klasör şifreleme
 ```bash
@@ -504,10 +512,11 @@ Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağla
 - **Kabuk tamamlama ve man**: `kaotik completions bash|zsh|fish|powershell|elvish`,
   `kaotik man --dir /usr/local/share/man/man1`.
 - **Eski dosyayı yeni biçime taşımak**: `kaotik migrate -i eski.kao -o yeni.kao --to kaotik`
-  (isteğe bağlı `--new-password`). Argon2id maliyeti (64 MiB) biçimin parçasıdır: etiketsiz
-  dosyada maliyeti saklayacak bir alan yoktur, bu yüzden açan taraf ayrıca hiçbir şey bilmek zorunda
-  kalmaz. Kaba kuvvete karşı asıl koruma parolanın kendisidir; otomatik üretilen parolalar
-  (~100 bit) için Argon2 maliyetini artırmanın pratik bir katkısı yoktur.
+  (klasörler korunur; imzalı dosya `--sign-with <anahtar>` ile yeniden imzalanır, `--strong-kdf` ile
+  yazılmış eski dosyada aynı bayrak verilir; yeni dosya standart profille yazılır; isteğe bağlı
+  `--new-password`). Standart Argon2id maliyeti (64 MiB) biçimin parçasıdır; etiketsiz dosyada
+  maliyeti saklayacak bir alan yoktur, bu yüzden `--strong-kdf` açarken de verilmelidir. Kaba kuvvete
+  karşı asıl koruma parolanın kendisidir.
 
 ## 13. Boyut sınıfları, ana anahtar onayı, biçim belgesi
 

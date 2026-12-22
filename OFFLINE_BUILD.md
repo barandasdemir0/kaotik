@@ -65,7 +65,7 @@ Periyodik kontrol:
 # Linux/macOS: scripts/vendor_hashes.sh --check
 ```
 
-Fark varsa script uyarır; çıktı boşsa vendor değişmemiştir.
+Fark varsa script uyarır ve çıkış kodu 1 olur; `OK: ...` yazarsa vendor değişmemiştir.
 
 ## Adım 5: Rust derleyicisini arşivle
 
@@ -84,7 +84,7 @@ Proje kökünde:
 .\build_offline.ps1
 ```
 
-Bu script `cargo build --release --offline` ve `cargo test --offline` çalıştırır; internet gerekmez.
+Bu script `cargo build --release --offline` ve `cargo test --release --offline` çalıştırır; internet gerekmez.
 
 ## Adım 7: Binary’yi sakla
 

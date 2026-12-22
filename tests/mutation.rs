@@ -80,7 +80,7 @@ fn password_formats_never_accept_modified_files() {
     let plain: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     let mut k = Vec::new();
     encrypt_kaotik(Cursor::new(&plain[..]), &mut k, PW).unwrap();
-    run("kaotik v10", &k, &plain, |c, o| decrypt_kaotik(c, o, PW), n, 1);
+    run("kaotik v12", &k, &plain, |c, o| decrypt_kaotik(c, o, PW), n, 1);
     let mut a = Vec::new();
     encrypt_aes(Cursor::new(&plain[..]), &mut a, PW).unwrap();
     run("aes v8", &a, &plain, |c, o| decrypt_aes(c, o, PW), n, 2);
@@ -101,8 +101,18 @@ fn key_formats_never_accept_modified_files() {
     thread_local!(static K: std::cell::RefCell<Option<kaotik::hybrid::HybridKemSecretKey>> = const { std::cell::RefCell::new(None) });
     K.with(|k| *k.borrow_mut() = Some(kaotik::keyfile::secret_from_bytes(&kaotik::keyfile::secret_to_bytes(&keys[1]), None).unwrap()));
     let dec: Dec = |c, o| K.with(|k| kaotik::keyfile::open(k.borrow().as_ref().unwrap(), c, o));
-    run("seal v1 (wrong key path)", &one, &plain, dec, n / 4, 3);
-    run("seal v2 multi-recipient", &many, &plain, dec, n, 4);
+    run("seal v4 (wrong key)", &one, &plain, dec, n / 4, 3);
+    run("seal v4 multi-recipient", &many, &plain, dec, n, 4);
+    // v5 (HQC): iki alıcının da kartı HQC'li; ikinci alıcı açar.
+    let five: Vec<_> = [8u8, 9].map(|b| kaotik::hybrid::HybridKemSecretKey::from_master_seed(&[b; 32])).into();
+    let pks: Vec<_> = five.iter().map(|k| k.public_key()).collect();
+    let mut v5 = Vec::new();
+    kaotik::keyfile::seal_to_many(&pks, &plain[..], &mut v5).unwrap();
+    let mut back = Vec::new();
+    let info = kaotik::keyfile::open_full(&five[1], &v5[..], &mut back).unwrap();
+    assert_eq!((info.version, back == plain), (kaotik::keyfile::VERSION_V5, true));
+    thread_local!(static K5: kaotik::hybrid::HybridKemSecretKey = kaotik::hybrid::HybridKemSecretKey::from_master_seed(&[9; 32]));
+    run("seal v5 multi-recipient", &v5, &plain, |c, o| K5.with(|k| kaotik::keyfile::open(k, c, o)), n / 4, 6);
 }
 
 #[test]

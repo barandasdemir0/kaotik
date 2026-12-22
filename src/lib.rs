@@ -93,7 +93,7 @@ use zeroize::Zeroizing;
 const AES_CHUNK_SIZE: usize = 64 * 1024;
 /// Chunk boyutu üst sınırı; bozuk/zararlı dosyada bellek taşması önlenir.
 const MAX_AES_CHUNK_SIZE: usize = 16 * 1024 * 1024;
-/// Kaotik mod maksimum plaintext boyutu (256 MiB). Daha büyük dosyalar için AES modu kullanın.
+/// Tek blokluk eski kaotik biçimlerin (v2–v9) en büyük düz metni (256 MiB); v10+ sınırsızdır.
 const MAX_KAOTIK_SIZE: usize = 256 * 1024 * 1024;
 /// Kaotik boyut gizleme için dolgu hedef bloğu.
 const KAOTIK_PAD_BLOCK: usize = 256;
@@ -157,7 +157,7 @@ fn remove_random_padding(padded: &[u8]) -> Result<Vec<u8>> {
     Ok(payload[..real_len].to_vec())
 }
 
-/// Kaotik mod (v11): her 1 MiB'lık parça 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM'den
+/// Kaotik mod (v12): her 1 MiB'lık parça 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM'den
 /// geçer; üç katmanın anahtarı tek Argon2id sonucundan HKDF ile **bağımsız** türetilir (bkz.
 /// `cascade`). Akışlıdır (sabit bellek, boyut sınırı yok) ve parçalar tüm çekirdeklerde işlenir.
 /// Düz metin PADMÉ ile dolgulanır (boyut gizleme; bkz. [`frame`]).
@@ -178,8 +178,8 @@ pub fn encrypt_kaotik_with<R: Read, W: Write>(
 
 /// [`encrypt_kaotik_with`], **güçlü** Argon2id profiliyle: 2 GiB bellek, t = 1, p = 4 (RFC 9106
 /// §4 birinci öneri). Her parola tahmini standart profilin (64 MiB) 32 katı bellek ister. Dosya
-/// düzeni v12 ile aynıdır ve profil dosyada yazmaz: dışarıdan ayırt edilemez; çözücü önce standart,
-/// sonra güçlü profili dener. Bellek yetmezse hata döner.
+/// düzeni v12 ile aynıdır ve profil dosyada yazmaz: dışarıdan ayırt edilemez. Çözen taraf profili
+/// bilmelidir ([`decrypt_kaotik_seekable_strong`]). Bellek yetmezse hata döner.
 pub fn encrypt_kaotik_strong<R: Read, W: Write>(
     reader: R,
     writer: W,
@@ -190,7 +190,7 @@ pub fn encrypt_kaotik_strong<R: Read, W: Write>(
     cascade::encrypt_stream(reader, writer, password, Some(opts), cascade::Layout::StealthStrong)
 }
 
-/// Eski etiketli v11 biçiminde yazar (yalnızca uyumluluk testleri ve `--labeled` için).
+/// Eski etiketli v11 biçiminde yazar (yalnızca uyumluluk testleri için).
 pub fn encrypt_kaotik_labeled<R: Read, W: Write>(
     reader: R,
     writer: W,
@@ -206,7 +206,7 @@ pub fn decrypt_kaotik<R: Read, W: Write>(reader: R, writer: W, password: &str) -
     decrypt_kaotik_full(reader, writer, password).map(|_| ())
 }
 
-/// Kaotik mod dosyasını çözer; v11'de çerçeve bilgisini (imza doğrulanmış, üst bilgi) döndürür.
+/// Kaotik mod dosyasını çözer; v11 ve v12'de çerçeve bilgisini (imza doğrulanmış, üst bilgi) döndürür.
 pub fn decrypt_kaotik_full<R: Read, W: Write>(
     reader: R,
     writer: W,
@@ -399,13 +399,12 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
-/// `reserve`: her yarının en küçük içerik boyu (bkz. gövde).
-///
 /// **İnkâr edilebilir** kaotik dosya: `görünen || gizli`, iki yarı tam eşit boyda ve ikisi de
 /// rastgele bayttan ayırt edilemez. `hidden` verilmezse ikinci yarı rastgele baytlarla doldurulur:
 /// bu yüzden ikinci yarının varlığı gizli içerik olduğunu **kanıtlamaz** — "inkâr edilebilir
 /// modu gizli içerik olmadan kullandım" her zaman geçerli bir açıklamadır. Görünen parola yalnızca
 /// görünen içeriği açar; gizli parola gizliyi. Her ikisi de normal `decrypt` ile açılır.
+/// `reserve`: her yarının en küçük içerik boyu (bkz. gövde).
 pub fn encrypt_deniable<R1: Read, R2: Read, W: Write>(
     visible: R1,
     visible_len: u64,
@@ -682,7 +681,7 @@ fn decrypt_aes_v8<R: Read, W: Write>(
     }
 }
 
-/// AES modu dosyasını çözer. v4 (chunked) ve v3 (tek blok) format desteklenir.
+/// AES modu dosyasını çözer. v8 (güncel), v4 (chunked) ve v3 (tek blok) desteklenir.
 pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
     let start = Instant::now();
     let result = (|| {
@@ -716,7 +715,7 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
                 let mut ct = vec![0u8; len];
                 reader.read_exact(&mut ct)?;
                 let nonce = crypto::nonce_for_chunk(&base_nonce, chunk_index);
-                let pt = crypto::aes_gcm_decrypt(&key, &nonce, &ct)?;
+                let pt = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ct)?);
                 writer.write_all(&pt)?;
                 chunk_index = chunk_index.saturating_add(1);
                 if chunk_index == u32::MAX {

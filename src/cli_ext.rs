@@ -9,7 +9,7 @@ use hmac::{Hmac, Mac};
 use kaotik::{crypto, decrypt_kaotik};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +28,8 @@ const QCAN_MAGIC_V2: &[u8; 4] = b"QCN2";
 const STEGO_LEN_BYTES: usize = 8;
 const STEGO_SALT_LEN: usize = 16;
 const MUTATION_STATE_FILE: &str = ".kaotik_mutation_state";
+/// Kayıtlar: `SHA-256(şifreli çıktı) || şifrelemede kullanılan tohum` (tohumsuz ilk dosyada sıfır).
+const MUTATION_HISTORY_FILE: &str = ".kaotik_mutation_history";
 
 /// Paroladan (Argon2id, dosyaya özgü tuz) amaç-ayrık 32 baytlık anahtar.
 fn wrap_key(password: &str, salt: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -112,12 +114,58 @@ pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
     Some(out)
 }
 
-pub fn update_mutation_seed(base_dir: &Path, output_path: &str) -> Result<(), String> {
-    let bytes = fs::read(output_path).map_err(|e| e.to_string())?;
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    let digest = h.finalize();
+/// `--mutating` ile üretilmiş bir dosyanın tohumu: geçmişte dosyanın özetiyle aranır. Kayıt yoksa
+/// (geçmiş tutulmadan önce yazılmış dosya) güncel durum tohumu kullanılır.
+pub fn mutation_seed_for<R: Read>(base_dir: &Path, ciphertext: R) -> Result<Option<[u8; 32]>, String> {
+    let digest = sha256_reader(ciphertext)?;
+    let history = match fs::read(base_dir.join(MUTATION_HISTORY_FILE)) {
+        Ok(h) => h,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    for rec in history.as_chunks::<64>().0 {
+        if rec[..32] == digest {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&rec[32..]);
+            return Ok((seed != [0u8; 32]).then_some(seed));
+        }
+    }
+    Ok(read_mutation_seed(base_dir))
+}
+
+/// Çıktıyı kullanılan tohumla geçmişe ekler; tohum böylece durum ilerledikten sonra da bulunur.
+/// Döndürdüğü özet, sonraki şifrelemenin tohumudur (bkz. [`update_mutation_seed`]).
+pub fn record_mutation<R: Read>(base_dir: &Path, ciphertext: R, seed: Option<&[u8; 32]>) -> Result<[u8; 32], String> {
+    let digest = sha256_reader(ciphertext)?;
+    let mut rec = [0u8; 64];
+    rec[..32].copy_from_slice(&digest);
+    if let Some(s) = seed {
+        rec[32..].copy_from_slice(s);
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base_dir.join(MUTATION_HISTORY_FILE))
+        .map_err(|e| e.to_string())?;
+    f.write_all(&rec).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+    Ok(digest)
+}
+
+pub fn update_mutation_seed(base_dir: &Path, digest: &[u8; 32]) -> Result<(), String> {
     fs::write(base_dir.join(MUTATION_STATE_FILE), digest).map_err(|e| e.to_string())
+}
+
+fn sha256_reader<R: Read>(mut r: R) -> Result<[u8; 32], String> {
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(h.finalize().into()),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 pub fn generate_honey_decoy(ciphertext: &[u8], password: &str, mode: &str) -> Vec<u8> {

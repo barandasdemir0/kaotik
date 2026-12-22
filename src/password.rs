@@ -47,6 +47,14 @@ static SEQUENCES: &[&str] = &[
     "qwertzuiop",
     "azertyuiop",
     "1qaz2wsx3edc4rfv5tgb",
+    "1q2w3e4r5t6y7u8i9o0p",
+    // Türkçe Q ve F klavye satırları
+    "qwertyuıopğü",
+    "asdfghjklşi",
+    "zxcvbnmöç",
+    "fgğıodrnhpqw",
+    "uieaütkmlyşx",
+    "jövcçzsb",
     "!@#$%^&*()_+",
 ];
 
@@ -148,6 +156,13 @@ fn match_repeat(chars: &[char], i: usize) -> usize {
     }
 }
 
+/// `i`'den başlayan ve `i`'den önce de geçen en uzun dizgenin uzunluğu.
+fn longest_earlier_copy(s: &[char], i: usize) -> Option<usize> {
+    (0..i)
+        .map(|j| (0..s.len() - i).take_while(|&k| j + k < i && s[j + k] == s[i + k]).count())
+        .max()
+}
+
 /// Parolanın tahmini gücü (bit). Kalıplar ucuz, rastgele karakterler pahalı sayılır.
 pub fn estimate_bits(password: &str) -> f64 {
     let raw: Vec<char> = password.chars().collect();
@@ -191,6 +206,12 @@ pub fn estimate_bits(password: &str) -> f64 {
             } else {
                 (1, char_pool_bits(raw[i]))
             }
+        };
+        // Daha önce geçen ≥3 karakterlik dizgenin tekrarı neredeyse bedavadır ("x7Qkx7Qk1"): en uzun
+        // eşleşme tek parça sayılır (LZ77 gibi), kalıp olarak tanınmasa da.
+        let (len, cost) = match longest_earlier_copy(&lower, i) {
+            Some(l) if l >= 3 && l > len => (l, 2.0),
+            _ => (len, cost),
         };
         // Aynı parçayı ikinci kez kullanmak neredeyse bedavadır ("Kedi123Kedi123").
         let token: Vec<char> = lower[i..i + len].to_vec();
@@ -254,6 +275,11 @@ mod tests {
             "Fenerbahce2026Fenerbahce2026",
             "Istanbul34Ankara06!",
             "password123password123",
+            // Denetimde ≥ 64 bit alan kalıplar: klavye zikzakı, Türkçe Q satırları, blok tekrarı + ek.
+            "1q2w3e4r5t6y7u8i9o0p",
+            "qwertyuıopğüasdfghjklşi",
+            "ğüşiöçğüşiöçğüşiöç1",
+            "x7Qk#x7Qk#x7Qk#x7Qk#9",
         ] {
             assert!(validate_password(p).is_err(), "{p} ~{:.0} bits", estimate_bits(p));
         }

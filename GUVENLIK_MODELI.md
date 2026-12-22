@@ -24,7 +24,7 @@ Ulaşılabilecek en iyi hedef şudur:
 |-------|-------|-----------|--------------------|
 | `hybrid` | Simetrik `seal`/`open` | XChaCha20-Poly1305, 256-bit | Grover sonrası ~128 bit |
 | `hybrid` | Anahtar anlaşması, `seal_to` | X25519 **+** ML-KEM-1024 (FIPS 203), X-Wing tarzı birleştirici | Eğri **ve** kafes |
-| CLI `seal` v5 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (FIPS 207) | Eğri, kafes **ve** kod |
+| CLI `seal` v5 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (NIST seçimi, FIPS 207 olarak planlanıyor) | Eğri, kafes **ve** kod |
 | `hybrid` | İmza | Ed25519 **+** ML-DSA-87 (FIPS 204); ikisi de doğrulanmalı | Eğri **ve** kafes |
 | `hashsig` | Kök kimlik imzası | SLH-DSA-SHAKE-256s (FIPS 205) | Yalnızca hash (en muhafazakâr) |
 | `ratchet` | Birebir sohbet | KEM tabanlı Double Ratchet + **başlık şifreleme** + imzalı ön anahtar + karşılıklı kimlik doğrulama | İleri gizlilik + ele geçirme sonrası iyileşme |
@@ -67,10 +67,10 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
   Daha iyisi: `ratchet::Session` — her mesaj ayrı anahtar, her turda yeni KEM anahtarı.
   Oturum durumu `export(cihaz_anahtarı)` ile şifreli saklanır; cihaz anahtarı `keystore::os::device_key`.
   Kullanıcılar birbirinin kimlik anahtarını bir kez yüz yüze/QR ile doğrulamalıdır (MITM'e karşı tek gerçek önlem).
-  Not: KEM tabanlı (şifreli) başlık her mesajda ~3,3 KiB ek yük getirir (kuantum güvenliğinin bedeli).
+  Not: KEM tabanlı (şifreli) başlık her mesajda ~3,2 KiB ek yük getirir (kuantum güvenliğinin bedeli).
 - **Grup sohbeti:** Her üye `group::GroupSender` oluşturur, `distribution()` çıktısını her üyeye birebir
   `ratchet::Session` ile gönderir; mesajlar bir kez şifrelenip herkese yayınlanır. Üye çıkınca herkes yeni
-  `GroupSender` üretip dağıtır. Grup mesajı başına ~4,7 KiB hibrit imza vardır.
+  `GroupSender` üretip dağıtır. Grup mesajı başına ~4,6 KiB hibrit imza vardır.
 - **Giriş parolaları:** Sunucuda yalnızca `hash_password` çıktısı; `verify_password` ile kontrol.
 - **Parola kasası / gizli notlar:** Ana parola → Argon2id → kasa anahtarı; kayıtlar `seal` ile.
 - **Dosya:** `seal_to` (alıcı açık anahtarıyla) veya mevcut CLI modları.
@@ -210,7 +210,7 @@ uzun ve rastgele seçin (`kaotik check-password`) ve onu bir YubiKey ile birleş
 
 Yeni anahtarların kartı (v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
 **ML-KEM-1024** (modül kafesleri, FIPS 203) ve **HQC-256** (yarı-döngüsel hata düzelten kodlar,
-FIPS 207). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
+NIST seçimi, FIPS 207 olarak planlanıyor). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
 gelecekte kafes problemlerini çözen bir kuantum algoritması ya da yapay zekâ destekli bir
 kriptanaliz bulsa bile, birbirinden tamamen farklı **kod tabanlı** problemi de çözmesi gerekir.
 Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
@@ -226,7 +226,7 @@ Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
 | `.krep`, `.ktl`, imza, anahtar dosyaları | etiketli (bilinçli: biçimleri gereği açık bilgi taşırlar) |
 
 Testler: ki-kare (bayt dağılımı), Elligator temsilcilerinin ve Kemeleon kodlamasının bit dağılımı,
-ve 16 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
+ve 22 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
 Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantısı, dosyanın ne zaman ve
 nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
 anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
