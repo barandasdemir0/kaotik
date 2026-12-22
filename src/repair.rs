@@ -697,4 +697,74 @@ mod tests {
         both[t - 1] ^= 1;
         assert!(!works(&both));
     }
+
+    #[test]
+    fn check_counts_parity_damage_and_group_limits() {
+        let d = data(4096 * 6);
+        let sc = make(&d, 34);
+        let lay = Layout::new(d.len() as u64, 34).unwrap();
+        assert_eq!((lay.k, lay.m, lay.g, lay.s), (6, 3, 1, 4096), "{lay:?}");
+        let hl = lay.header_len();
+        let rep = check(Cursor::new(&d), Cursor::new(&sc)).unwrap();
+        assert_eq!((rep.shards, rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (6, 0, 0, 0));
+        assert!(rep.intact && !rep.size_mismatch);
+        // Tam boyda ama içeriği bozuk eşlik parçası sayılır.
+        let mut sc1 = sc.clone();
+        sc1[hl + 4096 + 9] ^= 1;
+        let rep = check(Cursor::new(&d), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (0, 1, 0), "{rep:?}");
+        assert!(rep.intact);
+        // 2 kayıp, 2 sağlam eşlik: sınırda, onarılabilir.
+        let mut bad = d.clone();
+        bad[0] ^= 1;
+        bad[3 * 4096] ^= 1;
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (2, 1, 0), "{rep:?}");
+        let mut out = Vec::new();
+        assert_eq!(repair(Cursor::new(&bad), Cursor::new(&sc1), &mut out).unwrap(), 2);
+        assert_eq!(out, d);
+        // 3 kayıp, 2 sağlam eşlik: onarılamaz.
+        bad[5 * 4096] ^= 1;
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (3, 1, 1), "{rep:?}");
+        // Boy uyuşmazlığı iki yönde de bildirilir.
+        for f in [&d[..d.len() - 1], &[&d[..], &[0][..]].concat()[..]] {
+            let rep = check(Cursor::new(f), Cursor::new(&sc)).unwrap();
+            assert!(rep.size_mismatch && !rep.intact, "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn check_reads_the_parity_of_each_group() {
+        let d = data(3_000_000);
+        let sc = make(&d, 5);
+        let lay = Layout::new(d.len() as u64, 5).unwrap();
+        assert_eq!((lay.g, lay.m), (4, 10));
+        let mut sc1 = sc.clone();
+        let p = 2 * lay.m + 3;
+        sc1[lay.header_len() + p * lay.s] ^= 1;
+        let rep = check(Cursor::new(&d), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_parity, rep.unrepairable_groups), (1, 0), "{rep:?}");
+        // Grup 2'de m kayıp: bozuk eşlikle onarılamaz; diğer gruplar etkilenmez.
+        let members: Vec<usize> = lay.members(2).take(lay.m).collect();
+        let mut bad = d.clone();
+        for &t in &members {
+            bad[t * lay.s] ^= 1;
+        }
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.unrepairable_groups), (lay.m, 1), "{rep:?}");
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc)).unwrap();
+        assert_eq!(rep.unrepairable_groups, 0, "{rep:?}");
+    }
+
+    #[test]
+    fn repair_ignores_bytes_appended_after_the_file() {
+        let d = data(4096 * 5 + 100);
+        let sc = make(&d, 34);
+        let mut bad = [&d[..], &[0xee; 5000][..]].concat();
+        bad[7] ^= 1;
+        let mut out = Vec::new();
+        repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap();
+        assert_eq!(out, d);
+    }
 }
