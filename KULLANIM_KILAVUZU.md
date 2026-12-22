@@ -298,7 +298,14 @@ Her başarılı şifrelemeden sonra yerel durum özeti güncellenir; sonraki iş
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
-Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur.
+Çözerken de `--mutating` verilir:
+
+```bash
+kaotik decrypt --input belge.kaos --output belge.txt --password "mavi-kedi-yagmur-kalem-orman" --mutating
+```
+
+Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur ve bu modla üretilen dosyaların
+özet geçmişini içerir. Dosyalar aynı dizinden, bu durum dosyasıyla birlikte çözülür.
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 

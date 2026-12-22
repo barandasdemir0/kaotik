@@ -100,24 +100,40 @@ pub fn derive_context_password(
     format!("{}|CTX:{}A1!", password, &hex[..16])
 }
 
-/// Not: tohum, önceki şifreli çıktının SHA-256 özetidir (gizli değildir); ek güvenlik sağlamaz.
-pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
-    let path = base_dir.join(MUTATION_STATE_FILE);
-    let data = fs::read(path).ok()?;
-    if data.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&data);
-    Some(out)
+/// Durum dosyası: `--mutating` ile üretilen şifreli çıktıların SHA-256 özetleri, eskiden yeniye.
+/// Her dosyanın tohumu bir önceki çıktının özetidir (gizli değildir; ek güvenlik sağlamaz).
+fn mutation_history(base_dir: &Path) -> Vec<[u8; 32]> {
+    let data = fs::read(base_dir.join(MUTATION_STATE_FILE)).unwrap_or_default();
+    let (hashes, rest) = data.as_chunks::<32>();
+    if rest.is_empty() { hashes.to_vec() } else { Vec::new() }
 }
 
-pub fn update_mutation_seed(base_dir: &Path, output_path: &str) -> Result<(), String> {
-    let bytes = fs::read(output_path).map_err(|e| e.to_string())?;
+/// Sıradaki şifrelemenin tohumu.
+pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
+    mutation_history(base_dir).pop()
+}
+
+/// Özeti verilen şifreli dosyanın üretildiği tohum: geçmişte ondan önce gelen kayıt. Dosya
+/// geçmişte yoksa (ör. elle geri yüklenmiş eski durum dosyası) son kayıt.
+pub fn mutation_seed_for(base_dir: &Path, file_hash: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut history = mutation_history(base_dir);
+    if let Some(i) = history.iter().rposition(|h| h == file_hash) {
+        history.truncate(i);
+    }
+    history.pop()
+}
+
+pub fn record_mutation(base_dir: &Path, file_hash: &[u8; 32]) -> std::io::Result<()> {
+    let mut history = mutation_history(base_dir);
+    history.push(*file_hash);
+    fs::write(base_dir.join(MUTATION_STATE_FILE), history.concat())
+}
+
+/// Şifreli çıktının geçmişte tutulan özeti.
+pub fn file_hash<R: std::io::Read>(mut r: R) -> std::io::Result<[u8; 32]> {
     let mut h = Sha256::new();
-    h.update(&bytes);
-    let digest = h.finalize();
-    fs::write(base_dir.join(MUTATION_STATE_FILE), digest).map_err(|e| e.to_string())
+    std::io::copy(&mut r, &mut h)?;
+    Ok(h.finalize().into())
 }
 
 pub fn generate_honey_decoy(ciphertext: &[u8], password: &str, mode: &str) -> Vec<u8> {

@@ -71,7 +71,7 @@ sıra    = META? DATA* SIG? PAD? END            (başka her sıra reddedilir)
 | END | 3 | boş (uzunluk 0) |
 | META | 4 | üst bilgi, ör. `kaotik-dir-v1` (içerik bir klasör arşivi) |
 
-SIG ve META yükleri en çok 65536 bayttır. **İmza** şu 64 baytlık özetin üçlü imzasıdır
+SIG ve META yükleri en çok 131072 bayttır (imza bağlamı 1024 alıcıya kadar sığar). **İmza** şu 64 baytlık özetin üçlü imzasıdır
 (Ed25519 + ML-DSA-87 + SLH-DSA; bkz. `src/signfile.rs`):
 
 ```
