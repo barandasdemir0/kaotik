@@ -206,15 +206,7 @@ impl<'a, R: Read> FrameReader<'a, R> {
                 }
                 Stage::Data => {
                     self.buf.resize(FRAME_HDR + DATA_FRAME, 0);
-                    let mut n = 0;
-                    while n < DATA_FRAME {
-                        match self.inner.read(&mut self.buf[FRAME_HDR + n..]) {
-                            Ok(0) => break,
-                            Ok(k) => n += k,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    let n = crate::format::fill(&mut self.inner, &mut self.buf[FRAME_HDR..])?;
                     if n == 0 {
                         self.buf.clear();
                         self.stage = Stage::Sig;

@@ -8,6 +8,7 @@
 //! yazılmış olabilir → çağıran, `Ok` dönmeden çıktıyı kesin kabul etmemelidir.
 use crate::crypto::random_bytes;
 use crate::error::{Error, Result};
+use crate::format::fill;
 use crate::hybrid::{self, HybridKemPublicKey, HybridKemSecretKey, KEM_CIPHERTEXT_LEN};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -30,18 +31,6 @@ fn nonce(prefix: &[u8; PREFIX_LEN], counter: u32, last: bool) -> XNonce {
 
 fn header_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Vec<u8> {
     [&MAGIC[..], &[VERSION], prefix, aad].concat()
-}
-
-/// Okuyucunun tamamını tampon dolana kadar okur (kısa okuma toleranslı).
-fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
 }
 
 /// Bir parça: tampon (düz metin + etiket yeri), uzunluk, sayaç, son-parça bayrağı.
@@ -292,6 +281,33 @@ pub fn open_stream_from<R: Read, W: Write>(sk: &HybridKemSecretKey, aad: &[u8], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sinyalle kesilen (`Interrupted`) ve bayt bayt gelen okumalar akışı bozmaz.
+    #[test]
+    fn interrupted_and_short_reads_are_tolerated() {
+        struct Choppy<'a>(&'a [u8], bool);
+        impl Read for Choppy<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(777);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let (key, data) = ([9u8; 32], vec![5u8; CHUNK_SIZE + 10]);
+        let (mut ct, mut pt) = (Vec::new(), Vec::new());
+        seal_stream(&key, b"f", Choppy(&data, false), &mut ct).unwrap();
+        open_stream(&key, b"f", Choppy(&ct, false), &mut pt).unwrap();
+        assert_eq!(pt, data);
+
+        let sk = crate::hybrid::HybridKemSecretKey::from_master_seed(&[1; 32]);
+        let (mut ct, mut pt) = (Vec::new(), Vec::new());
+        crate::keyfile::seal(&sk.public_key(), Choppy(&data, false), &mut ct).unwrap();
+        crate::keyfile::open(&sk, Choppy(&ct, false), &mut pt).unwrap();
+        assert_eq!(pt, data);
+    }
 
     fn roundtrip(len: usize) {
         let key = hybrid::generate_key().unwrap();

@@ -24,6 +24,7 @@
 use crate::chaotic;
 use crate::crypto::{self, KEY_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
 use crate::error::{Error, Result};
+use crate::format::fill;
 use crate::format;
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
@@ -413,20 +414,6 @@ fn add_padding(c: &mut KChunk) -> Result<()> {
     c.buf[c.len + pad..target].copy_from_slice(&(pad as u32).to_le_bytes());
     c.len = target;
     Ok(())
-}
-
-/// `buf` dolana ya da EOF'a kadar okur.
-fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
 }
 
 /// Kayıt uzunluğu sınırları (sürüme göre).

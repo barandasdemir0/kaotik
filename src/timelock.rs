@@ -17,7 +17,7 @@
 use crate::crypto::random_bytes;
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KTLK";
 const VERSION: u8 = 1;
@@ -218,7 +218,7 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
     if SMALL_PRIMES.iter().any(|&p| rem_small(n, p) == 0) {
         return Ok(false);
     }
-    let mut d = n.to_vec();
+    let mut d = Zeroizing::new(n.to_vec()); // asal adayı gizli
     d[0] -= 1; // n tek
     let nm1 = d.clone();
     let mut s = 0;
@@ -327,17 +327,16 @@ pub fn lock<R: Read, W: Write>(t: u64, r: R, mut w: W) -> Result<()> {
         pm1[0] -= 1;
         let mut qm1 = Zeroizing::new(q.to_vec());
         qm1[0] -= 1;
-        let mut phi = Zeroizing::new(mul(&pm1, &qm1));
+        let phi = Zeroizing::new(mul(&pm1, &qm1));
         let mut e = Zeroizing::new(vec![1u64]);
         let two = [2u64];
         for i in (0..64 - t.leading_zeros()).rev() {
-            *e = mulmod(&e, &e, &phi);
+            e = Zeroizing::new(mulmod(&e, &e, &phi));
             if (t >> i) & 1 == 1 {
-                *e = mulmod(&e, &two, &phi);
+                e = Zeroizing::new(mulmod(&e, &two, &phi));
             }
         }
         let b = Mont::new(&n).pow(&[2], &e);
-        phi.zeroize();
         break (n, b);
     };
     let n_be = to_be(&n, N_LIMBS * 8);

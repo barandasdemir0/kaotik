@@ -151,6 +151,18 @@ fn migrate_keeps_folders() {
 }
 
 #[test]
+fn repair_fix_reports_removed_trailing_bytes() {
+    let d = Dir::new("trailing");
+    d.write("a", "veri");
+    d.ok(&["repair-create", "-i", "a"]);
+    let fix = || String::from_utf8(d.run(&["repair-fix", "-i", "a"]).stderr).unwrap();
+    assert!(fix().contains("was intact"));
+    d.write("a", "veri+++");
+    assert!(fix().contains("Removed 3 extra byte(s)"));
+    assert_eq!(d.read("a"), "veri");
+}
+
+#[test]
 fn invalid_repair_options_leave_no_output() {
     let d = Dir::new("repair");
     d.write("a", "x");

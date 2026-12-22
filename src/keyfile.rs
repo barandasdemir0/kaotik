@@ -959,13 +959,7 @@ pub fn open_with<R: Read, W: Write>(
     w: W,
 ) -> Result<OpenInfo> {
     let mut head = [0u8; 5];
-    let mut got = 0;
-    while got < 5 {
-        match r.read(&mut head[got..])? {
-            0 => break,
-            k => got += k,
-        }
-    }
+    let got = crate::format::fill(&mut r, &mut head)?;
     let legacy = got == 5 && &head[..4] == FILE_MAGIC && (VERSION..=VERSION_V3).contains(&head[4]);
     let r = std::io::Cursor::new(head[..got].to_vec()).chain(r);
     if !legacy {

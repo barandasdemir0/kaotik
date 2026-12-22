@@ -17,6 +17,7 @@
 //! metnin doğrusal birleşimleridir). Bu yüzden buradaki tablo tabanlı GF(2⁸) aritmetiği zamanlama
 //! açısından sorun değildir.
 use crate::error::{Error, Result};
+use crate::format::fill;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -146,19 +147,6 @@ fn shard_hash(kind: u8, index: u64, data: &[u8]) -> [u8; HASH] {
     h.finalize()[..HASH].try_into().expect("16")
 }
 
-fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
-}
-
 /// `r`'nin (uzunluğu `len`) onarım verisini `w`'ye yazar. `percent`: eşlik / veri oranı.
 pub fn create<R: Read, W: Write>(mut r: R, len: u64, percent: u8, mut w: W) -> Result<()> {
     let lay = Layout::new(len, percent)?;
@@ -215,22 +203,11 @@ struct Sidecar {
 }
 
 fn parse_header(b: &[u8]) -> Option<Sidecar> {
-    if b.len() < FIXED + 32 || &b[..4] != MAGIC || b[4] != VERSION {
+    if b.len() < FIXED + 32 {
         return None;
     }
-    let len = u64::from_be_bytes(b[5..13].try_into().ok()?);
-    let s = u32::from_be_bytes(b[13..17].try_into().ok()?) as usize;
-    let k = u16::from_be_bytes(b[17..19].try_into().ok()?) as usize;
-    let m = u16::from_be_bytes(b[19..21].try_into().ok()?) as usize;
-    let g = u32::from_be_bytes(b[21..25].try_into().ok()?) as usize;
-    if s == 0 || s > 1 << 20 || g == 0 || m == 0 || k == 0 || k + m > 255 {
-        return None;
-    }
-    let lay = Layout { len, s, k, m, g };
-    let n = lay.shards();
-    if n.div_ceil(g) > k || n > (u32::MAX as usize) {
-        return None;
-    }
+    let lay = parse_layout(b)?;
+    let (n, g, m) = (lay.shards(), lay.g, lay.m);
     let hl = lay.header_len();
     if b.len() < hl {
         return None;
@@ -298,7 +275,12 @@ fn parse_layout(h: &[u8]) -> Option<Layout> {
         m: u16::from_be_bytes(h[19..21].try_into().ok()?) as usize,
         g: u32::from_be_bytes(h[21..25].try_into().ok()?) as usize,
     };
-    (lay.s > 0 && lay.s <= 1 << 20 && lay.g > 0 && lay.m > 0 && lay.k + lay.m <= 255).then_some(lay)
+    if !(1..=1 << 20).contains(&lay.s) || lay.g == 0 || lay.m == 0 || lay.k + lay.m > 255 {
+        return None;
+    }
+    // Gruplar tüm parçaları taşımalı; parça sayısı sınırı `header_len` hesabını taşmaktan korur.
+    let n = lay.len.div_ceil(lay.s as u64).max(1);
+    (n <= u32::MAX as u64 && n.div_ceil(lay.g as u64) <= lay.k as u64).then_some(lay)
 }
 
 /// Baştaki kopya bozuksa: sondaki kopyanın sabit alanlarını, olası her başlık uzunluğunu
@@ -545,28 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn fill_retries_interrupts_and_reports_errors() {
-        struct R(u8, std::io::ErrorKind);
-        impl Read for R {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.0 += 1;
-                match self.0 {
-                    1 => Err(self.1.into()),
-                    2 => {
-                        buf[..3].copy_from_slice(b"abc");
-                        Ok(3)
-                    }
-                    _ => Ok(0),
-                }
-            }
-        }
-        let mut buf = [0u8; 8];
-        assert_eq!(fill(&mut R(0, std::io::ErrorKind::Interrupted), &mut buf).unwrap(), 3);
-        assert_eq!(&buf[..3], b"abc");
-        assert!(fill(&mut R(0, std::io::ErrorKind::Other), &mut buf).is_err());
-    }
-
-    #[test]
     fn intact_file_checks_clean() {
         for n in [0, 1, 4095, 4096, 100_000, 3_000_000] {
             let d = data(n);
@@ -662,6 +622,16 @@ mod tests {
         assert!(lay(&forge(VERSION, 10_000, 4096, 3, 0, 1)).is_none());
         assert!(lay(&forge(VERSION, 10_000, 4096, 200, 56, 1)).is_none());
         assert!(lay(&forge(VERSION, 10_000, 4096, 1, 255, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 0, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 2, 1, 1)).is_none()); // 3 parça, 2 kişilik tek grup
+        // Parça sayısı üst sınırı: dev uzunluk başlık boyu hesabını taşıramaz.
+        let mut big = forge(VERSION, 1, 1, 200, 1, u32::MAX);
+        big[5..13].copy_from_slice(&(u32::MAX as u64).to_be_bytes());
+        assert!(lay(&big).is_some());
+        for len in [1 << 32, u64::MAX] {
+            big[5..13].copy_from_slice(&len.to_be_bytes());
+            assert!(lay(&big).is_none(), "len {len}");
+        }
     }
 
     #[test]

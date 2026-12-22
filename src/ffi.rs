@@ -119,8 +119,8 @@ pub unsafe extern "C" fn kaotik_generate_key(out: *mut KaotikBuf) -> i32 {
     })
 }
 
-unsafe fn key32(p: *const u8, len: usize) -> Option<[u8; 32]> {
-    input(p, len)?.try_into().ok().filter(|_| len == 32)
+unsafe fn key32(p: *const u8, len: usize) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    input(p, len)?.try_into().ok().map(zeroize::Zeroizing::new)
 }
 
 /// XChaCha20-Poly1305 ile şifreler (anahtar tam 32 bayt).
@@ -135,9 +135,8 @@ pub unsafe extern "C" fn kaotik_seal(
         if !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let mut k = arg!(key32(key, key_len));
+        let k = arg!(key32(key, key_len));
         let r = hybrid::seal(&k, arg!(input(msg, msg_len)), arg!(input(aad, aad_len)));
-        crate::crypto::secure_zero(&mut k);
         emit(out, crypto!(r));
         KAOTIK_OK
     })
@@ -154,9 +153,8 @@ pub unsafe extern "C" fn kaotik_open(
         if !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let mut k = arg!(key32(key, key_len));
+        let k = arg!(key32(key, key_len));
         let r = hybrid::open(&k, arg!(input(sealed, sealed_len)), arg!(input(aad, aad_len)));
-        crate::crypto::secure_zero(&mut k);
         emit(out, crypto!(r).to_vec());
         KAOTIK_OK
     })
@@ -554,7 +552,7 @@ pub unsafe extern "C" fn kaotik_session_export(
         if session.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*session).0.export(&k)));
         KAOTIK_OK
     })
@@ -571,7 +569,7 @@ pub unsafe extern "C" fn kaotik_session_import(
             return KAOTIK_ERR_ARG;
         }
         *session_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         put_session(session_out, crypto!(Session::import(&k, arg!(input(blob, blob_len)))));
         KAOTIK_OK
     })
@@ -642,7 +640,7 @@ pub unsafe extern "C" fn kaotik_group_sender_export(
         if sender.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*sender).0.export(&k)));
         KAOTIK_OK
     })
@@ -659,7 +657,7 @@ pub unsafe extern "C" fn kaotik_group_sender_import(
             return KAOTIK_ERR_ARG;
         }
         *sender_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         let g = crypto!(crate::group::GroupSender::import(&k, arg!(input(blob, blob_len))));
         *sender_out = Box::into_raw(Box::new(KaotikGroupSender(g)));
         KAOTIK_OK
@@ -715,7 +713,7 @@ pub unsafe extern "C" fn kaotik_group_receiver_export(
         if receiver.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*receiver).0.export(&k)));
         KAOTIK_OK
     })
@@ -732,7 +730,7 @@ pub unsafe extern "C" fn kaotik_group_receiver_import(
             return KAOTIK_ERR_ARG;
         }
         *receiver_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         let r = crypto!(crate::group::GroupReceiver::import(&k, arg!(input(blob, blob_len))));
         *receiver_out = Box::into_raw(Box::new(KaotikGroupReceiver(r)));
         KAOTIK_OK

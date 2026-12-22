@@ -369,7 +369,9 @@ impl Session {
     // --- Kalıcı saklama ----------------------------------------------------------
 
     fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::new());
+        // Yeterli yer baştan ayrılır: büyüyen tampon, anahtarların silinmemiş kopyalarını bırakırdı.
+        let public = self.peer_pk.as_ref().map_or(0, |p| p.len()) + self.send_ct.len();
+        let mut v = Zeroizing::new(Vec::with_capacity(1024 + public + self.skipped.len() * 68));
         v.push(VERSION);
         v.extend_from_slice(&self.ad);
         v.extend_from_slice(&self.root[..]);

@@ -2572,8 +2572,11 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let (guard, o) = AtomicOutput::create(&target)?;
             let mut w = io::BufWriter::new(o);
             let n = kaotik::repair::repair(File::open(&input)?, File::open(&sc)?, &mut w)?;
+            let (before, after) = (std::fs::metadata(&input)?.len(), w.get_ref().metadata()?.len());
             guard.commit(w)?;
-            if n == 0 {
+            if n == 0 && before > after {
+                eprintln!("Removed {} extra byte(s) from the end; result verified against the recorded checksum: {target}", before - after);
+            } else if n == 0 {
                 eprintln!("{input} was intact; nothing to repair");
             } else {
                 eprintln!("Repaired {n} shard(s); result verified against the recorded checksum: {target}");

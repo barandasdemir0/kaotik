@@ -1,6 +1,5 @@
 //! Kripto ilkelleri: PBKDF2, Argon2id, HKDF, AES-256-GCM, nonce/salt üretimi, secure_zero.
 use crate::error::{Error, Result};
-use std::ptr::write_volatile;
 
 const PBKDF2_ITERATIONS: u32 = 500_000;
 pub const SALT_LEN: usize = 32;
@@ -20,12 +19,12 @@ pub fn derive_key_pbkdf2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
 
 /// Argon2id ile anahtar türetme. OWASP önerisi: 64 MiB bellek, 3 iterasyon.
 pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
-    use argon2::{Algorithm, Argon2, ParamsBuilder, Version};
-    let params = ParamsBuilder::new()
-        .m_cost(65536) // 64 MiB (OWASP)
-        .t_cost(3)
-        .build()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    argon2id(password, salt, 65536, 3, 1)
+}
+
+fn argon2id(password: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<[u8; KEY_LEN]> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params = Params::new(m_kib, t, p, None).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut key = [0u8; KEY_LEN];
     argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
     Ok(key)
@@ -51,16 +50,7 @@ pub const STRONG_M_KIB: u32 = 2 * 1024 * 1024;
 
 /// Güçlü profille anahtar türetme ([`STRONG_M_KIB`]).
 pub fn derive_key_argon2_strong(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
-    use argon2::{Algorithm, Argon2, ParamsBuilder, Version};
-    let params = ParamsBuilder::new()
-        .m_cost(STRONG_M_KIB)
-        .t_cost(1)
-        .p_cost(4)
-        .build()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    let mut key = [0u8; KEY_LEN];
-    argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
-    Ok(key)
+    argon2id(password, salt, STRONG_M_KIB, 1, 4)
 }
 
 /// kdf: 0 = PBKDF2, 1 = Argon2id. Eski dosyalar için geri uyumlu.
@@ -84,27 +74,11 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], length: usize, salt: Option<&[u8]>) 
 }
 
 pub fn aes_gcm_encrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::{
-        aead::{Aead, KeyInit},
-        Aes256Gcm,
-    };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    let ciphertext = cipher
-        .encrypt(nonce.into(), plaintext)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    Ok(ciphertext)
+    aes_gcm_encrypt_aad(key, nonce, plaintext, &[])
 }
 
 pub fn aes_gcm_decrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::{
-        aead::{Aead, KeyInit},
-        Aes256Gcm,
-    };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    let plaintext = cipher
-        .decrypt(nonce.into(), ciphertext)
-        .map_err(|_| Error::Crypto("Decryption failed".into()))?;
-    Ok(plaintext)
+    aes_gcm_decrypt_aad(key, nonce, ciphertext, &[])
 }
 
 /// AES-256-GCM, ek doğrulanmış veri (AAD) ile.
@@ -159,11 +133,9 @@ pub fn nonce_for_chunk(base_nonce: &[u8; NONCE_LEN], chunk_index: u32) -> [u8; N
     n
 }
 
-/// Sıfırlar hassas bellek; optimizer'ın silmeyi kaldırmasını önlemek için volatile yazım.
+/// Sıfırlar hassas bellek; derleyici bu yazımı eleyemez (`zeroize`).
 pub fn secure_zero(buf: &mut [u8]) {
-    for b in buf {
-        unsafe { write_volatile(b, 0u8) };
-    }
+    zeroize::Zeroize::zeroize(buf);
 }
 
 #[cfg(test)]

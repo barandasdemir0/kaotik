@@ -143,18 +143,11 @@ fn apply_random_padding(plain: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-fn remove_random_padding(padded: &[u8]) -> Result<Vec<u8>> {
-    if padded.len() < 8 {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    let mut len_bytes = [0u8; 8];
-    len_bytes.copy_from_slice(&padded[..8]);
-    let real_len = u64::from_le_bytes(len_bytes) as usize;
-    let payload = &padded[8..];
-    if real_len > payload.len() {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    Ok(payload[..real_len].to_vec())
+fn remove_random_padding(padded: &[u8]) -> Result<&[u8]> {
+    let split = padded.split_first_chunk::<8>();
+    split
+        .and_then(|(len, body)| body.get(..usize::try_from(u64::from_le_bytes(*len)).ok()?))
+        .ok_or_else(|| Error::Crypto("Decryption failed".into()))
 }
 
 /// Kaotik mod (v11): her 1 MiB'lık parça 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM'den
@@ -236,15 +229,7 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
         password::check_decrypt_password(password)?;
         // Etiket yoksa: v12 gizli biçim (dosyanın tamamı rastgele görünür).
         let mut head = [0u8; 7];
-        let mut got = 0;
-        while got < head.len() {
-            match reader.read(&mut head[got..]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let got = format::fill(&mut reader, &mut head)?;
         if got < 4 || &head[..4] != format::MAGIC {
             let r = std::io::Cursor::new(&head[..got]).chain(&mut reader);
             return cascade::decrypt_stealth(r, &mut writer, password, strong).map(Some);
@@ -266,8 +251,7 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
         if version == format::VERSION_KAOTIK_CASCADE {
             let max_body = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
             let padded = cascade::decrypt_v9(&mut reader, password, max_body)?;
-            let plain = Zeroizing::new(remove_random_padding(&padded)?);
-            writer.write_all(&plain)?;
+            writer.write_all(remove_random_padding(&padded)?)?;
             return Ok(None);
         }
         // Eski biçimler (v2/v3/v5): kaotik katman parolayla anahtarlanır; yalnızca okunur.
@@ -278,18 +262,11 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
         if ciphertext_with_tag.len() > MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + 32 {
             return Err(Error::Format("Kaotik ciphertext too large".into()));
         }
-        let mut key = crypto::derive_key(password, &salt, kdf)?;
+        let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
         let mut padded_plain = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
         chaotic::reverse_chaotic_xor_layers(&mut padded_plain, password.as_bytes(), &salt)?;
-        let mut final_plain = if version >= format::VERSION_KAOTIK_PADDED {
-            Zeroizing::new(remove_random_padding(&padded_plain)?)
-        } else {
-            Zeroizing::new(padded_plain.to_vec())
-        };
-        writer.write_all(&final_plain)?;
-        crypto::secure_zero(final_plain.as_mut_slice());
-        crypto::secure_zero(padded_plain.as_mut_slice());
-        crypto::secure_zero(&mut key);
+        let padded = version >= format::VERSION_KAOTIK_PADDED;
+        writer.write_all(if padded { remove_random_padding(&padded_plain)? } else { &padded_plain })?;
         Ok(None)
     })();
     enforce_min_decrypt_duration(start);
@@ -461,47 +438,23 @@ pub fn encrypt_kyber<R: Read, W: Write>(
     secret_key_out: &mut dyn Write,
 ) -> Result<()> {
     validate_password(password)?;
-    let mut kp = nist_kyber::generate_keypair()?;
-    let (mut ss, kem_ct) = nist_kyber::encapsulate(&kp.public_key)?;
-    if ss.len() < 32 {
-        crypto::secure_zero(ss.as_mut_slice());
-        return Err(Error::Crypto("Kyber shared secret too short".into()));
-    }
-    let mut aes_key: [u8; 32] = ss[..32]
-        .try_into()
-        .map_err(|_| Error::Crypto("Kyber shared secret too short".into()))?;
+    let kp = nist_kyber::generate_keypair()?;
+    let (ss, kem_ct) = nist_kyber::encapsulate(&kp.public_key)?;
+    let ss = Zeroizing::new(ss);
+    let aes_key = ss.first_chunk::<32>().ok_or_else(|| Error::Crypto("Kyber shared secret too short".into()))?;
     let nonce = crypto::gen_nonce()?;
     let mut plaintext = Zeroizing::new(Vec::new());
     reader.read_to_end(&mut plaintext)?;
-    let ciphertext_with_tag = crypto::aes_gcm_encrypt(&aes_key, &nonce, &plaintext)?;
-    crypto::secure_zero(plaintext.as_mut_slice());
+    let ciphertext_with_tag = crypto::aes_gcm_encrypt(aes_key, &nonce, &plaintext)?;
+    drop(plaintext);
     format::write_header(&mut writer, format::VERSION_LEGACY, format::FORMAT_KYBER)?;
     format::write_kyber_payload(&mut writer, &kem_ct, &nonce, &ciphertext_with_tag)?;
     let key_salt = crypto::gen_salt()?;
     let key_nonce = crypto::gen_nonce()?;
     let kdf = crypto::KDF_ARGON2;
-    let mut key_file_key = crypto::derive_key(password, &key_salt, kdf)?;
+    let key_file_key = Zeroizing::new(crypto::derive_key(password, &key_salt, kdf)?);
     let encrypted_sk = crypto::aes_gcm_encrypt(&key_file_key, &key_nonce, &kp.secret_key)?;
-    format::write_encrypted_secret_key(secret_key_out, 3, &key_salt, kdf, &key_nonce, &encrypted_sk)?;
-    crypto::secure_zero(ss.as_mut_slice());
-    crypto::secure_zero(&mut aes_key);
-    crypto::secure_zero(kp.secret_key.as_mut_slice());
-    crypto::secure_zero(&mut key_file_key);
-    Ok(())
-}
-
-/// Okuyucudan tampon dolana veya akış bitene kadar okur (kısa okumalara dayanıklı).
-fn fill_buf<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
+    format::write_encrypted_secret_key(secret_key_out, 3, &key_salt, kdf, &key_nonce, &encrypted_sk)
 }
 
 /// v8 başlığı: MAGIC(4) + sürüm(2) + format(1) + salt(32) + kdf(1) + taban nonce(12).
@@ -562,7 +515,7 @@ pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
     writer.write_all(&header)?;
     let mut batch = aes_chunks(par::batch_len());
     let mut look = Zeroizing::new(vec![0u8; AES_CHUNK_SIZE + crypto::TAG_LEN]);
-    let mut look_len = fill_buf(&mut reader, &mut look[..AES_CHUNK_SIZE])?;
+    let mut look_len = format::fill(&mut reader, &mut look[..AES_CHUNK_SIZE])?;
     let mut index: u32 = 0;
     loop {
         let mut n = 0;
@@ -571,7 +524,7 @@ pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
             let c = &mut batch[n];
             std::mem::swap(&mut c.buf, &mut look);
             c.len = look_len;
-            look_len = if c.len == AES_CHUNK_SIZE { fill_buf(&mut reader, &mut look[..AES_CHUNK_SIZE])? } else { 0 };
+            look_len = if c.len == AES_CHUNK_SIZE { format::fill(&mut reader, &mut look[..AES_CHUNK_SIZE])? } else { 0 };
             c.last = look_len == 0;
             c.index = index;
             n += 1;
@@ -668,7 +621,7 @@ fn decrypt_aes_v8<R: Read, W: Write>(
         if done {
             // Sonlandırıcıdan sonra veri olmamalı (ekleme saldırısı). Çıktı yazılmadan önce denetlenir.
             let mut extra = [0u8; 1];
-            if fill_buf(reader, &mut extra)? != 0 {
+            if format::fill(reader, &mut extra)? != 0 {
                 return Err(bad());
             }
         }
@@ -700,7 +653,7 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
             // Eski v4: geri uyumluluk için okunur. Bu sürümde sonun kesilmesi tespit edilemez;
             // dosyaları yeniden şifreleyip v8'e taşıyın.
             let (salt, kdf, base_nonce) = format::read_aes_chunked_start(&mut reader)?;
-            let mut key = crypto::derive_key(password, &salt, kdf)?;
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
             let mut chunk_index: u32 = 0;
             loop {
                 let mut len_buf = [0u8; 4];
@@ -710,28 +663,22 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
                     break;
                 }
                 if len > MAX_AES_CHUNK_SIZE {
-                    crypto::secure_zero(&mut key);
                     return Err(Error::Format("Chunk size exceeds limit".into()));
                 }
                 let mut ct = vec![0u8; len];
                 reader.read_exact(&mut ct)?;
                 let nonce = crypto::nonce_for_chunk(&base_nonce, chunk_index);
-                let pt = crypto::aes_gcm_decrypt(&key, &nonce, &ct)?;
+                let pt = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ct)?);
                 writer.write_all(&pt)?;
                 chunk_index = chunk_index.saturating_add(1);
                 if chunk_index == u32::MAX {
-                    crypto::secure_zero(&mut key);
                     return Err(Error::Format("Too many chunks".into()));
                 }
             }
-            crypto::secure_zero(&mut key);
         } else {
             let (salt, kdf, nonce, ciphertext_with_tag) = format::read_kaotik_payload(&mut reader, version)?;
-            let mut key = crypto::derive_key(password, &salt, kdf)?;
-            let mut plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
-            writer.write_all(&plaintext)?;
-            crypto::secure_zero(plaintext.as_mut_slice());
-            crypto::secure_zero(&mut key);
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
+            writer.write_all(&Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?))?;
         }
         Ok(())
     })();
@@ -753,29 +700,18 @@ pub fn decrypt_kyber<R: Read, W: Write>(
         // Anahtar dosyası birkaç KiB'tır; büyük/zararlı dosyada belleği şişirmemek için sınırla.
         let (_key_ver, key_salt, key_kdf, key_nonce, encrypted_sk) =
             format::read_encrypted_secret_key(&mut key_file_reader.take(64 * 1024))?;
-        let mut key_file_key = crypto::derive_key(password, &key_salt, key_kdf)?;
-        let mut sk_bytes = Zeroizing::new(crypto::aes_gcm_decrypt(&key_file_key, &key_nonce, &encrypted_sk)?);
-        crypto::secure_zero(&mut key_file_key);
+        let key_file_key = Zeroizing::new(crypto::derive_key(password, &key_salt, key_kdf)?);
+        let sk_bytes = Zeroizing::new(crypto::aes_gcm_decrypt(&key_file_key, &key_nonce, &encrypted_sk)?);
+        drop(key_file_key);
         let (_version, format_byte) = format::read_header(&mut reader)?;
         if format_byte != format::FORMAT_KYBER {
-            crypto::secure_zero(sk_bytes.as_mut_slice());
             return Err(Error::Format("Not a Kyber format file".into()));
         }
         let (kem_ct, nonce, ciphertext_with_tag) = format::read_kyber_payload(&mut reader)?;
-        let mut ss = Zeroizing::new(nist_kyber::decapsulate(&kem_ct, &sk_bytes)?);
-        crypto::secure_zero(sk_bytes.as_mut_slice());
-        if ss.len() < 32 {
-            crypto::secure_zero(ss.as_mut_slice());
-            return Err(Error::Crypto("Decryption failed".into()));
-        }
-        let mut aes_key: [u8; 32] = ss[..32]
-            .try_into()
-            .map_err(|_| Error::Crypto("Decryption failed".into()))?;
-        let mut plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&aes_key, &nonce, &ciphertext_with_tag)?);
-        writer.write_all(&plaintext)?;
-        crypto::secure_zero(plaintext.as_mut_slice());
-        crypto::secure_zero(ss.as_mut_slice());
-        crypto::secure_zero(&mut aes_key);
+        let ss = Zeroizing::new(nist_kyber::decapsulate(&kem_ct, &sk_bytes)?);
+        drop(sk_bytes);
+        let aes_key = ss.first_chunk::<32>().ok_or_else(|| Error::Crypto("Decryption failed".into()))?;
+        writer.write_all(&Zeroizing::new(crypto::aes_gcm_decrypt(aes_key, &nonce, &ciphertext_with_tag)?))?;
         Ok(())
     })();
     enforce_min_decrypt_duration(start);

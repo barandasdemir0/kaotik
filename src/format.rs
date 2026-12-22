@@ -4,6 +4,20 @@ use std::io::{Read, Write};
 
 pub use crate::crypto::{NONCE_LEN, SALT_LEN};
 
+/// `buf` dolana ya da akış bitene kadar okur (kısa ve kesilen okumalara dayanıklı); okunan bayt sayısı.
+pub(crate) fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
 pub const MAGIC: &[u8; 4] = b"KAOS";
 
 /// Gizli (stealth, v12) kaotik biçim: dosyada sürüm yazmaz; bu değer yalnızca anahtar
@@ -220,6 +234,28 @@ pub fn read_encrypted_secret_key<R: Read + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_retries_interrupts_and_reports_errors() {
+        struct R(u8, std::io::ErrorKind);
+        impl Read for R {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(self.1.into()),
+                    2 => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut buf = [0u8; 8];
+        assert_eq!(fill(&mut R(0, std::io::ErrorKind::Interrupted), &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert!(fill(&mut R(0, std::io::ErrorKind::Other), &mut buf).is_err());
+    }
 
     /// KEM ciphertext uzunluk sınırı: 2048 kabul, 2049 bellek ayrılmadan reddedilir.
     #[test]

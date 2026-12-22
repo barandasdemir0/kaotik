@@ -85,17 +85,11 @@ pub fn generate_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
 pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let nonce = random_array::<XNONCE_LEN>()?;
     let cipher = XChaCha20Poly1305::new(key.into());
-    let mut full_aad = Vec::with_capacity(1 + aad.len());
-    full_aad.push(SEAL_VERSION);
-    full_aad.extend_from_slice(aad);
+    let full_aad = [&[SEAL_VERSION][..], aad].concat();
     let ct = cipher
         .encrypt(&XNonce::try_from(&nonce[..]).expect("24"), Payload { msg: plaintext, aad: &full_aad })
         .map_err(|_| Error::Crypto("Encryption failed".into()))?;
-    let mut out = Vec::with_capacity(SEAL_OVERHEAD + plaintext.len());
-    out.push(SEAL_VERSION);
-    out.extend_from_slice(&nonce[..]);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    Ok([&[SEAL_VERSION][..], &nonce[..], &ct].concat())
 }
 
 /// `seal` çıktısını açar. Yanlış anahtar, değiştirilmiş veri veya farklı `aad` → hata.
@@ -105,9 +99,7 @@ pub fn open(key: &[u8; KEY_LEN], sealed: &[u8], aad: &[u8]) -> Result<Zeroizing<
     }
     let nonce = &XNonce::try_from(&sealed[1..1 + XNONCE_LEN]).map_err(|_| crypto_err())?;
     let cipher = XChaCha20Poly1305::new(key.into());
-    let mut full_aad = Vec::with_capacity(1 + aad.len());
-    full_aad.push(SEAL_VERSION);
-    full_aad.extend_from_slice(aad);
+    let full_aad = [&[SEAL_VERSION][..], aad].concat();
     cipher
         .decrypt(nonce, Payload { msg: &sealed[1 + XNONCE_LEN..], aad: &full_aad })
         .map(Zeroizing::new)
@@ -205,10 +197,7 @@ impl HybridKemSecretKey {
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::with_capacity(KEM_SECRET_LEN));
-        v.extend_from_slice(&self.x25519);
-        v.extend_from_slice(&self.mlkem_seed);
-        v
+        Zeroizing::new([&self.x25519[..], &self.mlkem_seed].concat())
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
@@ -249,10 +238,8 @@ impl HybridKemSecretKey {
             return Err(crypto_err());
         }
         let rep: [u8; 32] = ct[..32].try_into().expect("32");
-        let mut plain = Vec::with_capacity(KEM_CIPHERTEXT_LEN);
-        plain.extend_from_slice(&crate::stealth::elligator_decode(&rep));
-        plain.extend_from_slice(&crate::stealth::kemeleon_decode(&ct[32..]));
-        self.decapsulate(&plain)
+        let ct_x = crate::stealth::elligator_decode(&rep);
+        self.decapsulate(&[&ct_x[..], &crate::stealth::kemeleon_decode(&ct[32..])].concat())
     }
 
     /// [`HybridKemPublicKey::encapsulate_stealth3`] çıktısını açar (HQC bileşeni gerekir).
@@ -307,10 +294,7 @@ impl HybridKemPublicKey {
         }
         let (ct_m, ss_m) = mlkem_encaps(&self.mlkem)?;
         let ss = combine(&ss_m[..], &ss_x[..], &ct_x, &self.x25519, &ct_m[..], &self.mlkem);
-        let mut ct = Vec::with_capacity(STEALTH_CT_LEN);
-        ct.extend_from_slice(&rep);
-        ct.extend_from_slice(&crate::stealth::kemeleon_encode(&ct_m[..])?);
-        Ok((ct, ss))
+        Ok(([&rep[..], &crate::stealth::kemeleon_encode(&ct_m[..])?].concat(), ss))
     }
 
     /// Üç aileli gizli kapsülleme: [`encapsulate_stealth`](Self::encapsulate_stealth) çıktısına
@@ -358,10 +342,7 @@ impl HybridKemPublicKey {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(KEM_PUBLIC_LEN);
-        v.extend_from_slice(&self.x25519);
-        v.extend_from_slice(&self.mlkem);
-        v
+        [&self.x25519[..], &self.mlkem].concat()
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
@@ -385,19 +366,14 @@ impl HybridKemPublicKey {
         }
         let (ct_m, ss_m) = mlkem_encaps(&self.mlkem)?;
         let ss = combine(&ss_m[..], &ss_x[..], &ct_x, &self.x25519, &ct_m[..], &self.mlkem);
-        let mut ct = Vec::with_capacity(KEM_CIPHERTEXT_LEN);
-        ct.extend_from_slice(&ct_x);
-        ct.extend_from_slice(&ct_m[..]);
-        Ok((ct, ss))
+        Ok(([&ct_x[..], &ct_m[..]].concat(), ss))
     }
 }
 
 /// X-Wing tarzı birleştirici: her iki sır + tüm şifreli metin/açık anahtar transkripti.
 /// Bileşenlerden biri kırılsa bile çıktı diğerinin gücünü korur.
 fn combine(ss_m: &[u8], ss_x: &[u8], ct_x: &[u8], pk_x: &[u8], ct_m: &[u8], pk_m: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut ikm = Zeroizing::new(Vec::with_capacity(64));
-    ikm.extend_from_slice(ss_m);
-    ikm.extend_from_slice(ss_x);
+    let ikm = Zeroizing::new([ss_m, ss_x].concat());
     let mut h = Sha512::new();
     for part in [ct_x, pk_x, ct_m, pk_m] {
         h.update((part.len() as u32).to_be_bytes());
@@ -418,12 +394,8 @@ fn combine(ss_m: &[u8], ss_x: &[u8], ct_x: &[u8], pk_x: &[u8], ct_m: &[u8], pk_m
 pub fn seal_to(recipient: &HybridKemPublicKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let (kem_ct, ss) = recipient.encapsulate()?;
     let key = derive_subkey(&ss[..], b"seal_to", &kem_ct);
-    let mut bound_aad = kem_ct.clone();
-    bound_aad.extend_from_slice(aad);
-    let body = seal(&key, plaintext, &bound_aad)?;
-    let mut out = kem_ct;
-    out.extend_from_slice(&body);
-    Ok(out)
+    let body = seal(&key, plaintext, &[&kem_ct[..], aad].concat())?;
+    Ok([kem_ct, body].concat())
 }
 
 /// `seal_to` çıktısını alıcının gizli anahtarıyla açar.
@@ -434,9 +406,7 @@ pub fn open_from(sk: &HybridKemSecretKey, sealed: &[u8], aad: &[u8]) -> Result<Z
     let (kem_ct, body) = sealed.split_at(KEM_CIPHERTEXT_LEN);
     let ss = sk.decapsulate(kem_ct)?;
     let key = derive_subkey(&ss[..], b"seal_to", kem_ct);
-    let mut bound_aad = kem_ct.to_vec();
-    bound_aad.extend_from_slice(aad);
-    open(&key, body, &bound_aad)
+    open(&key, body, &[kem_ct, aad].concat())
 }
 
 /// Ortak sırdan amaç-ayrık alt anahtar türetir (ör. sohbet gönderme/alma anahtarları).
@@ -493,10 +463,7 @@ impl HybridSigningKey {
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::with_capacity(SIGN_SECRET_LEN));
-        v.extend_from_slice(&self.ed);
-        v.extend_from_slice(&self.mldsa);
-        v
+        Zeroizing::new([self.ed, self.mldsa].concat())
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
@@ -515,16 +482,13 @@ impl HybridSigningKey {
             return Err(Error::Format("Context too long".into()));
         }
         let bound = bind_message(msg, ctx);
-        let ed_sig = ed25519_dalek::SigningKey::from_bytes(&self.ed).sign_prehashed_free(&bound);
+        let ed_sig = ed25519_dalek::Signer::sign(&ed25519_dalek::SigningKey::from_bytes(&self.ed), &bound).to_bytes();
         let rnd = random_array::<32>()?;
         // FIPS 204 saf ML-DSA.Sign (bağlamlı, hedged): M' = 0 || |ctx| || ctx || bound.
         let keys = mldsa_keys(&self.mldsa);
         let ml_sig = mldsa::sign(&keys.0.signing_key, &bound, ctx, *rnd)
             .map_err(|_| Error::Crypto("ML-DSA signing failed".into()))?;
-        let ml_sig = ml_sig.as_slice();
-        let mut out = Vec::with_capacity(SIGNATURE_LEN);
-        out.extend_from_slice(&ed_sig);
-        out.extend_from_slice(ml_sig);
+        let out = [&ed_sig[..], ml_sig.as_slice()].concat();
         // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
         // sızdırabilir: dışarı vermeden önce doğrula.
         if !self.verifying_key().verify(msg, ctx, &out) {
@@ -536,10 +500,7 @@ impl HybridSigningKey {
 
 impl HybridVerifyingKey {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(SIGN_PUBLIC_LEN);
-        v.extend_from_slice(&self.ed);
-        v.extend_from_slice(&self.mldsa);
-        v
+        [&self.ed[..], &self.mldsa].concat()
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
@@ -577,22 +538,7 @@ impl HybridVerifyingKey {
 
 /// İmzalanan mesajı suite ve bağlamla bağlar; iki imza da aynı bayt dizisini kapsar.
 fn bind_message(msg: &[u8], ctx: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(SUITE.len() + 2 + ctx.len() + msg.len());
-    v.extend_from_slice(SUITE);
-    v.push(ctx.len() as u8);
-    v.extend_from_slice(ctx);
-    v.extend_from_slice(msg);
-    v
-}
-
-trait EdSignFree {
-    fn sign_prehashed_free(&self, msg: &[u8]) -> [u8; 64];
-}
-impl EdSignFree for ed25519_dalek::SigningKey {
-    fn sign_prehashed_free(&self, msg: &[u8]) -> [u8; 64] {
-        use ed25519_dalek::Signer;
-        self.sign(msg).to_bytes()
-    }
+    [SUITE, &[ctx.len() as u8], ctx, msg].concat()
 }
 
 #[cfg(test)]

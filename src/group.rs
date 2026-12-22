@@ -21,6 +21,15 @@ const CTX_GROUP: &[u8] = b"kaotik-group-msg";
 /// Tek mesajda ileri sarılabilecek en fazla adım.
 pub const MAX_SKIP: u32 = 2000;
 const MAX_CACHED: usize = 2000;
+/// Saklanan zincir durumunun grup adı dışındaki boyu.
+const STATE_FIXED: usize = 5 + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN;
+
+/// `ver || |grup| || grup || zincir_id || konum || zincir_anahtarı || imza_açık_anahtarı`.
+/// Tek ayırma: büyüyen tampon, zincir anahtarının silinmemiş kopyalarını bırakırdı.
+fn state_bytes(group_id: &[u8], chain_id: &[u8], iteration: u32, ck: &[u8; 32], vk: &HybridVerifyingKey) -> Zeroizing<Vec<u8>> {
+    let len = (group_id.len() as u32).to_be_bytes();
+    Zeroizing::new([&[VERSION][..], &len, group_id, chain_id, &iteration.to_be_bytes(), ck, &vk.to_bytes()].concat())
+}
 
 fn err() -> Error {
     Error::Crypto("Decryption failed".into())
@@ -58,15 +67,7 @@ impl GroupSender {
 
     /// Diğer üyelere (birebir şifreli kanaldan!) gönderilecek dağıtım mesajı. Gizlidir.
     pub fn distribution(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::new());
-        v.push(VERSION);
-        v.extend_from_slice(&(self.group_id.len() as u32).to_be_bytes());
-        v.extend_from_slice(&self.group_id);
-        v.extend_from_slice(&self.chain_id);
-        v.extend_from_slice(&self.iteration.to_be_bytes());
-        v.extend_from_slice(&self.ck[..]);
-        v.extend_from_slice(&self.signer.verifying_key().to_bytes());
-        v
+        state_bytes(&self.group_id, &self.chain_id, self.iteration, &self.ck, &self.signer.verifying_key())
     }
 
     /// Mesajı şifreler ve imzalar: `ver || chain_id || iteration || seal || imza`.
@@ -128,7 +129,8 @@ impl GroupReceiver {
             return Err(bad());
         }
         let gl = u32::from_be_bytes(d[1..5].try_into().expect("4")) as usize;
-        if d.len() != 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN {
+        // Çıkarma ile: 32 bitte `STATE_FIXED + gl` taşabilir.
+        if d.len().checked_sub(STATE_FIXED) != Some(gl) {
             return Err(bad());
         }
         let mut p = 5;
@@ -146,14 +148,9 @@ impl GroupReceiver {
     }
 
     pub fn export(&self, storage_key: &[u8; 32]) -> Result<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::new());
-        v.push(VERSION);
-        v.extend_from_slice(&(self.group_id.len() as u32).to_be_bytes());
-        v.extend_from_slice(&self.group_id);
-        v.extend_from_slice(&self.chain_id);
-        v.extend_from_slice(&self.iteration.to_be_bytes());
-        v.extend_from_slice(&self.ck[..]);
-        v.extend_from_slice(&self.vk.to_bytes());
+        let state = state_bytes(&self.group_id, &self.chain_id, self.iteration, &self.ck, &self.vk);
+        let mut v = Zeroizing::new(Vec::with_capacity(state.len() + self.cached.len() * 36));
+        v.extend_from_slice(&state);
         for (n, mk) in &self.cached {
             v.extend_from_slice(&n.to_be_bytes());
             v.extend_from_slice(&mk[..]);
@@ -167,7 +164,7 @@ impl GroupReceiver {
             return Err(err());
         }
         let gl = u32::from_be_bytes(raw[1..5].try_into().expect("4")) as usize;
-        let base = 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN;
+        let base = STATE_FIXED.saturating_add(gl);
         if raw.len() < base || !(raw.len() - base).is_multiple_of(36) || (raw.len() - base) / 36 > MAX_CACHED {
             return Err(err());
         }
@@ -215,7 +212,7 @@ impl GroupReceiver {
             }
             let (mk, next) = step(&s.ck);
             s.ck = next;
-            s.iteration += 1;
+            s.iteration = s.iteration.checked_add(1).ok_or_else(err)?;
             if s.cached.len() > MAX_CACHED {
                 let excess = s.cached.len() - MAX_CACHED;
                 s.cached.drain(..excess);

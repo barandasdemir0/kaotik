@@ -77,12 +77,10 @@ impl SigningKey {
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::new());
-        v.extend_from_slice(SEC_MAGIC);
-        v.push(VERSION);
-        put(&mut v, &self.hybrid.to_bytes());
-        put(&mut v, &self.slh.to_bytes());
-        v
+        let (hybrid, slh) = (self.hybrid.to_bytes(), self.slh.to_bytes());
+        // Tek ayırma: büyüyen tampon, gizli baytların silinmemiş kopyalarını bırakırdı.
+        let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
+        Zeroizing::new([&SEC_MAGIC[..], &[VERSION], &len(&hybrid), &hybrid, &len(&slh), &slh].concat())
     }
 
     /// Parolayla kilitliyse (`KKEY`) `password` gerekir.

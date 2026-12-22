@@ -35,13 +35,7 @@ pub fn card_hash(card_raw: &[u8]) -> [u8; 32] {
 }
 
 fn signed_message(card_hash: &[u8; 32], issued: u32, label: &str) -> Vec<u8> {
-    let mut m = Vec::with_capacity(DOMAIN.len() + 38 + label.len());
-    m.extend_from_slice(DOMAIN);
-    m.extend_from_slice(card_hash);
-    m.extend_from_slice(&issued.to_be_bytes());
-    m.extend_from_slice(&(label.len() as u16).to_be_bytes());
-    m.extend_from_slice(label.as_bytes());
-    m
+    [DOMAIN, card_hash, &issued.to_be_bytes(), &(label.len() as u16).to_be_bytes(), label.as_bytes()].concat()
 }
 
 /// `card_raw` kartını ana anahtar `sk` ile onaylar.
@@ -51,20 +45,12 @@ pub fn certify(sk: &SigningKey, card_raw: &[u8], label: &str, issued_days: u32) 
         return Err(Error::Format(format!("Label must be at most {MAX_LABEL} bytes without control characters")));
     }
     let h = card_hash(card_raw);
-    let sig = sk.sign(&signed_message(&h, issued_days, label)[..])?;
+    let msg = signed_message(&h, issued_days, label);
+    let sig = sk.sign(&msg[..])?;
     let vk = sk.verifying_key().to_bytes();
-    let mut out = Vec::with_capacity(64 + label.len() + vk.len() + sig.len());
-    out.extend_from_slice(MAGIC);
-    out.push(VERSION);
-    out.extend_from_slice(&h);
-    out.extend_from_slice(&issued_days.to_be_bytes());
-    out.extend_from_slice(&(label.len() as u16).to_be_bytes());
-    out.extend_from_slice(label.as_bytes());
-    out.extend_from_slice(&(vk.len() as u32).to_be_bytes());
-    out.extend_from_slice(&vk);
-    out.extend_from_slice(&(sig.len() as u32).to_be_bytes());
-    out.extend_from_slice(&sig);
-    Ok(out)
+    let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
+    // Alanlar imzalananlarla aynı baytlardır (etki alanı öneki dışında).
+    Ok([&MAGIC[..], &[VERSION], &msg[DOMAIN.len()..], &len(&vk), &vk, &len(&sig), &sig].concat())
 }
 
 impl Certificate {
@@ -89,6 +75,10 @@ impl Certificate {
             return Err(bad());
         }
         let label = String::from_utf8(take(ll)?.to_vec()).map_err(|_| bad())?;
+        // Ad terminale basılır: `certify`ın yazmayacağı denetim karakterleri burada da reddedilir.
+        if label.chars().any(char::is_control) {
+            return Err(bad());
+        }
         let vl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
         let signer = VerifyingKey::from_bytes(take(vl)?)?;
         let sl = u32::from_be_bytes(take(4)?.try_into().map_err(|_| bad())?) as usize;
@@ -153,6 +143,14 @@ mod tests {
         long.push(0);
         assert!(Certificate::parse(&long).is_err());
         assert!(certify(&master, &c, "a\nb", 1).is_err());
+        // Elle hazırlanmış, imzası geçerli ama adında terminal kaçış dizisi olan sertifika.
+        for bad in ["a\nb", "\u{1b}[2J", "x\u{7f}", "\u{9b}1m"] {
+            let msg = signed_message(&card_hash(&c), 1, bad);
+            let (vk, sig) = (master.verifying_key().to_bytes(), master.sign(&msg[..]).unwrap());
+            let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
+            let forged = [&MAGIC[..], &[VERSION], &msg[DOMAIN.len()..], &len(&vk), &vk, &len(&sig), &sig].concat();
+            assert!(Certificate::parse(&forged).is_err(), "{bad:?}");
+        }
         // Ad sınırı: tam MAX_LABEL bayt kabul, bir fazlası (yazarken de okurken de) red.
         let at = certify(&master, &c, &"a".repeat(MAX_LABEL), 1).unwrap();
         Certificate::parse(&at).unwrap().verify(&c).unwrap();
