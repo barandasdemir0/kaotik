@@ -177,3 +177,37 @@ fn invalid_repair_options_leave_no_output() {
         d.ok(&["repair-check", "-i", &format!("{pct}.enc")]);
     }
 }
+
+/// Hedefi olmayan sembolik bağ da "dolu" sayılır: ne klasör açma ne anahtar üretme onu ezer.
+#[cfg(unix)]
+#[test]
+fn dangling_symlinks_are_not_replaced() {
+    let d = Dir::new("symlink");
+    std::fs::create_dir(d.path("in")).unwrap();
+    d.write("in/a", "selam");
+    d.ok(&["encrypt", "-i", "in", "-o", "a.enc"]);
+    for name in ["out", "k.key", "s.sigpub"] {
+        std::os::unix::fs::symlink("yok", d.path(name)).unwrap();
+    }
+    d.fails(&["decrypt", "-i", "a.enc", "-o", "out"], "already exists");
+    d.fails(&["keygen", "-o", "k"], "already exists");
+    d.fails(&["sign-keygen", "-o", "s"], "already exists");
+    for name in ["out", "k.key", "s.sigpub"] {
+        assert!(std::fs::symlink_metadata(d.path(name)).unwrap().is_symlink());
+    }
+    assert!(!exists(d.path("k.pub")) && !exists(d.path("s.sigkey")));
+}
+
+#[test]
+fn migrate_reports_a_dropped_signature() {
+    let d = Dir::new("migrate-signed");
+    let sk = kaotik::signfile::SigningKey::generate().unwrap();
+    let opts = kaotik::frame::FrameOptions { signer: Some(&sk), ..Default::default() };
+    let mut ct = Vec::new();
+    kaotik::encrypt_kaotik_with(&b"imzali"[..], &mut ct, PW, opts).unwrap();
+    std::fs::write(d.path("a"), ct).unwrap();
+    let err = String::from_utf8(d.run(&["migrate", "-i", "a", "-o", "b"]).stderr).unwrap();
+    assert!(err.contains(&sk.verifying_key().fingerprint()) && err.contains("not carried over"), "{err}");
+    d.ok(&["decrypt", "--mode", "aes", "-i", "b", "-o", "c"]);
+    assert_eq!(d.read("c"), "imzali");
+}

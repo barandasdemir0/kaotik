@@ -223,14 +223,13 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
         };
         let (data, rest) = r.split_at_checked(len as usize).ok_or("Malformed chaff packet body")?;
         r = rest;
-        if let Some(slot) = real.get_mut(u32::from_le_bytes(idx) as usize) {
-            let expected = match &key {
-                Some(k) => hmac256(k, &[&idx, data]),
-                None => sha256(&[password.as_bytes(), &salt, &idx, data]),
-            };
-            if ct_eq(&expected[..16], &tag) {
-                *slot = Some(data);
-            }
+        let expected = match &key {
+            Some(k) => hmac256(k, &[&idx, data]),
+            None => sha256(&[password.as_bytes(), &salt, &idx, data]),
+        };
+        if ct_eq(&expected[..16], &tag) {
+            // Etiketi geçerli ama sayının dışında kalan paket: başlıktaki sayı küçültülmüş.
+            *real.get_mut(u32::from_le_bytes(idx) as usize).ok_or("Chaff header was modified")? = Some(data);
         }
     }
     let real: Option<Vec<&[u8]>> = real.into_iter().collect();
@@ -571,6 +570,11 @@ mod tests {
         assert_eq!(&c[..5], CHAFF_MAGIC_V2);
         assert_eq!(chaff_unpack(&c, PW).unwrap(), data);
         assert!(chaff_unpack(&c, BAD).is_err());
+        // Gerçek paket sayısını küçültmek yükün sonunu sessizce kesemez.
+        assert_eq!(c[21..25], 6u32.to_le_bytes());
+        let mut cut = c.clone();
+        cut[21] = 5;
+        assert_eq!(chaff_unpack(&cut, PW).unwrap_err(), "Chaff header was modified");
 
         let carrier = vec![0x55u8; 40_000];
         let s = stego_embed(&carrier, &data, PW).unwrap();

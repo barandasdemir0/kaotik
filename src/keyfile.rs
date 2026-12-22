@@ -1045,9 +1045,9 @@ pub fn open<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<()
 
 /// Alıcı listesini değiştirir (anahtar yenileme / anahtar kaybı / ekip değişikliği).
 ///
-/// v3'te yalnızca başlık yeniden yazılır: gövde (ve varsa gönderen imzası) olduğu gibi kopyalanır,
+/// v3 ve sonrasında yalnızca başlık yeniden yazılır: gövde (ve varsa gönderen imzası) olduğu gibi kopyalanır,
 /// GiB'larca dosya için bile anlıktır. Gövde burada doğrulanmaz; açılışta doğrulanır. v1/v2 dosyalar
-/// bellekte boru üzerinden çözülüp v3 olarak yeniden şifrelenir (düz metin diske yazılmaz).
+/// bellekte boru üzerinden çözülüp güncel biçimle yeniden şifrelenir (düz metin diske yazılmaz).
 pub fn rekey<R: Read + Send, W: Write + Send>(
     sk: &HybridKemSecretKey,
     new_recipients: &[HybridKemPublicKey],
@@ -1096,7 +1096,11 @@ fn rekey_legacy<R: Read + Send, W: Write + Send>(
         // Açma hatası (bozuk / yanlış anahtar) her zaman öncelikli: yarım düz metinden üretilen
         // çıktı kullanılmamalıdır.
         let opened = opener.join().map_err(|_| Error::Crypto("Rekey failed".into()))?;
-        opened.and(sealed)
+        match (opened, sealed) {
+            // Yazma başarısız olunca boru kapanır: açma tarafındaki BrokenPipe sonuçtur, neden değil.
+            (Err(Error::Io(e)), Err(cause)) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(cause),
+            (opened, sealed) => opened.and(sealed),
+        }
     })
 }
 
@@ -1694,6 +1698,17 @@ mod tests {
         assert_eq!(pt, b"one");
     }
 
+    /// Her yazması başarısız olan hedef.
+    struct FullDisk;
+    impl Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk dolu"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// Eski v1/v2 dosyalarda boyut sayacı ve flush iletimi; v3 rekey etiketli v3 kalır.
     #[test]
     fn legacy_counts_flush_and_v3_rekey_stays_v3() {
@@ -1747,6 +1762,9 @@ mod tests {
             assert_eq!(pt, msg, "{f} rekeyed");
             // Yanlış anahtarla rekey çıktı üretse bile hata döner.
             assert!(rekey(&fresh, &[fresh.public_key()], &ct[..], Vec::new()).is_err());
+            // Çıktı yazılamıyorsa bildirilen hata odur, iç borunun kapanması değil.
+            let err = rekey(&sk, &[fresh.public_key()], &ct[..], FullDisk).unwrap_err().to_string();
+            assert!(err.contains("disk dolu"), "{err}");
             // Bozuk gövde: legacy rekey hatayı bildirir.
             let mut bad = ct.clone();
             let n = bad.len();

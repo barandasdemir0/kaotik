@@ -750,17 +750,31 @@ pub fn verify_file<R: Read>(mut reader: R) -> Result<()> {
         format::FORMAT_AES => {
             if version >= format::VERSION_AES_CHUNKED {
                 let _ = format::read_aes_chunked_start(&mut reader)?;
+                // v8'de son parça dışındaki her parça tam boydur, en az bir parça vardır ve
+                // sonlandırıcıdan sonra veri olamaz (çözücünün kuralları). v4 bunları denetlemez.
+                let v8 = version == format::VERSION_AES_STREAM;
+                let bad = || Error::Format("Malformed AES chunk layout".into());
+                let mut prev = None;
+                let mut skip = Vec::new();
                 loop {
                     let mut len_buf = [0u8; 4];
                     reader.read_exact(&mut len_buf)?;
                     let len = u32::from_le_bytes(len_buf) as usize;
                     if len == 0 {
+                        if v8 && (prev.is_none() || format::fill(&mut reader, &mut [0u8; 1])? != 0) {
+                            return Err(bad());
+                        }
                         break;
                     }
                     if len > MAX_AES_CHUNK_SIZE {
                         return Err(Error::Format("Chunk size exceeds limit".into()));
                     }
-                    let mut skip = vec![0u8; len];
+                    let full = AES_CHUNK_SIZE + crypto::TAG_LEN;
+                    if v8 && (!(crypto::TAG_LEN..=full).contains(&len) || prev.is_some_and(|p| p != full)) {
+                        return Err(bad());
+                    }
+                    prev = Some(len);
+                    skip.resize(len, 0);
                     reader.read_exact(&mut skip)?;
                 }
             } else {
@@ -1284,6 +1298,34 @@ mod tests {
         let mut dec = Vec::new();
         let err = decrypt_aes(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap_err();
         assert!(matches!(err, Error::Format(_)));
+    }
+
+    /// v8 yapısal denetimi çözücüyle aynı düzeni ister.
+    #[test]
+    fn verify_file_checks_the_v8_layout() {
+        let mut ct = Vec::new();
+        encrypt_aes(&b"veri"[..], &mut ct, TEST_PASSWORD).unwrap();
+        let head = ct.len() - 4 - (4 + 4 + crypto::TAG_LEN);
+        let full = AES_CHUNK_SIZE + crypto::TAG_LEN;
+        let layout = |version: u16, lens: &[usize], tail: &[u8]| {
+            let mut f = ct[..head].to_vec();
+            f[4..6].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(format::read_header(&mut &f[..]).unwrap(), (version, format::FORMAT_AES));
+            for &n in lens {
+                f.extend_from_slice(&(n as u32).to_le_bytes());
+                f.resize(f.len() + n, 0);
+            }
+            verify_file(&[&f[..], &[0; 4], tail].concat()[..]).is_ok()
+        };
+        assert!(verify_file(&ct[..]).is_ok());
+        for good in [&[crypto::TAG_LEN][..], &[full], &[full, 20], &[full, full]] {
+            assert!(layout(8, good, b""), "{good:?}");
+            assert!(!layout(8, good, b"x"), "{good:?} + fazla bayt");
+        }
+        for bad in [&[][..], &[15], &[full + 1], &[20, 20], &[20, full]] {
+            assert!(!layout(8, bad, b""), "{bad:?}");
+            assert!(layout(4, bad, b"x"), "v4 {bad:?}");
+        }
     }
 
     #[test]

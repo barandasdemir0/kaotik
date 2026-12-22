@@ -884,7 +884,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             say(&format!("key-encrypted (seal) v{v}, {n} recipient(s), {size} bytes"));
             match v {
                 3 => println!("  sender signature, folder flag and real size are inside the encryption (visible to recipients only)"),
-                _ => println!("  older format; `kaotik rekey` converts it to v3"),
+                _ => println!("  older format; `kaotik rekey` converts it to the current format"),
             }
             println!("  recipients are not identified in the file (no key IDs)");
         }
@@ -1257,7 +1257,7 @@ impl AtomicOutput {
 /// Arşivi önce gizli bir ara klasöre açar, başarıda hedef ada taşır (yarım klasör bırakmaz).
 fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
     let t = std::path::Path::new(target);
-    if t.exists() {
+    if occupied(t) {
         return Err(kaotik::Error::Format(format!("{target} already exists; refusing to overwrite")));
     }
     let dir = t.parent().filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -1360,7 +1360,7 @@ impl Drop for AtomicOutput {
 
 #[cfg(feature = "keyring")]
 fn keyring_store(name: &str, secret: &[u8]) -> kaotik::Result<()> {
-    kaotik::keystore::os::store("kaotik", name, secret)
+    kaotik::keystore::os::store_new("kaotik", name, secret)
 }
 #[cfg(not(feature = "keyring"))]
 fn keyring_store(_: &str, _: &[u8]) -> kaotik::Result<()> {
@@ -1567,9 +1567,14 @@ fn run(env_pw: Option<Zeroizing<String>>) -> kaotik::Result<()> {
     result
 }
 
+/// Yolda bir şey var mı? Hedefi olmayan sembolik bağ da sayılır (`Path::exists` onu görmez).
+fn occupied(path: impl AsRef<std::path::Path>) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Var olan bir anahtar dosyasının üzerine yazılmaz.
 fn refuse_existing(paths: &[&str]) -> kaotik::Result<()> {
-    match paths.iter().find(|p| std::path::Path::new(p).exists()) {
+    match paths.iter().find(|p| occupied(p)) {
         Some(p) => Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key"))),
         None => Ok(()),
     }
@@ -2085,12 +2090,14 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             // CLI ile oluşturulan dosyalar bağlam türetilmiş parolayı, kütüphane/FFI ile
             // oluşturulanlar ham parolayı kullanır: önce CLI biçimi, sonra ham parola denenir.
             let old_ctx = Zeroizing::new(cli_ext::derive_context_password(&old_pwd, None, None, None));
-            let mut meta = None;
+            let (mut meta, mut signer) = (None, None);
             let mut try_decrypt = |pw: &str| -> kaotik::Result<(Zeroizing<Vec<u8>>, String)> {
                 let mut plain = Zeroizing::new(Vec::new());
                 let from = match fmt {
                     kaotik::FORMAT_KAOTIK => {
-                        meta = kaotik::decrypt_kaotik_seekable(io::Cursor::new(&blob), &mut *plain, pw)?.and_then(|i| i.meta);
+                        if let Some(i) = kaotik::decrypt_kaotik_seekable(io::Cursor::new(&blob), &mut *plain, pw)? {
+                            (meta, signer) = (i.meta, i.signer);
+                        }
                         format!("kaotik v{version}")
                     }
                     kaotik::FORMAT_AES => {
@@ -2131,7 +2138,10 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 Ok((v, _)) => v,
                 Err(_) => kaotik::format::VERSION_KAOTIK_STEALTH,
             };
-            create_private(&output)?.write_all(&out)?;
+            write_atomic(&output, |w| Ok(w.write_all(&out)?))?;
+            if let Some(vk) = signer {
+                eprintln!("The signature by {} is not carried over", vk.fingerprint());
+            }
             eprintln!("Migrated: {from} -> {} v{new_ver} (Argon2id).", to.to_lowercase());
             Ok(())
         }

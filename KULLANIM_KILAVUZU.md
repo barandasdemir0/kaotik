@@ -409,8 +409,8 @@ dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
 ```bash
 kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
 ```
-v3 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
-bellekte (diske düz metin yazmadan) v3'e çevrilir.
+v3 ve sonrası dosyalarda yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
+bellekte (diske düz metin yazmadan) güncel biçime çevrilir.
 
 ### Klasör şifreleme
 ```bash

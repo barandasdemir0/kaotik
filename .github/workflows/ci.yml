@@ -63,6 +63,10 @@ jobs:
           components: clippy
       - name: Clippy (warnings are errors)
         run: cargo clippy --offline --features ffi --all-targets -- -D warnings
+      - name: OS keyring feature (in-process store)
+        run: |
+          cargo clippy --offline --features keyring --all-targets -- -D warnings
+          cargo test --release --offline --features keyring --lib keystore
 
   reproducible:
     runs-on: ubuntu-latest

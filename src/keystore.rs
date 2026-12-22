@@ -147,29 +147,112 @@ pub mod os {
         entry(service, account)?.set_secret(secret).map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
+    /// Kayıt yoksa `None`; kilitli ya da erişilemeyen zincir ise hatadır (kayıt yok sayılmaz).
+    fn find(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match entry(service, account)?.get_secret() {
+            Ok(s) => Ok(Some(Zeroizing::new(s))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(Error::Crypto(format!("keyring: {e}"))),
+        }
+    }
+
+    /// [`store`] gibi, ama var olan kaydın üzerine yazmaz.
+    pub fn store_new(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        match find(service, account)? {
+            Some(_) => Err(Error::Format(format!("keyring entry \"{account}\" already exists; refusing to overwrite a key"))),
+            None => store(service, account, secret),
+        }
+    }
+
     pub fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
-        entry(service, account)?
-            .get_secret()
-            .map(Zeroizing::new)
-            .map_err(|e| Error::Crypto(format!("keyring: {e}")))
+        find(service, account)?.ok_or_else(|| Error::Crypto(format!("keyring: no entry \"{account}\"")))
     }
 
     pub fn delete(service: &str, account: &str) -> Result<()> {
         entry(service, account)?.delete_credential().map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
-    /// Kayıtlı cihaz anahtarını döndürür; yoksa yenisini üretip saklar.
+    /// Kayıtlı cihaz anahtarını döndürür; yalnızca kayıt **yoksa** yenisini üretip saklar. Okuma
+    /// hatasında yeni anahtar yazmak, eskisiyle şifrelenmiş her oturumu açılamaz yapardı.
     pub fn device_key(service: &str, account: &str) -> Result<Zeroizing<[u8; 32]>> {
-        if let Ok(k) = load(service, account) {
-            if k.len() == 32 {
-                let mut out = Zeroizing::new([0u8; 32]);
-                out.copy_from_slice(&k);
-                return Ok(out);
-            }
+        if let Some(k) = find(service, account)? {
+            let k: &[u8; 32] =
+                k[..].try_into().map_err(|_| Error::Format("keyring: stored device key has the wrong length".into()))?;
+            return Ok(Zeroizing::new(*k));
         }
         let k = crate::hybrid::generate_key()?;
         store(service, account, &k[..])?;
         Ok(k)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi};
+        use std::{any::Any, collections::HashMap, sync::Mutex};
+
+        /// Süreç içi zincir; "kilitli" hesabı her okumada erişim hatası verir.
+        static DB: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+        struct Mem(String);
+        struct Builder;
+
+        impl CredentialApi for Mem {
+            fn set_password(&self, p: &str) -> keyring::Result<()> {
+                self.set_secret(p.as_bytes())
+            }
+            fn set_secret(&self, s: &[u8]) -> keyring::Result<()> {
+                DB.lock().unwrap().get_or_insert_default().insert(self.0.clone(), s.to_vec());
+                Ok(())
+            }
+            fn get_password(&self) -> keyring::Result<String> {
+                unimplemented!()
+            }
+            fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+                if self.0 == "kilitli" {
+                    return Err(keyring::Error::NoStorageAccess("locked".into()));
+                }
+                DB.lock().unwrap().get_or_insert_default().get(&self.0).cloned().ok_or(keyring::Error::NoEntry)
+            }
+            fn delete_credential(&self) -> keyring::Result<()> {
+                DB.lock().unwrap().get_or_insert_default().remove(&self.0).map(|_| ()).ok_or(keyring::Error::NoEntry)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        impl CredentialBuilderApi for Builder {
+            fn build(&self, _: Option<&str>, _: &str, user: &str) -> keyring::Result<Box<Credential>> {
+                Ok(Box::new(Mem(user.into())))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        #[test]
+        fn existing_or_unreadable_entries_are_never_replaced() {
+            keyring::set_default_credential_builder(Box::new(Builder));
+            let raw = |a: &str| DB.lock().unwrap().as_ref().and_then(|m| m.get(a).cloned());
+
+            let k = device_key("t", "cihaz").unwrap();
+            assert_eq!(*device_key("t", "cihaz").unwrap(), *k);
+            // Zincir kilitliyken yeni anahtar üretilip eskisinin üzerine yazılmaz.
+            store("t", "kilitli", &[7; 32]).unwrap();
+            assert!(device_key("t", "kilitli").is_err() && store_new("t", "kilitli", b"x").is_err());
+            assert_eq!(raw("kilitli").unwrap(), [7; 32]);
+            store("t", "kisa", b"baska").unwrap();
+            assert!(device_key("t", "kisa").is_err());
+            assert_eq!(raw("kisa").unwrap(), b"baska");
+
+            store_new("t", "ad", b"bir").unwrap();
+            assert!(store_new("t", "ad", b"iki").unwrap_err().to_string().contains("already exists"));
+            assert_eq!(&load("t", "ad").unwrap()[..], b"bir");
+            delete("t", "ad").unwrap();
+            assert!(load("t", "ad").is_err() && delete("t", "ad").is_err());
+            store_new("t", "ad", b"iki").unwrap();
+            assert_eq!(&load("t", "ad").unwrap()[..], b"iki");
+        }
     }
 }
 
