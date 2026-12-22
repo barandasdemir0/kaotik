@@ -157,12 +157,16 @@ pub fn update_mutation_seed(base_dir: &Path, digest: &[u8; 32]) -> Result<(), St
     f.write_all(digest).map_err(|e| e.to_string())
 }
 
-/// Durum ve geçmiş dosyaları yalnızca sahibine açık (0600) oluşturulur.
+/// Durum ve geçmiş dosyaları yalnızca sahibine açık (0600) oluşturulur. Çalışma dizininde başkasının
+/// bıraktığı sembolik bağ izlenmez (O_NOFOLLOW): bağın gösterdiği dosya ezilemez.
 fn private_opts() -> fs::OpenOptions {
     let mut o = fs::OpenOptions::new();
     o.write(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     o
 }
 

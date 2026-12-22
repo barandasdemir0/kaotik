@@ -143,6 +143,9 @@ fn match_sequence(lower: &[char], i: usize) -> usize {
     best
 }
 
+const COPY_WINDOW: usize = 256;
+const MAX_ESTIMATED: usize = 1024;
+
 /// `s[i..]` başında aynı karakterin tekrarı (≥3); uzunluk.
 fn match_repeat(chars: &[char], i: usize) -> usize {
     let mut n = 1;
@@ -156,15 +159,55 @@ fn match_repeat(chars: &[char], i: usize) -> usize {
     }
 }
 
-/// `i`'den başlayan ve `i`'den önce de geçen en uzun dizgenin uzunluğu.
+/// `i`'den başlayan ve son [`COPY_WINDOW`] karakter içinde de geçen en uzun dizgenin uzunluğu.
+/// Pencere, çok uzun parolada (ör. `--password-file` ile verilen büyük dosya) süreyi doğrusal tutar.
 fn longest_earlier_copy(s: &[char], i: usize) -> Option<usize> {
-    (0..i)
+    (i.saturating_sub(COPY_WINDOW)..i)
         .map(|j| (0..s.len() - i).take_while(|&k| j + k < i && s[j + k] == s[i + k]).count())
         .max()
 }
 
 /// Parolanın tahmini gücü (bit). Kalıplar ucuz, rastgele karakterler pahalı sayılır.
+///
+/// Soldan sağa ayrıştırmanın göremediği iki dönüşüm de denenir, en ucuzu alınır: her karakteri aynı
+/// sayıda yinelenmiş parola ("AaBbCc", "112233") ve iç içe geçmiş iki dizi ("a1b2c3").
+///
+/// Yalnızca ilk [`MAX_ESTIMATED`] karakter değerlendirilir: sonrası gücü düşüremeyeceğinden sonuç bir
+/// alt sınırdır, çok uzun girdide (`--password-file` ile büyük dosya) süre sabit kalır.
 pub fn estimate_bits(password: &str) -> f64 {
+    let raw: Vec<char> = password.chars().take(MAX_ESTIMATED).collect();
+    let password = &raw.iter().collect::<String>();
+    let mut best = estimate_core(password);
+    let lower: Vec<char> = raw.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    // Eşit uzunlukta yinelemeler: ilk karakterler + log2(k) + (büyük/küçük değişiyorsa) 1 bit.
+    let runs: Vec<(usize, usize)> = lower.chunk_by(|a, b| a == b).scan(0, |at, r| {
+        let s = *at;
+        *at += r.len();
+        Some((s, r.len()))
+    })
+    .collect();
+    if let Some(&(_, k)) = runs.first() {
+        if k >= 2 && runs.len() >= 3 && runs.iter().all(|&(_, n)| n == k) {
+            let head: String = runs.iter().map(|&(s, _)| raw[s]).collect();
+            let case_mix = runs.iter().any(|&(s, n)| raw[s..s + n].iter().any(|&c| c != raw[s]));
+            best = best.min(estimate_core(&head) + (k as f64).log2() + if case_mix { 1.0 } else { 0.0 });
+        }
+    }
+    // İç içe iki dizi: çift ve tek konumlar ayrı ayrı + 1 bit. Yalnızca iki yarı da açıkça kalıpsa
+    // (rastgele maliyetinin yarısından ucuz): rastgele parolayı bölmek sahte kalıplar doğurur.
+    if raw.len() >= 6 {
+        let even: String = raw.iter().step_by(2).collect();
+        let odd: String = raw.iter().skip(1).step_by(2).collect();
+        let random = |h: &str| h.chars().map(char_pool_bits).sum::<f64>();
+        let (e, o) = (estimate_core(&even), estimate_core(&odd));
+        if e < random(&even) / 2.0 && o < random(&odd) / 2.0 {
+            best = best.min(e + o + 1.0);
+        }
+    }
+    best
+}
+
+fn estimate_core(password: &str) -> f64 {
     let raw: Vec<char> = password.chars().collect();
     if raw.is_empty() {
         return 0.0;
@@ -198,7 +241,8 @@ pub fn estimate_bits(password: &str) -> f64 {
             (4, 7.0)
         } else {
             let seq = match_sequence(&lower, i);
-            let rep = match_repeat(&lower, i);
+            // Tekrar büyük/küçük harfe duyarlı: "VvV" rastgele parolada tekrar sayılmaz.
+            let rep = match_repeat(&raw, i);
             if seq >= rep && seq >= 3 {
                 (seq, 4.0 + (seq as f64).log2() + caps(seq))
             } else if rep >= 3 {
@@ -280,6 +324,10 @@ mod tests {
             "qwertyuıopğüasdfghjklşi",
             "ğüşiöçğüşiöçğüşiöç1",
             "x7Qk#x7Qk#x7Qk#x7Qk#9",
+            // Yinelenmiş ve iç içe diziler.
+            "AaBbCcDdEeFfGgHh",
+            "11223344556677889900",
+            "A1b2c3d4e5f6g7h8",
         ] {
             assert!(validate_password(p).is_err(), "{p} ~{:.0} bits", estimate_bits(p));
         }
@@ -292,9 +340,26 @@ mod tests {
             "mavi-kedi-yagmur-kalem-orman",
             "tR7&nQ2!zB8@kW4^",
             "çınar yağmur köprü defne lale",
+            "VvVqE1SkHbn88Hxj",
         ] {
             assert!(validate_password(p).is_ok(), "{p} ~{:.0} bits", estimate_bits(p));
         }
+    }
+
+    #[test]
+    fn long_password_is_estimated_quickly() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let p: String = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b'!' + (x % 90) as u8)
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        assert!(validate_password(&p).is_ok());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
     }
 
     #[test]

@@ -125,6 +125,7 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Orta | Dosya imzası (`sign`) sertifika iletisiyle başlayan içeriği imzalayabiliyordu → sahte kart sertifikası; ters yönde sertifika imzası dosya imzası diye doğrulanıyordu. | İki yönde de reddedilir. |
 | Orta | 885'ten fazla alıcılı imzalı seal dosyası yazılıyor ama SIG çerçeve sınırı (64 KiB) yüzünden açılamıyordu. | SIG sınırı 128 KiB (1024 alıcı); yazıcı sınırı aşan bağlamı reddeder. |
 | Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_history`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
+| Düşük | Parola tahmincisi çok uzun girdide ikinci dereceden yavaşlıyordu (`--password-file` ile 120 KB ≈ 12 s); `--mutating` durum dosyaları çalışma dizinindeki sembolik bağı izleyip gösterdiği dosyayı eziyordu. | İlk 1024 karakter değerlendirilir (alt sınır); durum dosyaları O_NOFOLLOW ile açılır. |
 | Düşük | CLI çıktıları yerinde yazılıyordu: hata ya da kesilmede yarım düz metin / bozuk hedef kalıyordu. | Geçici dosya + fsync + rename; sonlandırıcı sinyalde geçici dosya silinir, klasör açılırken sinyal bitişe ertelenir. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:

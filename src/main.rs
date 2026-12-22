@@ -707,7 +707,7 @@ enum Commands {
         public: String,
     },
     /// Zaman kilidi: dosya ancak yaklaşık bu kadar **sıralı** hesaplamadan sonra açılır (ör. 30m, 24h,
-    /// 7d). Süre bu bilgisayarın hızıyla ölçülür; daha hızlı donanım (≤ ~10×) daha erken açabilir.
+    /// 7d). Süre bu bilgisayarın hızıyla ölçülür; daha hızlı işlemci birkaç kat, özel donanım (ASIC) 50–100 kata kadar daha erken açabilir.
     TimelockLock {
         #[arg(short, long)]
         input: String,
@@ -2841,7 +2841,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             guard.commit(w)?;
             eprintln!(
                 "Locked: {t} sequential steps (~{} on this computer at {rate}/s).\n\
-                 Faster hardware may open it sooner (typically up to ~10x); more cores do not help.",
+                 Faster CPUs may open it a few times sooner, custom hardware (ASIC) up to ~50-100x; more cores do not help.",
                 human_duration(secs)
             );
             Ok(())

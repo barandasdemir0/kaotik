@@ -198,6 +198,20 @@ mod unix {
     }
 
     #[test]
+    fn mutation_files_do_not_follow_planted_links() {
+        let t = Tmp::new("mutlink");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "x").unwrap();
+        std::fs::write(d.join("v1"), "kurbanin dosyasi").unwrap();
+        std::fs::write(d.join("v2"), "kurban").unwrap();
+        std::os::unix::fs::symlink("v1", d.join(".kaotik_mutation_state")).unwrap();
+        std::os::unix::fs::symlink("v2", d.join(".kaotik_mutation_history")).unwrap();
+        let _ = run(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"]);
+        assert_eq!(std::fs::read_to_string(d.join("v1")).unwrap(), "kurbanin dosyasi");
+        assert_eq!(std::fs::read_to_string(d.join("v2")).unwrap(), "kurban");
+    }
+
+    #[test]
     fn interrupted_run_leaves_no_temporary_file() {
         let t = Tmp::new("signal");
         let d = &t.0;

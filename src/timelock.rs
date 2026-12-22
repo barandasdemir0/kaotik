@@ -8,8 +8,8 @@
 //!   adım bir öncekinin sonucuna bağlıdır: çekirdek sayısı, GPU, bulut **hızlandırmaz**; yalnızca
 //!   tek çekirdeğin hızı önemlidir. (N'yi çarpanlarına ayırmak kestirmedir; 2048 bit RSA kadar zordur.)
 //! * t, oluşturan makinenin ölçülen hızına göre seçilir. **Dürüst sınır:** süre bir garanti değil,
-//!   bir tahmindir: özel donanım (ASIC) ya da çok hızlı bir işlemci birkaç kat (tipik tahmin ≤ 10×)
-//!   daha hızlı açabilir. "En az şu kadar sıralı hesap" garantisi verir, takvim tarihi değil.
+//!   bir tahmindir: çok hızlı bir işlemci birkaç kat, VDF için tasarlanmış özel donanım (ASIC)
+//!   50–100 kata kadar daha hızlı açabilir. "En az şu kadar sıralı hesap" garantisi verir, takvim tarihi değil.
 //!
 //! Büyük sayı aritmetiği burada yazılıdır (bağımlılık yok): Montgomery çarpımı (CIOS), genel
 //! bölme kalanı (yalnızca kurulumda), Miller–Rabin asallık testi. Asallar ve φ(N) yalnızca

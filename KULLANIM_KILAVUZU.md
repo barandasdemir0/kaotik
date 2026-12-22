@@ -494,9 +494,9 @@ kaotik timelock-lock -i mektup.txt -o mektup.ktl --duration 24h
 kaotik timelock-open -i mektup.ktl -o mektup.txt     # kesilirse aynı komut kaldığı yerden sürer
 ```
 Dosya, sırayla yapılması gereken T kare alma işleminden sonra açılır (RSW bulmacası). Paralel
-çalıştırmak hızlandırmaz. Süre **bu bilgisayarın** hızıyla ölçülür; çok daha hızlı bir işlemci
-(tipik olarak en çok ~10×) daha erken açabilir. Bu bir "en az bu kadar hesap" garantisidir, saat
-değildir. Kilitleyen kişi anahtarı bildiği için dosyayı anında açabilecek bir kopyayı kendisi
+çalıştırmak hızlandırmaz. Süre **bu bilgisayarın** hızıyla ölçülür; daha hızlı bir işlemci birkaç
+kat, özel VDF donanımı (ASIC) 50–100 kata kadar daha erken açabilir. Bu bir "en az bu kadar hesap"
+garantisidir, saat değildir. Kilitleyen kişi anahtarı bildiği için dosyayı anında açabilecek bir kopyayı kendisi
 tutmamalıdır. `.ktl` dosyası etiketlidir (açmak için N ve T gerekir).
 Bulmaca 2048 bitlik RSA'ya dayanır: kuantum bilgisayara karşı koruma sağlamaz.
 
