@@ -9,11 +9,11 @@
 use crate::crypto::random_bytes;
 use crate::error::{Error, Result};
 use crate::format::fill;
+use crate::par::{batch_len, for_each_mut, read_ahead, run_chunks, Chunk};
 use crate::hybrid::{self, HybridKemPublicKey, HybridKemSecretKey, KEM_CIPHERTEXT_LEN};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use std::io::{Read, Write};
-use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KSTR";
 const VERSION: u8 = 1;
@@ -22,25 +22,16 @@ pub const CHUNK_SIZE: usize = 64 * 1024;
 const TAG_LEN: usize = 16;
 const RECORD: usize = CHUNK_SIZE + TAG_LEN;
 
-fn nonce(prefix: &[u8; PREFIX_LEN], counter: u32, last: bool) -> XNonce {
+fn nonce(prefix: &[u8; PREFIX_LEN], c: &Chunk) -> XNonce {
     let mut n = [0u8; 24];
     n[..PREFIX_LEN].copy_from_slice(prefix);
-    n[PREFIX_LEN..23].copy_from_slice(&counter.to_be_bytes());
-    n[23] = last as u8;
+    n[PREFIX_LEN..23].copy_from_slice(&(c.index as u32).to_be_bytes());
+    n[23] = c.last as u8;
     XNonce::from(n)
 }
 
 fn header_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Vec<u8> {
     [&MAGIC[..], &[VERSION], prefix, aad].concat()
-}
-
-/// Bir parça: tampon (düz metin + etiket yeri), uzunluk, sayaç, son-parça bayrağı.
-/// Tamponlar toplu işler arasında yeniden kullanılır ve bırakılırken sıfırlanır.
-struct Chunk {
-    buf: Zeroizing<Vec<u8>>,
-    len: usize,
-    counter: u32,
-    last: bool,
 }
 
 /// Bir akışın parça şifreleyicisi: anahtar, nonce öneki ve her parçanın bağlandığı AAD.
@@ -53,10 +44,11 @@ struct ChunkCipher {
 impl ChunkCipher {
     /// Yerinde şifreler; `len` etiketi de kapsayacak biçimde büyür.
     fn seal(&self, c: &mut Chunk) -> Result<()> {
+        let nonce = nonce(&self.prefix, c);
         let (msg, tag_slot) = c.buf.split_at_mut(c.len);
         let tag = self
             .cipher
-            .encrypt_inout_detached(&nonce(&self.prefix, c.counter, c.last), &self.aad, msg.into())
+            .encrypt_inout_detached(&nonce, &self.aad, msg.into())
             .map_err(|_| Error::Crypto("Encryption failed".into()))?;
         tag_slot[..TAG_LEN].copy_from_slice(&tag);
         c.len += TAG_LEN;
@@ -65,10 +57,11 @@ impl ChunkCipher {
 
     /// Doğrulayıp yerinde çözer (`len` en az [`TAG_LEN`]); `len` düz metin boyu olur.
     fn open(&self, c: &mut Chunk) -> Result<()> {
+        let nonce = nonce(&self.prefix, c);
         let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - TAG_LEN);
         let tag = <&chacha20poly1305::Tag>::try_from(&*tag).map_err(|_| bad())?;
         self.cipher
-            .decrypt_inout_detached(&nonce(&self.prefix, c.counter, c.last), &self.aad, msg.into(), tag)
+            .decrypt_inout_detached(&nonce, &self.aad, msg.into(), tag)
             .map_err(|_| bad())?;
         c.len -= TAG_LEN;
         Ok(())
@@ -79,54 +72,22 @@ fn bad() -> Error {
     Error::Crypto("Decryption failed".into())
 }
 
-/// Toplu iş döngüsü: `read` sıradaki parçayı doldurur (`len`, `last`), `work` parçaları çekirdeklere
-/// dağıtılmış olarak işler, `write` sırayla yazar. `last` işaretli parçadan sonra durur.
-fn run(
-    mut read: impl FnMut(&mut Chunk) -> Result<()>,
-    work: impl Fn(&mut Chunk) -> Result<()> + Sync + Send,
-    mut write: impl FnMut(&Chunk) -> Result<()>,
-) -> Result<()> {
-    let new = |_| Chunk { buf: Zeroizing::new(vec![0u8; RECORD]), len: 0, counter: 0, last: false };
-    let mut batch: Vec<Chunk> = (0..crate::par::batch_len()).map(new).collect();
-    let mut counter: u32 = 0;
-    let mut done = false;
-    while !done {
-        let mut n = 0;
-        while n < batch.len() && !done {
-            let c = &mut batch[n];
-            c.counter = counter;
-            read(c)?;
-            done = c.last;
-            if !done {
-                counter = counter.checked_add(1).ok_or_else(|| Error::Crypto("Stream too long".into()))?;
-            }
-            n += 1;
-        }
-        crate::par::for_each_mut(&mut batch[..n], &work)?;
-        batch[..n].iter().try_for_each(&mut write)?;
-    }
-    Ok(())
+/// Toplu iş: çekirdek başına parçalar, tampon boyu, sayaç sınırı (nonce'ta 32 bit).
+fn plan() -> (usize, usize, u64) {
+    (batch_len(), RECORD, u32::MAX.into())
 }
 
 /// 32 baytlık anahtarla akışı şifreler. Parçalar toplu olarak okunur, çekirdeklere dağıtılıp
 /// yerinde şifrelenir ve sırayla yazılır (çıktı tek çekirdekli sürümle aynı biçimdedir).
-pub fn seal_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut w: W) -> Result<()> {
+pub fn seal_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], r: R, mut w: W) -> Result<()> {
     let mut prefix = [0u8; PREFIX_LEN];
     random_bytes(&mut prefix)?;
     let cc = ChunkCipher { cipher: XChaCha20Poly1305::new(key.into()), prefix, aad: header_aad(&prefix, aad) };
     w.write_all(&header_aad(&prefix, b""))?;
-    // İleri okuma tamponu: bir parçanın son parça olup olmadığı bir sonrakinin boşluğundan anlaşılır.
-    let mut look = Zeroizing::new(vec![0u8; RECORD]);
-    let mut look_len = fill(&mut r, &mut look[..CHUNK_SIZE])?;
-    run(
-        |c| {
-            std::mem::swap(&mut c.buf, &mut look);
-            c.len = look_len;
-            look_len = if c.len == CHUNK_SIZE { fill(&mut r, &mut look[..CHUNK_SIZE])? } else { 0 };
-            c.last = look_len == 0;
-            Ok(())
-        },
-        |c| cc.seal(c),
+    run_chunks(
+        plan(),
+        read_ahead(r, CHUNK_SIZE, RECORD)?,
+        |b| for_each_mut(b, |c| cc.seal(c)),
         |c| {
             w.write_all(&(c.len as u32).to_be_bytes())?;
             Ok(w.write_all(&c.buf[..c.len])?)
@@ -155,7 +116,8 @@ pub fn open_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut 
     let prefix: [u8; PREFIX_LEN] = hdr[5..].try_into().expect("19");
     let cc = ChunkCipher { cipher: XChaCha20Poly1305::new(key.into()), prefix, aad: header_aad(&prefix, aad) };
     let mut next = read_len(&mut r)?;
-    run(
+    run_chunks(
+        plan(),
         |c| {
             c.len = next.filter(|len| (TAG_LEN..=RECORD).contains(len)).ok_or_else(bad)?;
             if fill(&mut r, &mut c.buf[..c.len])? != c.len {
@@ -169,7 +131,7 @@ pub fn open_stream<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r: R, mut 
             }
             Ok(())
         },
-        |c| cc.open(c),
+        |b| for_each_mut(b, |c| cc.open(c)),
         |c| Ok(w.write_all(&c.buf[..c.len])?),
     )?;
     Ok(w.flush()?)
@@ -185,13 +147,14 @@ pub fn seal_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r:
     random_bytes(&mut prefix)?;
     let cc = stealth_cipher(key, prefix, aad);
     w.write_all(&prefix)?;
-    run(
+    run_chunks(
+        plan(),
         |c| {
             c.len = fill(&mut r, &mut c.buf[..CHUNK_SIZE])?;
             c.last = c.len < CHUNK_SIZE;
             Ok(())
         },
-        |c| cc.seal(c),
+        |b| for_each_mut(b, |c| cc.seal(c)),
         |c| Ok(w.write_all(&c.buf[..c.len])?),
     )?;
     Ok(w.flush()?)
@@ -208,7 +171,8 @@ pub fn open_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r:
         return Err(bad());
     }
     let cc = stealth_cipher(key, prefix, aad);
-    run(
+    run_chunks(
+        plan(),
         |c| {
             c.len = fill(&mut r, &mut c.buf[..RECORD])?;
             c.last = c.len < RECORD;
@@ -217,7 +181,7 @@ pub fn open_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r:
             }
             Ok(())
         },
-        |c| cc.open(c),
+        |b| for_each_mut(b, |c| cc.open(c)),
         |c| Ok(w.write_all(&c.buf[..c.len])?),
     )?;
     Ok(w.flush()?)

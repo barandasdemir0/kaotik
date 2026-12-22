@@ -57,12 +57,8 @@ fn rs_remainder(data: &[u8], div: &[u8]) -> Vec<u8> {
 
 /// Sürümdeki veri+RS modülü sayısı (bit).
 fn raw_modules(v: usize) -> usize {
-    let mut r = (16 * v + 128) * v + 64;
-    if v >= 2 {
-        let na = v / 7 + 2;
-        r -= (25 * na - 10) * na - 55;
-    }
-    r
+    // Hizalama deseni (sürüm ≥ 2, bu aralıkta tek tane) 25 modül kaplar.
+    (16 * v + 128) * v + 64 - if v >= 2 { 25 } else { 0 }
 }
 
 fn data_capacity(v: usize) -> usize {
@@ -93,7 +89,7 @@ impl Qr {
     /// `mask` verilirse o maske kullanılır (test için).
     pub fn encode_with(data: &[u8], mask: Option<u8>) -> Result<Self> {
         let v = (1..=6)
-            .find(|&v| 4 + 8 + data.len() * 8 <= data_capacity(v) * 8)
+            .find(|&v| data.len() + 2 <= data_capacity(v))
             .ok_or_else(|| Error::Format("Too much data for the built-in QR encoder".into()))?;
         let codewords = Self::codewords(data, v);
         let size = 17 + 4 * v;
@@ -119,57 +115,21 @@ impl Qr {
 
     fn codewords(data: &[u8], v: usize) -> Vec<u8> {
         let cap = data_capacity(v);
-        let mut bits: Vec<bool> = Vec::with_capacity(cap * 8);
-        let push = |val: u32, n: usize, bits: &mut Vec<bool>| {
-            for i in (0..n).rev() {
-                bits.push((val >> i) & 1 == 1);
-            }
-        };
-        push(0b0100, 4, &mut bits);
-        push(data.len() as u32, 8, &mut bits);
-        for &b in data {
-            push(b as u32, 8, &mut bits);
+        // Kip (4 bit: 0100) || uzunluk (8 bit) || veri || bitiş (4 bit: 0000), sonra dolgu baytları.
+        let mut bytes = vec![0x40u8];
+        for b in std::iter::once(data.len() as u8).chain(data.iter().copied()) {
+            *bytes.last_mut().expect("not empty") |= b >> 4;
+            bytes.push(b << 4);
         }
-        let term = (cap * 8 - bits.len()).min(4);
-        push(0, term, &mut bits);
-        let pad = (8 - bits.len() % 8) % 8;
-        push(0, pad, &mut bits);
-        let mut bytes: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b as u8)).collect();
-        for p in [0xECu8, 0x11].iter().cycle() {
-            if bytes.len() >= cap {
-                break;
-            }
-            bytes.push(*p);
-        }
-        // Bloklara böl, her bloğa RS ekle, iç içe diz.
-        let nb = BLOCKS[v - 1];
-        let ecc = ECC_PER_BLOCK[v - 1];
-        let raw = raw_modules(v) / 8;
-        let short_len = raw / nb - ecc;
-        let n_short = nb - raw % nb;
-        let div = rs_divisor(ecc);
-        let mut blocks: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(nb);
-        let mut off = 0;
-        for i in 0..nb {
-            let len = short_len + usize::from(i >= n_short);
-            let d = &bytes[off..off + len];
-            off += len;
-            blocks.push((d, rs_remainder(d, &div)));
-        }
-        let mut out = Vec::with_capacity(raw);
-        for i in 0..=short_len {
-            for (d, _) in &blocks {
-                if i < d.len() {
-                    out.push(d[i]);
-                }
-            }
-        }
-        for i in 0..ecc {
-            for (_, e) in &blocks {
-                out.push(e[i]);
-            }
-        }
-        out
+        bytes.extend([0xECu8, 0x11].iter().cycle().take(cap - bytes.len()));
+        // Bloklara böl (bu sürümlerde hepsi eşit boyda), her bloğa RS ekle, iç içe diz.
+        let len = cap / BLOCKS[v - 1];
+        let div = rs_divisor(ECC_PER_BLOCK[v - 1]);
+        let blocks: Vec<&[u8]> = bytes.chunks(len).collect();
+        let eccs: Vec<Vec<u8>> = blocks.iter().map(|d| rs_remainder(d, &div)).collect();
+        let data_part = (0..len).flat_map(|i| blocks.iter().map(move |d| d[i]));
+        let ecc_part = (0..div.len()).flat_map(|i| eccs.iter().map(move |e| e[i]));
+        data_part.chain(ecc_part).collect()
     }
 
     fn set_fn(&mut self, x: usize, y: usize, dark: bool) {

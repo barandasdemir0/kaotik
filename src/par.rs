@@ -5,6 +5,9 @@
 //! bayt aynıdır. Veri yarışı derleyici tarafından engellenir (`Send`/`Sync`), `unsafe` yoktur.
 //! wasm32 gibi iş parçacığı olmayan hedeflerde otomatik olarak tek çekirdeğe düşer.
 use crate::error::{Error, Result};
+use crate::format::fill;
+use std::io::Read;
+use zeroize::Zeroizing;
 
 /// Kullanılacak iş parçacığı sayısı (en fazla 16).
 pub(crate) fn workers() -> usize {
@@ -57,6 +60,67 @@ where
     })
 }
 
+/// Yerinde şifrelenen/çözülen parça. Tampon toplu işler arasında yeniden kullanılır, bırakılırken
+/// sıfırlanır.
+pub(crate) struct Chunk {
+    pub buf: Zeroizing<Vec<u8>>,
+    pub len: usize,
+    pub index: u64,
+    pub last: bool,
+}
+
+impl Chunk {
+    pub fn new(size: usize) -> Self {
+        Self { buf: Zeroizing::new(vec![0u8; size]), len: 0, index: 0, last: false }
+    }
+}
+
+/// Tüm parçalı biçimlerin ortak döngüsü. `read` sıradaki parçayı doldurur (`len`, `last`; `index`
+/// hazırdır), `work` en çok `count` parçalık toplu işi yapar, `write` sırayla yazar. `last`
+/// işaretli parçadan sonra durur; son olmayan bir parça `max_index`'e ulaşırsa hata verir
+/// (nonce sayacı taşamaz).
+pub(crate) fn run_chunks(
+    (count, size, max_index): (usize, usize, u64),
+    mut read: impl FnMut(&mut Chunk) -> Result<()>,
+    work: impl Fn(&mut [Chunk]) -> Result<()>,
+    mut write: impl FnMut(&Chunk) -> Result<()>,
+) -> Result<()> {
+    let mut batch: Vec<Chunk> = (0..count).map(|_| Chunk::new(size)).collect();
+    let mut index = 0u64;
+    let mut done = false;
+    while !done {
+        let mut n = 0;
+        while n < batch.len() && !done {
+            let c = &mut batch[n];
+            c.index = index;
+            read(c)?;
+            done = c.last;
+            if !done && index == max_index {
+                return Err(Error::Format("Too many chunks".into()));
+            }
+            index = index.wrapping_add(1);
+            n += 1;
+        }
+        work(&mut batch[..n])?;
+        batch[..n].iter().try_for_each(&mut write)?;
+    }
+    Ok(())
+}
+
+/// [`run_chunks`] için `size` baytlık düz metin parçaları okuyan `read`. Son parça ileri okumayla
+/// anlaşılır; boş girdi tek boş parçadır. `room`: parça tamponlarının boyu.
+pub(crate) fn read_ahead<R: Read>(mut r: R, size: usize, room: usize) -> Result<impl FnMut(&mut Chunk) -> Result<()>> {
+    let mut look = Zeroizing::new(vec![0u8; room]);
+    let mut look_len = fill(&mut r, &mut look[..size])?;
+    Ok(move |c: &mut Chunk| {
+        std::mem::swap(&mut c.buf, &mut look);
+        c.len = look_len;
+        look_len = if c.len == size { fill(&mut r, &mut look[..size])? } else { 0 };
+        c.last = look_len == 0;
+        Ok(())
+    })
+}
+
 /// `a` ile `b`'yi eşzamanlı çalıştırır (`a` ayrı iş parçacığında). Tek çekirdekte sırayla.
 /// `a`'daki panik çağırana aynen iletilir.
 pub(crate) fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
@@ -79,6 +143,34 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Son parça sınırdaki numarayı kullanabilir; ondan sonrası reddedilir. Toplu iş boyu sonucu değiştirmez.
+    #[test]
+    fn run_chunks_stops_at_the_index_limit() {
+        for count in 1..5 {
+            let run = |total: usize, max: u64| {
+                let mut seen = Vec::new();
+                let data = vec![7u8; total];
+                let read = read_ahead(&data[..], 2, 3)?;
+                run_chunks((count, 3, max), read, |b| {
+                    b.iter_mut().for_each(|c| c.buf[0] += 1);
+                    Ok(())
+                }, |c| {
+                    seen.push((c.index, c.buf[..c.len].to_vec(), c.last));
+                    Ok(())
+                })
+                .map(|()| seen)
+            };
+            let want = vec![(0, vec![8, 7], false), (1, vec![8, 7], false), (2, vec![8], true)];
+            assert_eq!(run(5, 2).unwrap(), want, "count {count}");
+            assert_eq!(run(5, 9).unwrap(), want, "count {count}");
+            assert_eq!(run(4, 9).unwrap()[1], (1, vec![8, 7], true));
+            assert_eq!(run(0, 0).unwrap(), vec![(0, vec![], true)]);
+            assert!(matches!(run(5, 1), Err(Error::Format(_))));
+        }
+    }
+
     #[test]
     fn parallel_matches_serial_and_reports_errors() {
         let mut v: Vec<u64> = (0..10_000).collect();

@@ -18,6 +18,19 @@ pub(crate) fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
     Ok(n)
 }
 
+/// Tam `N` bayt okur.
+pub(crate) fn read_array<const N: usize, R: Read + ?Sized>(r: &mut R) -> std::io::Result<[u8; N]> {
+    let mut b = [0u8; N];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn read_rest<R: Read + ?Sized>(r: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    r.read_to_end(&mut v)?;
+    Ok(v)
+}
+
 pub const MAGIC: &[u8; 4] = b"KAOS";
 
 /// Gizli (stealth, v12) kaotik biçim: dosyada sürüm yazmaz; bu değer yalnızca anahtar
@@ -71,17 +84,12 @@ pub fn write_header<W: Write>(w: &mut W, version: u16, format_byte: u8) -> Resul
 
 /// (version, format_byte) döner. Eski dosyalar v2, yeni kaotik/aes v3.
 pub fn read_header<R: Read>(r: &mut R) -> Result<(u16, u8)> {
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    if &read_array(r)? != MAGIC {
         return Err(Error::Format("Invalid magic".into()));
     }
-    let mut ver = [0u8; 2];
-    r.read_exact(&mut ver)?;
-    let version = u16::from_le_bytes(ver);
-    let mut fmt = [0u8; 1];
-    r.read_exact(&mut fmt)?;
-    Ok((version, fmt[0]))
+    let version = u16::from_le_bytes(read_array(r)?);
+    let [format_byte] = read_array(r)?;
+    Ok((version, format_byte))
 }
 
 /// v3: salt(32) + kdf(1) + nonce(12) + ciphertext. v2: salt + nonce + ct (kdf=PBKDF2).
@@ -92,32 +100,20 @@ pub fn write_kaotik_payload<W: Write>(
     nonce: &[u8; NONCE_LEN],
     ciphertext_with_tag: &[u8],
 ) -> Result<()> {
-    w.write_all(salt)?;
-    w.write_all(&[kdf])?;
-    w.write_all(nonce)?;
-    w.write_all(ciphertext_with_tag)?;
-    Ok(())
+    write_aes_chunked_start(w, salt, kdf, nonce)?;
+    Ok(w.write_all(ciphertext_with_tag)?)
 }
 
-/// version >= 3 ise kdf byte okunur, yoksa kdf = 0 (PBKDF2).
-pub fn read_kaotik_payload<R: Read>(
-    r: &mut R,
-    version: u16,
-) -> Result<KaotikPayload> {
-    let mut salt = [0u8; SALT_LEN];
-    r.read_exact(&mut salt)?;
-    let kdf = if version >= VERSION_CURRENT {
-        let mut b = [0u8; 1];
-        r.read_exact(&mut b)?;
-        b[0]
-    } else {
-        0 // eski format: PBKDF2
-    };
-    let mut nonce = [0u8; NONCE_LEN];
-    r.read_exact(&mut nonce)?;
-    let mut ciphertext = Vec::new();
-    r.read_to_end(&mut ciphertext)?;
-    Ok((salt, kdf, nonce, ciphertext))
+/// `salt(32) || [sürüm ≥ 3: kdf(1)] || nonce(12)`; eski sürümde kdf = 0 (PBKDF2).
+pub(crate) fn read_start<R: Read + ?Sized>(r: &mut R, version: u16) -> Result<([u8; SALT_LEN], u8, [u8; NONCE_LEN])> {
+    let salt = read_array(r)?;
+    let [kdf] = if version >= VERSION_CURRENT { read_array(r)? } else { [0] };
+    Ok((salt, kdf, read_array(r)?))
+}
+
+pub fn read_kaotik_payload<R: Read>(r: &mut R, version: u16) -> Result<KaotikPayload> {
+    let (salt, kdf, nonce) = read_start(r, version)?;
+    Ok((salt, kdf, nonce, read_rest(r)?))
 }
 
 // NIST Kyber-768: ct (değişken) + nonce (12) + aes_gcm_ciphertext
@@ -140,19 +136,13 @@ const MAX_KEM_CT_LEN: usize = 2048;
 pub fn read_kyber_payload<R: Read>(
     r: &mut R,
 ) -> Result<(Vec<u8>, [u8; NONCE_LEN], Vec<u8>)> {
-    let mut ct_len_buf = [0u8; 4];
-    r.read_exact(&mut ct_len_buf)?;
-    let ct_len = u32::from_le_bytes(ct_len_buf) as usize;
+    let ct_len = u32::from_le_bytes(read_array(r)?) as usize;
     if ct_len > MAX_KEM_CT_LEN {
         return Err(Error::Format("Invalid Kyber ciphertext length".into()));
     }
     let mut kem_ct = vec![0u8; ct_len];
     r.read_exact(&mut kem_ct)?;
-    let mut nonce = [0u8; NONCE_LEN];
-    r.read_exact(&mut nonce)?;
-    let mut ciphertext = Vec::new();
-    r.read_to_end(&mut ciphertext)?;
-    Ok((kem_ct, nonce, ciphertext))
+    Ok((kem_ct, read_array(r)?, read_rest(r)?))
 }
 
 /// AES chunked: salt(32) + kdf(1) + base_nonce(12); sonra her blok için len(4 LE) + ciphertext.
@@ -171,13 +161,7 @@ pub fn write_aes_chunked_start<W: Write>(
 pub fn read_aes_chunked_start<R: Read>(
     r: &mut R,
 ) -> Result<([u8; SALT_LEN], u8, [u8; NONCE_LEN])> {
-    let mut salt = [0u8; SALT_LEN];
-    r.read_exact(&mut salt)?;
-    let mut kdf = [0u8; 1];
-    r.read_exact(&mut kdf)?;
-    let mut base_nonce = [0u8; NONCE_LEN];
-    r.read_exact(&mut base_nonce)?;
-    Ok((salt, kdf[0], base_nonce))
+    read_start(r, VERSION_AES_CHUNKED)
 }
 
 /// Gizli anahtar dosyası. v2: salt(32)+nonce(12)+ct. v3: version(1)=3 + salt(32)+kdf(1)+nonce(12)+ct.
@@ -202,33 +186,14 @@ pub fn write_encrypted_secret_key<W: Write + ?Sized>(
     Ok(())
 }
 
-/// version_byte: 3 = yeni (salt,kdf,nonce,ct), değilse eski (ilk okunan byte tuzun parçası: salt 31 okumak gerekir).
-pub fn read_encrypted_secret_key<R: Read + ?Sized>(
-    r: &mut R,
-) -> Result<EncryptedSecretKeyPayload> {
-    let mut first = [0u8; 1];
-    r.read_exact(&mut first)?;
-    let version = first[0];
-    if version == 3 {
-        let mut salt = [0u8; SALT_LEN];
-        r.read_exact(&mut salt)?;
-        let mut kdf = [0u8; 1];
-        r.read_exact(&mut kdf)?;
-        let mut nonce = [0u8; NONCE_LEN];
-        r.read_exact(&mut nonce)?;
-        let mut encrypted = Vec::new();
-        r.read_to_end(&mut encrypted)?;
-        return Ok((3, salt, kdf[0], nonce, encrypted));
-    }
-    // Eski format: first byte tuzun ilk byte'ı; 31 tuz, 12 nonce, kalan ct
-    let mut salt = [0u8; SALT_LEN];
-    salt[0] = first[0];
-    r.read_exact(&mut salt[1..])?;
-    let mut nonce = [0u8; NONCE_LEN];
-    r.read_exact(&mut nonce)?;
-    let mut encrypted = Vec::new();
-    r.read_to_end(&mut encrypted)?;
-    Ok((2, salt, 0, nonce, encrypted))
+/// İlk bayt 3 ise yeni biçim (salt, kdf, nonce, ct); değilse eskidir ve o bayt tuzun ilk baytıdır.
+pub fn read_encrypted_secret_key<R: Read + ?Sized>(r: &mut R) -> Result<EncryptedSecretKeyPayload> {
+    let [first] = read_array(r)?;
+    let (version, (salt, kdf, nonce)) = match first {
+        3 => (3, read_start(r, VERSION_CURRENT)?),
+        _ => (2, read_start(&mut (&[first][..]).chain(&mut *r), VERSION_LEGACY)?),
+    };
+    Ok((version, salt, kdf, nonce, read_rest(r)?))
 }
 
 #[cfg(test)]

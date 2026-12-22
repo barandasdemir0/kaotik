@@ -21,13 +21,15 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KTLK";
 const VERSION: u8 = 1;
+const CHECKPOINT: &[u8] = b"KTLC\x01";
 const PRIME_BITS: usize = 1024;
 const N_LIMBS: usize = 2 * PRIME_BITS / 64;
 const AAD: &[u8] = b"kaotik timelock v1";
 
 // ───────────────────────────── Büyük sayılar (küçük uçlu u64) ─────────────────────────────
 
-type Big = Vec<u64>;
+/// Bırakılırken sıfırlanır: asallar, φ(N) ve ara değerler bellekte kopya bırakmaz.
+type Big = Zeroizing<Vec<u64>>;
 
 fn trim(mut a: Big) -> Big {
     while a.len() > 1 && *a.last().expect("len>1") == 0 {
@@ -58,7 +60,7 @@ fn sub_in_place(a: &mut [u64], b: &[u64]) {
 }
 
 fn mul(a: &[u64], b: &[u64]) -> Big {
-    let mut r = vec![0u64; a.len() + b.len()];
+    let mut r: Big = vec![0u64; a.len() + b.len()].into();
     for (i, &x) in a.iter().enumerate() {
         let mut c = 0u128;
         for (j, &y) in b.iter().enumerate() {
@@ -86,7 +88,7 @@ fn bit(a: &[u64], i: usize) -> bool {
 
 /// a mod m (bit bit kaydırarak çıkarma; yalnızca kurulumda, birkaç ms).
 fn rem(a: &[u64], m: &[u64]) -> Big {
-    let mut r: Big = vec![0u64; m.len() + 1];
+    let mut r: Big = vec![0u64; m.len() + 1].into();
     for i in (0..bits(a)).rev() {
         // r = 2r + bit
         let mut carry = bit(a, i) as u64;
@@ -107,7 +109,7 @@ fn mulmod(a: &[u64], b: &[u64], m: &[u64]) -> Big {
 }
 
 fn from_be(b: &[u8]) -> Big {
-    let mut v = vec![0u64; b.len().div_ceil(8).max(1)];
+    let mut v: Big = vec![0u64; b.len().div_ceil(8).max(1)].into();
     for (i, &x) in b.iter().rev().enumerate() {
         v[i / 8] |= (x as u64) << (8 * (i % 8));
     }
@@ -133,7 +135,7 @@ struct Mont {
 
 impl Mont {
     fn new(m: &[u64]) -> Self {
-        let m = trim(m.to_vec());
+        let m = trim(m.to_vec().into());
         let n = m.len();
         // −m⁻¹ mod 2⁶⁴ (Newton).
         let mut inv = 1u64;
@@ -147,8 +149,27 @@ impl Mont {
     }
 
     fn mul(&self, a: &[u64], b: &[u64]) -> Big {
+        let mut t = Big::default();
+        self.mul_into(&mut t, a, b);
+        t.truncate(self.n);
+        t
+    }
+
+    /// `x`'in `k` kez ardışık karesi. İki tampon dönüşümlü kullanılır: adım başına bellek ayırmak
+    /// (ve silmek) dürüst açanı yavaşlatır, saldırganı değil.
+    fn square(&self, x: &mut Big, k: u64) {
+        let mut t = Big::default();
+        for _ in 0..k {
+            self.mul_into(&mut t, x, x);
+            std::mem::swap(x, &mut t);
+        }
+    }
+
+    /// `t = a·b·R⁻¹ mod m`; `t` iki sıfır basamak fazlasıyla `n + 2` uzunluktadır.
+    fn mul_into(&self, t: &mut Big, a: &[u64], b: &[u64]) {
         let n = self.n;
-        let mut t = vec![0u64; n + 2];
+        t.resize(n + 2, 0);
+        t.fill(0);
         for i in 0..n {
             let bi = b.get(i).copied().unwrap_or(0) as u128;
             let mut c = 0u128;
@@ -172,12 +193,9 @@ impl Mont {
             t[n] = t[n + 1] + (s >> 64) as u64;
             t[n + 1] = 0;
         }
-        t.truncate(n + 1);
-        if cmp(&t, &self.m) != std::cmp::Ordering::Less {
-            sub_in_place(&mut t, &self.m);
+        if cmp(t, &self.m) != std::cmp::Ordering::Less {
+            sub_in_place(t, &self.m);
         }
-        t.truncate(n);
-        t
     }
 
     fn to(&self, a: &[u64]) -> Big {
@@ -218,7 +236,7 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
     if SMALL_PRIMES.iter().any(|&p| rem_small(n, p) == 0) {
         return Ok(false);
     }
-    let mut d = Zeroizing::new(n.to_vec()); // asal adayı gizli
+    let mut d = Big::new(n.to_vec());
     d[0] -= 1; // n tek
     let nm1 = d.clone();
     let mut s = 0;
@@ -254,14 +272,14 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
     Ok(true)
 }
 
-fn random_prime(bits_len: usize) -> Result<Zeroizing<Big>> {
+fn random_prime(bits_len: usize) -> Result<Big> {
     loop {
         let mut b = Zeroizing::new(vec![0u8; bits_len / 8]);
         random_bytes(&mut b)?;
         b[0] |= 0xc0; // üst iki bit: N tam 2048 bit olsun
         let last = b.len() - 1;
         b[last] |= 1;
-        let c = Zeroizing::new(from_be(&b));
+        let c = from_be(&b);
         if probably_prime(&c, 40)? {
             return Ok(c);
         }
@@ -277,8 +295,8 @@ fn derive_key(n_be: &[u8], t: u64, b: &[u64]) -> Zeroizing<[u8; 32]> {
     h.update(b"kaotik-timelock-v1");
     h.update(n_be);
     h.update(t.to_be_bytes());
-    h.update(to_be(b, N_LIMBS * 8));
-    let d = h.finalize();
+    h.update(Zeroizing::new(to_be(b, N_LIMBS * 8)));
+    let d: Zeroizing<[u8; 64]> = Zeroizing::new(h.finalize().into());
     let mut k = Zeroizing::new([0u8; 32]);
     k.copy_from_slice(&d[..32]);
     k
@@ -298,9 +316,7 @@ pub fn squarings_per_second(ms: u64) -> Result<u64> {
     let start = std::time::Instant::now();
     let mut done = 0u64;
     while start.elapsed().as_millis() < ms as u128 {
-        for _ in 0..1000 {
-            x = mont.mul(&x, &x);
-        }
+        mont.square(&mut x, 1000);
         done += 1000;
     }
     std::hint::black_box(&x);
@@ -323,17 +339,15 @@ pub fn lock<R: Read, W: Write>(t: u64, r: R, mut w: W) -> Result<()> {
             continue;
         }
         // φ(N) = (p−1)(q−1);  e = 2^t mod φ;  b = 2^e mod N  (hızlı yol, yalnızca oluşturanda).
-        let mut pm1 = Zeroizing::new(p.to_vec());
+        let (mut pm1, mut qm1) = (p.clone(), q.clone());
         pm1[0] -= 1;
-        let mut qm1 = Zeroizing::new(q.to_vec());
         qm1[0] -= 1;
-        let phi = Zeroizing::new(mul(&pm1, &qm1));
-        let mut e = Zeroizing::new(vec![1u64]);
-        let two = [2u64];
+        let phi = mul(&pm1, &qm1);
+        let mut e = Big::new(vec![1]);
         for i in (0..64 - t.leading_zeros()).rev() {
-            e = Zeroizing::new(mulmod(&e, &e, &phi));
+            e = mulmod(&e, &e, &phi);
             if (t >> i) & 1 == 1 {
-                e = Zeroizing::new(mulmod(&e, &two, &phi));
+                e = mulmod(&e, &[2], &phi);
             }
         }
         let b = Mont::new(&n).pow(&[2], &e);
@@ -341,13 +355,13 @@ pub fn lock<R: Read, W: Write>(t: u64, r: R, mut w: W) -> Result<()> {
     };
     let n_be = to_be(&n, N_LIMBS * 8);
     let key = derive_key(&n_be, t, &b);
-    let mut hdr = Vec::with_capacity(5 + 8 + n_be.len());
-    hdr.extend_from_slice(MAGIC);
-    hdr.push(VERSION);
-    hdr.extend_from_slice(&t.to_be_bytes());
-    hdr.extend_from_slice(&n_be);
+    let hdr = header(t, &n_be);
     w.write_all(&hdr)?;
     crate::stream::seal_stream_stealth(&key, &[AAD, &hdr[..]].concat(), r, w)
+}
+
+fn header(t: u64, n_be: &[u8]) -> Vec<u8> {
+    [&MAGIC[..], &[VERSION], &t.to_be_bytes(), n_be].concat()
 }
 
 /// Başlık: (t, N).
@@ -393,26 +407,20 @@ impl Solver {
     /// En fazla `steps` adım ilerler; bitti mi?
     pub fn step(&mut self, steps: u64) -> bool {
         let k = steps.min(self.t - self.done);
-        for _ in 0..k {
-            self.x = self.mont.mul(&self.x, &self.x);
-        }
+        self.mont.square(&mut self.x, k);
         self.done += k;
         self.done == self.t
     }
 
     /// Ara durum: N'ye ve t'ye bağlı (başka dosyanın durumu kabul edilmez).
     pub fn checkpoint(&self) -> Vec<u8> {
-        let mut v = b"KTLC\x01".to_vec();
-        v.extend_from_slice(&self.t.to_be_bytes());
-        v.extend_from_slice(&self.done.to_be_bytes());
-        v.extend_from_slice(&self.n_be);
-        v.extend_from_slice(&to_be(&self.x, N_LIMBS * 8));
-        v
+        let x = to_be(&self.x, N_LIMBS * 8);
+        [CHECKPOINT, &self.t.to_be_bytes(), &self.done.to_be_bytes(), &self.n_be, &x].concat()
     }
 
     pub fn resume(&mut self, cp: &[u8]) -> bool {
         let nl = N_LIMBS * 8;
-        if cp.len() != 5 + 16 + 2 * nl || &cp[..5] != b"KTLC\x01" {
+        if cp.len() != 5 + 16 + 2 * nl || &cp[..5] != CHECKPOINT {
             return false;
         }
         let t = u64::from_be_bytes(cp[5..13].try_into().expect("8"));
@@ -441,9 +449,7 @@ pub fn open_body<R: Read, W: Write>(solver: &Solver, r: R, w: W) -> Result<()> {
     if solver.done != solver.t {
         return Err(Error::Format("Puzzle not solved yet".into()));
     }
-    let mut hdr = b"KTLK\x01".to_vec();
-    hdr.extend_from_slice(&solver.t.to_be_bytes());
-    hdr.extend_from_slice(&solver.n_be);
+    let hdr = header(solver.t, &solver.n_be);
     crate::stream::open_stream_stealth(&solver.key(), &[AAD, &hdr[..]].concat(), r, w)
         .map_err(|_| Error::Crypto("Time-lock file is corrupted".into()))
 }
@@ -461,10 +467,10 @@ mod tests {
         assert_eq!(bits(&[u64::MAX]), 64);
         assert_eq!(bits(&[5, 1, 0]), 65);
         assert_eq!(bits(&[0, 1 << 62]), 127);
-        assert_eq!(trim(vec![0, 0, 0]), vec![0]);
-        assert_eq!(trim(vec![0]), vec![0]);
-        assert_eq!(trim(vec![7, 0, 3, 0]), vec![7, 0, 3]);
-        assert_eq!(from_be(&[0, 0]), vec![0]);
+        assert_eq!(*trim(vec![0, 0, 0].into()), vec![0]);
+        assert_eq!(*trim(vec![0].into()), vec![0]);
+        assert_eq!(*trim(vec![7, 0, 3, 0].into()), vec![7, 0, 3]);
+        assert_eq!(*from_be(&[0, 0]), vec![0]);
     }
 
     #[test]
@@ -489,7 +495,7 @@ mod tests {
     fn small_remainder_matches_long_division() {
         let a = from_be(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76]);
         for &p in &SMALL_PRIMES {
-            assert_eq!(vec![rem_small(&a, p)], rem(&a, &[p]), "p={p}");
+            assert_eq!(vec![rem_small(&a, p)], *rem(&a, &[p]), "p={p}");
         }
         assert_eq!(rem_small(&[0, 1], 7), 2); // 2^64 ≡ 2 (mod 7)
         assert_eq!(rem_small(&[21, 0], 7), 0);
@@ -609,7 +615,7 @@ mod tests {
         let p = from_be(&[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
         let mut pm1 = p.clone();
         pm1[0] -= 1;
-        assert_eq!(Mont::new(&p).pow(&[2], &pm1), vec![1]);
+        assert_eq!(*Mont::new(&p).pow(&[2], &pm1), vec![1]);
         assert!(probably_prime(&p, 20).unwrap());
         assert!(!probably_prime(&mul(&p, &from_be(&[0x01, 0x0b])), 20).unwrap());
     }

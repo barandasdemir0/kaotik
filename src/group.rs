@@ -13,6 +13,7 @@
 //! (ör. haftalık veya N mesajda bir) yeniden anahtarlama önerilir.
 use crate::error::{Error, Result};
 use crate::hybrid::{self, derive_subkey, HybridSigningKey, HybridVerifyingKey, SIGNATURE_LEN, SIGN_PUBLIC_LEN, SIGN_SECRET_LEN};
+use crate::ratchet::Reader;
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
@@ -78,19 +79,14 @@ impl GroupSender {
         self.iteration = self.iteration.checked_add(1).ok_or_else(err)?;
         let aad = msg_aad(&self.group_id, &self.chain_id, it);
         let body = hybrid::seal(&mk, plaintext, &aad)?;
-        let mut out = Vec::with_capacity(1 + CHAIN_ID_LEN + 4 + body.len() + SIGNATURE_LEN);
-        out.push(VERSION);
-        out.extend_from_slice(&self.chain_id);
-        out.extend_from_slice(&it.to_be_bytes());
-        out.extend_from_slice(&body);
+        let mut out = [&[VERSION][..], &self.chain_id, &it.to_be_bytes(), &body].concat();
         let sig = self.signer.sign(&[&self.group_id[..], &out].concat(), CTX_GROUP)?;
         out.extend_from_slice(&sig);
         Ok(out)
     }
 
     pub fn export(&self, storage_key: &[u8; 32]) -> Result<Vec<u8>> {
-        let raw = [&self.distribution()[..], &self.signer.to_bytes()].concat();
-        let raw = Zeroizing::new(raw);
+        let raw = Zeroizing::new([&self.distribution()[..], &self.signer.to_bytes()].concat());
         hybrid::seal(storage_key, &raw, b"kaotik-group-sender")
     }
 
@@ -102,10 +98,10 @@ impl GroupSender {
         let (dist, sk) = raw.split_at(raw.len() - SIGN_SECRET_LEN);
         let r = GroupReceiver::from_distribution(dist)?;
         Ok(Self {
-            group_id: r.group_id.clone(),
+            group_id: r.group_id,
             chain_id: r.chain_id,
             iteration: r.iteration,
-            ck: r.ck.clone(),
+            ck: r.ck,
             signer: HybridSigningKey::from_bytes(sk)?,
         })
     }
@@ -119,31 +115,25 @@ pub struct GroupReceiver {
     iteration: u32,
     ck: Zeroizing<[u8; 32]>,
     vk: HybridVerifyingKey,
-    cached: Vec<(u32, Zeroizing<[u8; 32]>)>,
+    /// Kutulu: `Vec` öğe taşırken anahtarların silinmeyen kopyaları kalmasın.
+    #[allow(clippy::vec_box)]
+    cached: Vec<Box<(u32, Zeroizing<[u8; 32]>)>>,
 }
 
 impl GroupReceiver {
     pub fn from_distribution(d: &[u8]) -> Result<Self> {
-        let bad = || Error::Format("Invalid group distribution message".into());
-        if d.len() < 5 || d[0] != VERSION {
-            return Err(bad());
+        let bad = |_| Error::Format("Invalid group distribution message".into());
+        let mut r = Reader(d);
+        if r.array().map_err(bad)? != [VERSION] {
+            return Err(bad(err()));
         }
-        let gl = u32::from_be_bytes(d[1..5].try_into().expect("4")) as usize;
-        // Çıkarma ile: 32 bitte `STATE_FIXED + gl` taşabilir.
-        if d.len().checked_sub(STATE_FIXED) != Some(gl) {
-            return Err(bad());
-        }
-        let mut p = 5;
-        let group_id = d[p..p + gl].to_vec();
-        p += gl;
-        let chain_id: [u8; CHAIN_ID_LEN] = d[p..p + CHAIN_ID_LEN].try_into().expect("16");
-        p += CHAIN_ID_LEN;
-        let iteration = u32::from_be_bytes(d[p..p + 4].try_into().expect("4"));
-        p += 4;
-        let mut ck = Zeroizing::new([0u8; 32]);
-        ck.copy_from_slice(&d[p..p + 32]);
-        p += 32;
-        let vk = HybridVerifyingKey::from_bytes(&d[p..])?;
+        let group_len = r.u32().map_err(bad)? as usize;
+        let group_id = r.take(group_len).map_err(bad)?.to_vec();
+        let chain_id = r.array().map_err(bad)?;
+        let iteration = r.u32().map_err(bad)?;
+        let ck = r.key().map_err(bad)?;
+        // Boy denetimi `from_bytes` içindedir: fazla ya da eksik bayt reddedilir.
+        let vk = HybridVerifyingKey::from_bytes(r.0)?;
         Ok(Self { group_id, chain_id, iteration, ck, vk, cached: Vec::new() })
     }
 
@@ -151,7 +141,7 @@ impl GroupReceiver {
         let state = state_bytes(&self.group_id, &self.chain_id, self.iteration, &self.ck, &self.vk);
         let mut v = Zeroizing::new(Vec::with_capacity(state.len() + self.cached.len() * 36));
         v.extend_from_slice(&state);
-        for (n, mk) in &self.cached {
+        for (n, mk) in self.cached.iter().map(|e| &**e) {
             v.extend_from_slice(&n.to_be_bytes());
             v.extend_from_slice(&mk[..]);
         }
@@ -170,9 +160,8 @@ impl GroupReceiver {
         }
         let mut r = Self::from_distribution(&raw[..base])?;
         for c in raw[base..].chunks(36) {
-            let mut mk = Zeroizing::new([0u8; 32]);
-            mk.copy_from_slice(&c[4..]);
-            r.cached.push((u32::from_be_bytes(c[..4].try_into().expect("4")), mk));
+            let mut c = Reader(c);
+            r.cached.push(Box::new((c.u32()?, c.key()?)));
         }
         Ok(r)
     }
@@ -198,15 +187,16 @@ impl GroupReceiver {
 
         let mut s = self.clone();
         let mk = if it < s.iteration {
-            let i = s.cached.iter().position(|(n, _)| *n == it).ok_or_else(err)?;
-            s.cached.remove(i).1
+            let i = s.cached.iter().position(|e| e.0 == it).ok_or_else(err)?;
+            let e = s.cached.remove(i);
+            e.1.clone()
         } else {
             if it - s.iteration > MAX_SKIP {
                 return Err(err());
             }
             while s.iteration < it {
                 let (mk, next) = step(&s.ck);
-                s.cached.push((s.iteration, mk));
+                s.cached.push(Box::new((s.iteration, mk)));
                 s.ck = next;
                 s.iteration += 1;
             }

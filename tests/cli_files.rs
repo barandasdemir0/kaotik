@@ -211,3 +211,80 @@ fn migrate_reports_a_dropped_signature() {
     d.ok(&["decrypt", "--mode", "aes", "-i", "b", "-o", "c"]);
     assert_eq!(d.read("c"), "imzali");
 }
+
+/// Yalnızca kaotik modda anlamlı seçenekler başka modda reddedilir; mod adı harf boyuna duyarsızdır.
+#[test]
+fn options_that_need_kaotik_mode_are_refused_elsewhere() {
+    let d = Dir::new("modes");
+    d.write("a", "x");
+    std::fs::create_dir(d.path("dir")).unwrap();
+    d.ok(&["sign-keygen", "-o", "s"]);
+    let aes = ["encrypt", "--mode", "aes", "-o", "e"];
+    d.fails(&[&aes[..], &["-i", "a", "--size-class", "pow2"]].concat(), "--size-class works with kaotik mode");
+    d.fails(&[&aes[..], &["-i", "a", "--strong-kdf"]].concat(), "--strong-kdf works with kaotik mode");
+    d.fails(&[&aes[..], &["-i", "a", "--sign-with", "s.sigkey"]].concat(), "--sign-with works with kaotik mode");
+    d.fails(&[&aes[..], &["-i", "dir"]].concat(), "Folders can be encrypted in kaotik mode");
+    d.fails(&["encrypt", "--mode", "rot13", "-i", "a", "-o", "e"], "Invalid mode");
+    assert!(!exists(d.path("e")));
+    d.ok(&["encrypt", "--mode", "KAOTIK", "--sign-with", "s.sigkey", "-i", "a", "-o", "e"]);
+    d.fails(&["decrypt", "--mode", "aes", "--from", "s.sigpub", "-i", "e", "-o", "b"], "--from works with kaotik mode only");
+    d.fails(&["decrypt", "--mode", "rot13", "-i", "e", "-o", "b"], "Invalid mode");
+    assert!(!exists(d.path("b")));
+    d.ok(&["decrypt", "--mode", "Kaotik", "--from", "s.sigpub", "-i", "e", "-o", "b"]);
+    assert_eq!(d.read("b"), "x");
+}
+
+/// `--from`: yanlış imzacı ya da imzasız dosya reddedilir ve çıktı bırakılmaz.
+#[test]
+fn the_expected_signer_is_enforced() {
+    let d = Dir::new("from");
+    d.write("a", "x");
+    d.ok(&["sign-keygen", "-o", "s"]);
+    d.ok(&["sign-keygen", "-o", "t"]);
+    d.ok(&["keygen", "-o", "k"]);
+    d.ok(&["encrypt", "--sign-with", "s.sigkey", "-i", "a", "-o", "signed"]);
+    d.ok(&["encrypt", "-i", "a", "-o", "plain"]);
+    d.fails(&["decrypt", "--from", "t.sigpub", "-i", "signed", "-o", "b"], "File is not signed by");
+    d.fails(&["decrypt", "--from", "s.sigpub", "-i", "plain", "-o", "b"], "File is not signed by");
+    d.ok(&["seal", "--to", "k.pub", "--sign-with", "s.sigkey", "-i", "a", "-o", "sealed"]);
+    d.ok(&["seal", "--to", "k.pub", "-i", "a", "-o", "unsigned"]);
+    d.fails(&["open", "--key", "k.key", "--from", "t.sigpub", "-i", "sealed", "-o", "b"], "File is not signed by");
+    d.fails(&["open", "--key", "k.key", "--from", "s.sigpub", "-i", "unsigned", "-o", "b"], "File is not signed by");
+    assert!(!exists(d.path("b")));
+    d.ok(&["open", "--key", "k.key", "--from", "s.sigpub", "-i", "sealed", "-o", "b"]);
+}
+
+/// Anahtarın saklanacağı yer tek olmalı; reddedilen seçim geride dosya bırakmaz.
+#[test]
+fn keygen_storage_options_are_exclusive() {
+    let d = Dir::new("stores");
+    let stores: [&[&str]; 4] = [&["--tpm"], &["--yubikey", "1"], &["--split", "2/3"], &["--protect"]];
+    for (i, a) in stores.iter().enumerate() {
+        for b in &stores[i + 1..] {
+            d.fails(&[&["keygen", "-o", "k"][..], a, b].concat(), "cannot be combined");
+        }
+    }
+    assert_eq!(std::fs::read_dir(d.path(".")).unwrap().count(), 0);
+    d.write("k.share2", "");
+    d.fails(&["keygen", "-o", "k", "--split", "2/3"], "k.share2 already exists");
+    assert!(!exists(d.path("k.share1")) && !exists(d.path("k.pub")));
+}
+
+/// Dört parola değişkeni de ne alt sürece geçer ne de ortam bloğunda kalır (blok yalnızca okunabildiği
+/// yerde denetlenir: süreç kendini diğer kullanıcılara kapatır).
+#[cfg(target_os = "linux")]
+#[test]
+fn password_variables_are_removed_from_the_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new("environ");
+    d.write("ykman", "#!/bin/sh\nenv > seen\ncat /proc/$PPID/environ >> seen 2>/dev/null\nexit 1\n");
+    std::fs::set_permissions(d.path("ykman"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = d.cmd(&["keygen", "-o", "k", "--yubikey", "1"]);
+    for name in ["NEW", "DECOY", "HIDDEN"] {
+        c.env(format!("KAOTIK_{name}_PASSWORD"), format!("{PW}-{name}"));
+    }
+    let o = c.env("KAOTIK_YKMAN", d.path("ykman")).env("KAOTIK_MARK", "1").output().unwrap();
+    assert!(!o.status.success());
+    let seen = String::from_utf8_lossy(&std::fs::read(d.path("seen")).unwrap()).into_owned();
+    assert!(seen.contains("KAOTIK_MARK") && !seen.contains("PASSWORD") && !seen.contains(PW), "{seen}");
+}

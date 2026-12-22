@@ -96,7 +96,7 @@ pub fn derive_context_password(
     gps: Option<&str>,
     time_slot: Option<&str>,
     mutation_seed: Option<&[u8; 32]>,
-) -> String {
+) -> Zeroizing<String> {
     let mut h = Sha256::new();
     h.update(password.as_bytes());
     if let Some(g) = gps {
@@ -111,9 +111,8 @@ pub fn derive_context_password(
         h.update(b"|mut|");
         h.update(m);
     }
-    let d = h.finalize();
-    let hex = format!("{:x}", d);
-    format!("{}|CTX:{}A1!", password, &hex[..16])
+    let hex = Zeroizing::new(format!("{:x}", h.finalize()));
+    Zeroizing::new(format!("{password}|CTX:{}A1!", &hex[..16]))
 }
 
 /// Durum dosyası: `--mutating` ile üretilen şifreli çıktıların SHA-256 özetleri, eskiden yeniye.

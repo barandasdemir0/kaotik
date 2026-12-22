@@ -28,8 +28,9 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
-/// (header key, message number, message key) of a skipped message.
-type SkippedKey = (Zeroizing<[u8; 32]>, u32, Zeroizing<[u8; 32]>);
+type Key = Zeroizing<[u8; 32]>;
+/// Atlanmış mesaj: (başlık anahtarı, mesaj no, mesaj anahtarı).
+type SkippedKey = (Key, u32, Key);
 
 const VERSION: u8 = 2;
 /// Düz başlık: KEM açık anahtarı + KEM şifreli metni + pn + n.
@@ -103,8 +104,10 @@ pub struct Session {
     nhks: Zeroizing<[u8; 32]>,
     hkr: Option<Zeroizing<[u8; 32]>>,
     nhkr: Zeroizing<[u8; 32]>,
-    /// Atlanmış mesaj anahtarları: (başlık anahtarı, mesaj no, mesaj anahtarı).
-    skipped: Vec<SkippedKey>,
+    /// Aynı turun anahtarları ardışıktır. Kutuludur: `Vec` öğe taşırken ya da büyürken anahtarların
+    /// silinmeyen kopyaları kalırdı.
+    #[allow(clippy::vec_box)]
+    skipped: Vec<Box<SkippedKey>>,
 }
 
 fn ad_for(initiator: &HybridVerifyingKey, responder: &HybridVerifyingKey) -> [u8; 32] {
@@ -115,8 +118,6 @@ fn ad_for(initiator: &HybridVerifyingKey, responder: &HybridVerifyingKey) -> [u8
     h.update(responder.to_bytes());
     h.finalize().into()
 }
-
-type Key = Zeroizing<[u8; 32]>;
 
 /// Kök zinciri: (yeni kök, zincir anahtarı, sonraki başlık anahtarı) = HKDF-SHA512(salt = kök, ikm = KEM sırrı).
 fn kdf_rk(root: &[u8; 32], ss: &[u8]) -> (Key, Key, Key) {
@@ -140,18 +141,10 @@ struct Header {
 }
 
 fn decode_header(h: &[u8]) -> Option<Header> {
-    if h.len() != HEADER_LEN {
-        return None;
-    }
-    let pk = h[..KEM_PUBLIC_LEN].to_vec();
-    let ct = h[KEM_PUBLIC_LEN..KEM_PUBLIC_LEN + KEM_CIPHERTEXT_LEN].to_vec();
-    let tail = &h[HEADER_LEN - 8..];
-    Some(Header {
-        pk,
-        ct,
-        pn: u32::from_be_bytes(tail[..4].try_into().ok()?),
-        n: u32::from_be_bytes(tail[4..].try_into().ok()?),
-    })
+    let mut r = Reader(h);
+    let (pk, ct) = (r.take(KEM_PUBLIC_LEN).ok()?.to_vec(), r.take(KEM_CIPHERTEXT_LEN).ok()?.to_vec());
+    let (pn, n) = (r.u32().ok()?, r.u32().ok()?);
+    r.0.is_empty().then_some(Header { pk, ct, pn, n })
 }
 
 /// Kablo biçimi: `ver(1) || u32 enc_header_len || seal(HK, header) || seal(MK, body)`.
@@ -266,21 +259,13 @@ impl Session {
         }
         let (mk, next) = kdf_ck(self.send_ck.as_ref().expect("set above"));
         self.send_ck = Some(next);
-        let mut hdr = Zeroizing::new(Vec::with_capacity(HEADER_LEN));
-        hdr.extend_from_slice(&self.my_sk.public_key().to_bytes());
-        hdr.extend_from_slice(&self.send_ct);
-        hdr.extend_from_slice(&self.prev_n.to_be_bytes());
-        hdr.extend_from_slice(&self.send_n.to_be_bytes());
+        let my_pk = self.my_sk.public_key().to_bytes();
+        let hdr = [&my_pk[..], &self.send_ct, &self.prev_n.to_be_bytes(), &self.send_n.to_be_bytes()].concat();
         self.send_n = self.send_n.checked_add(1).ok_or_else(err)?;
         let hks = self.hks.as_ref().ok_or_else(err)?;
         let enc_hdr = hybrid::seal(hks, &hdr, &[&self.ad[..], b"hdr"].concat())?;
         let body = hybrid::seal(&mk, plaintext, &[&self.ad[..], &enc_hdr, aad].concat())?;
-        let mut out = Vec::with_capacity(5 + enc_hdr.len() + body.len());
-        out.push(VERSION);
-        out.extend_from_slice(&(enc_hdr.len() as u32).to_be_bytes());
-        out.extend_from_slice(&enc_hdr);
-        out.extend_from_slice(&body);
-        Ok(out)
+        Ok([&[VERSION][..], &(enc_hdr.len() as u32).to_be_bytes(), &enc_hdr, &body].concat())
     }
 
     /// Mesajı çözer. Başarısız olursa oturum durumu **değişmez**.
@@ -301,22 +286,17 @@ impl Session {
         let full_aad = [&self.ad[..], enc_hdr, aad].concat();
         // 1) Atlanmış mesaj mı? Her farklı başlık anahtarı yalnızca bir kez denenir
         //    (aksi halde tek bir sahte mesaj binlerce AEAD denemesine yol açar → DoS).
-        let mut tried: Zeroizing<Vec<[u8; 32]>> = Zeroizing::new(Vec::new());
         for i in 0..self.skipped.len() {
-            let hk = *self.skipped[i].0;
-            if tried.contains(&hk) {
+            let hk = &self.skipped[i].0;
+            if i > 0 && self.skipped[i - 1].0 == *hk {
                 continue;
             }
-            tried.push(hk);
-            if let Some(h) = self.open_header(&hk, enc_hdr) {
-                // Başlık bu anahtarla açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin
-                // yeni bir mesajı olabilir → 2. adıma geç.
-                if let Some(j) = self.skipped.iter().position(|(k, n, _)| k[..] == hk[..] && *n == h.n) {
-                    let (_, _, mk) = self.skipped.remove(j);
-                    return hybrid::open(&mk, body, &full_aad);
-                }
-                break;
-            }
+            let Some(h) = self.open_header(hk, enc_hdr) else { continue };
+            // Başlık bu anahtarla açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin
+            // yeni bir mesajı olabilir → 2. adıma geç.
+            let Some(j) = self.skipped.iter().position(|e| e.0 == *hk && e.1 == h.n) else { break };
+            let used = self.skipped.remove(j);
+            return hybrid::open(&used.2, body, &full_aad);
         }
         // 2) Mevcut alma zinciri mi, yoksa yeni tur mu?
         let h = match self.hkr.as_ref().and_then(|k| self.open_header(k, enc_hdr)) {
@@ -354,7 +334,7 @@ impl Session {
         }
         while self.recv_n < until {
             let (mk, next) = kdf_ck(&ck);
-            self.skipped.push((hk.clone(), self.recv_n, mk));
+            self.skipped.push(Box::new((hk.clone(), self.recv_n, mk)));
             ck = next;
             self.recv_n += 1;
         }
@@ -389,7 +369,7 @@ impl Session {
         put_opt(&mut v, self.hkr.as_ref().map(|k| &k[..]));
         v.extend_from_slice(&self.nhkr[..]);
         v.extend_from_slice(&(self.skipped.len() as u32).to_be_bytes());
-        for (hk, n, mk) in &self.skipped {
+        for (hk, n, mk) in self.skipped.iter().map(|e| &**e) {
             v.extend_from_slice(&hk[..]);
             v.extend_from_slice(&n.to_be_bytes());
             v.extend_from_slice(&mk[..]);
@@ -400,11 +380,11 @@ impl Session {
 
     fn from_bytes(b: &[u8]) -> Result<Self> {
         let mut r = Reader(b);
-        if r.take(1)? != [VERSION] {
+        if r.array()? != [VERSION] {
             return Err(err());
         }
-        let ad: [u8; 32] = r.take(32)?.try_into().expect("32");
-        let root = key32(r.take(32)?);
+        let ad = r.array()?;
+        let root = r.key()?;
         let my_sk = HybridKemSecretKey::from_bytes(r.take(KEM_SECRET_LEN)?)?;
         let peer_pk = r.opt()?.map(<[u8]>::to_vec);
         let send_ck = r.opt()?.map(key32_checked).transpose()?;
@@ -414,18 +394,16 @@ impl Session {
         let recv_ck = r.opt()?.map(key32_checked).transpose()?;
         let recv_n = r.u32()?;
         let hks = r.opt()?.map(key32_checked).transpose()?;
-        let nhks = key32(r.take(32)?);
+        let nhks = r.key()?;
         let hkr = r.opt()?.map(key32_checked).transpose()?;
-        let nhkr = key32(r.take(32)?);
+        let nhkr = r.key()?;
         let count = r.u32()? as usize;
         if count > MAX_SKIPPED_STORED {
             return Err(err());
         }
         let mut skipped = Vec::with_capacity(count);
         for _ in 0..count {
-            let hk = key32(r.take(32)?);
-            let n = r.u32()?;
-            skipped.push((hk, n, key32(r.take(32)?)));
+            skipped.push(Box::new((r.key()?, r.u32()?, r.key()?)));
         }
         if !r.0.is_empty() {
             return Err(err());
@@ -476,10 +454,11 @@ fn put_opt(v: &mut Vec<u8>, data: Option<&[u8]>) {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+/// Bayt dizisinden sırayla alan okur; eksik veri hatadır.
+pub(crate) struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.0.len() < n {
             return Err(err());
         }
@@ -487,8 +466,14 @@ impl<'a> Reader<'a> {
         self.0 = b;
         Ok(a)
     }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().expect("4")))
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("N bytes"))
+    }
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+    pub fn key(&mut self) -> Result<Key> {
+        Ok(key32(self.take(32)?))
     }
     fn opt(&mut self) -> Result<Option<&'a [u8]>> {
         match self.u32()? {
@@ -669,6 +654,8 @@ mod tests {
         b.decrypt(&m[40], b"").unwrap();
         let mut b = Session::from_bytes(&b.to_bytes()).unwrap();
         assert_eq!(b.skipped.len(), 40);
+        // Anahtarlar kutulu: `remove` ve büyüme yalnızca işaretçi taşır.
+        assert_eq!(size_of_val(&b.skipped[0]), size_of::<usize>());
         assert!((0..40u8).all(|i| b.decrypt(&m[i as usize], b"").unwrap()[..] == [i]));
     }
 
@@ -685,7 +672,7 @@ mod tests {
         let full = Session::from_bytes(&b.to_bytes()).unwrap();
         assert_eq!(full.skipped.len(), MAX_SKIPPED_STORED);
         let mut over = b.clone();
-        over.skipped.push((key32(&[1; 32]), 0, key32(&[2; 32])));
+        over.skipped.push(Box::new((key32(&[1; 32]), 0, key32(&[2; 32]))));
         assert!(Session::from_bytes(&over.to_bytes()).is_err());
         assert!(b.decrypt(&m[0], b"").is_err());
         assert_eq!(&b.decrypt(&m[total - 1], b"").unwrap()[..], &(total as u32 - 1).to_be_bytes());
