@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
 use kaotik::keyfile::{KeyMaterial, PublicCard};
 use kaotik::signfile::VerifyingKey;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 mod cli_ext;
 
@@ -2127,14 +2127,14 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let payload = km.paper_payload()?;
             let fp = PublicCard::parse(&km.public_card())?.fingerprint();
             eprintln!("Write these words on paper. Anyone who sees them has your key. Key {fp}");
-            let lines: Vec<String> = match split {
+            let lines = Zeroizing::new(match split {
                 None => vec![kaotik::paper::encode(&payload[..])?.join(" ")],
                 Some(spec) => {
                     let (k, n) = parse_split(&spec)?;
                     eprintln!("{n} shares; any {k} recover the key, fewer reveal nothing. Keep them in different places.");
                     kaotik::paper::split(&payload, k, n)?
                 }
-            };
+            });
             for (i, line) in lines.iter().enumerate() {
                 if lines.len() > 1 {
                     println!("Share {}:", i + 1);
@@ -2149,8 +2149,8 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
         Commands::PaperRestore { output, protect, strong_kdf } => {
             eprintln!("Type the words (one share per line for split backups), then an empty line or EOF:");
             // "Share N:" başlıkları payları ayırır; başlık yoksa her satır bir pay ya da hepsi tek anahtar.
-            let mut groups: Vec<String> = Vec::new();
-            let mut raw: Vec<String> = Vec::new();
+            let mut groups: Zeroizing<Vec<String>> = Default::default();
+            let mut raw: Zeroizing<Vec<String>> = Default::default();
             let mut headers = false;
             for line in io::stdin().lines() {
                 let line = Zeroizing::new(line?);
@@ -2177,9 +2177,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             }
             let payload = if headers { kaotik::paper::restore(&groups) } else { Err(kaotik::Error::Format(String::new())) }
                 .or_else(|_| kaotik::paper::restore(&raw))
-                .or_else(|_| kaotik::paper::restore(&[raw.join(" ")]))?;
-            groups.zeroize();
-            raw.zeroize();
+                .or_else(|_| kaotik::paper::restore(&Zeroizing::new([raw.join(" ")])[..]))?;
             let km = KeyMaterial::from_paper(&payload);
             let (key_path, pub_path) = new_key_paths(&output)?;
             write_new_private(&key_path, &maybe_lock(km.to_bytes(), protect, strong_kdf)?)?;

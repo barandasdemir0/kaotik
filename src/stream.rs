@@ -6,7 +6,7 @@
 //! **kesme (truncation)**, parça **sırasını değiştirme** ve **ekleme** saldırıları tespit edilir.
 //! Çözme sırasında doğrulanmamış veri yazılmaz; ancak son parça doğrulanmadan önceki parçalar
 //! yazılmış olabilir → çağıran, `Ok` dönmeden çıktıyı kesin kabul etmemelidir.
-use crate::crypto::random_bytes;
+use crate::crypto::{clean_stack, random_bytes};
 use crate::error::{Error, Result};
 use crate::format::fill;
 use crate::par::{batch_len, for_each_mut, read_ahead, run_chunks, Chunk};
@@ -189,10 +189,12 @@ pub fn open_stream_stealth<R: Read, W: Write>(key: &[u8; 32], aad: &[u8], mut r:
 
 /// Alıcının hibrit açık anahtarına akış şifreleme: `kem_ct || seal_stream(...)`.
 pub fn seal_stream_to<R: Read, W: Write>(recipient: &HybridKemPublicKey, aad: &[u8], r: R, mut w: W) -> Result<()> {
-    let (ct, ss) = recipient.encapsulate()?;
-    let key = hybrid::derive_subkey(&ss[..], b"stream_to", &ct);
-    w.write_all(&ct)?;
-    seal_stream(&key, &[&ct[..], aad].concat(), r, w)
+    clean_stack(|| {
+        let (ct, ss) = recipient.encapsulate()?;
+        let key = hybrid::derive_subkey(&ss[..], b"stream_to", &ct);
+        w.write_all(&ct)?;
+        seal_stream(&key, &[&ct[..], aad].concat(), r, w)
+    })
 }
 
 pub fn open_stream_from<R: Read, W: Write>(sk: &HybridKemSecretKey, aad: &[u8], mut r: R, w: W) -> Result<()> {
@@ -200,9 +202,11 @@ pub fn open_stream_from<R: Read, W: Write>(sk: &HybridKemSecretKey, aad: &[u8], 
     if fill(&mut r, &mut ct)? != ct.len() {
         return Err(Error::Crypto("Decryption failed".into()));
     }
-    let ss = sk.decapsulate(&ct)?;
-    let key = hybrid::derive_subkey(&ss[..], b"stream_to", &ct);
-    open_stream(&key, &[&ct[..], aad].concat(), r, w)
+    clean_stack(|| {
+        let ss = sk.decapsulate(&ct)?;
+        let key = hybrid::derive_subkey(&ss[..], b"stream_to", &ct);
+        open_stream(&key, &[&ct[..], aad].concat(), r, w)
+    })
 }
 
 #[cfg(test)]

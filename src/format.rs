@@ -31,6 +31,24 @@ fn read_rest<R: Read + ?Sized>(r: &mut R) -> std::io::Result<Vec<u8>> {
     Ok(v)
 }
 
+/// Boyu bilinmeyen **gizli** girdinin tamamı. `read_to_end`, tamponu büyütürken eski kopyaları
+/// silmeden bırakır; burada her büyüme yeni bir tampona geçer ve eskisi silinir.
+#[cfg(not(target_arch = "wasm32"))] // tek kullanan: Kyber kipi
+pub(crate) fn read_secret<R: Read>(r: &mut R) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; 1 << 16]);
+    let mut len = 0;
+    loop {
+        len += fill(r, &mut buf[len..])?;
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        let mut bigger = zeroize::Zeroizing::new(vec![0u8; len * 2]);
+        bigger[..len].copy_from_slice(&buf);
+        buf = bigger;
+    }
+}
+
 pub const MAGIC: &[u8; 4] = b"KAOS";
 
 /// Gizli (stealth, v12) kaotik biçim: dosyada sürüm yazmaz; bu değer yalnızca anahtar
@@ -199,6 +217,16 @@ pub fn read_encrypted_secret_key<R: Read + ?Sized>(r: &mut R) -> Result<Encrypte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Her uzunlukta (büyüme sınırlarının iki yanı dahil) girdinin tamamı, bölük pörçük okumayla da.
+    #[test]
+    fn read_secret_returns_everything() {
+        for n in [0usize, 1, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 300_000] {
+            let d: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let (a, b) = d.split_at(n / 3);
+            assert!(read_secret(&mut a.chain(b)).unwrap()[..] == d[..], "{n}");
+        }
+    }
 
     #[test]
     fn fill_retries_interrupts_and_reports_errors() {

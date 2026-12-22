@@ -11,9 +11,10 @@
 //!
 //! Sınır: MLS (RFC 9420) gibi otomatik ele geçirme sonrası iyileşme yoktur; düzenli
 //! (ör. haftalık veya N mesajda bir) yeniden anahtarlama önerilir.
+use crate::crypto::clean_stack;
 use crate::error::{Error, Result};
 use crate::hybrid::{self, derive_subkey, HybridSigningKey, HybridVerifyingKey, SIGNATURE_LEN, SIGN_PUBLIC_LEN, SIGN_SECRET_LEN};
-use crate::ratchet::Reader;
+use crate::ratchet::{Key, Reader};
 use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
@@ -36,7 +37,7 @@ fn err() -> Error {
     Error::Crypto("Decryption failed".into())
 }
 
-fn step(ck: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+fn step(ck: &[u8; 32]) -> (Key, Key) {
     (derive_subkey(ck, b"group-mk", &[]), derive_subkey(ck, b"group-ck", &[]))
 }
 
@@ -49,7 +50,7 @@ pub struct GroupSender {
     group_id: Vec<u8>,
     chain_id: [u8; CHAIN_ID_LEN],
     iteration: u32,
-    ck: Zeroizing<[u8; 32]>,
+    ck: Key,
     signer: HybridSigningKey,
 }
 
@@ -73,6 +74,10 @@ impl GroupSender {
 
     /// Mesajı şifreler ve imzalar: `ver || chain_id || iteration || seal || imza`.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        clean_stack(|| self.encrypt_inner(plaintext))
+    }
+
+    fn encrypt_inner(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let (mk, next) = step(&self.ck);
         let it = self.iteration;
         self.ck = next;
@@ -113,11 +118,9 @@ pub struct GroupReceiver {
     group_id: Vec<u8>,
     chain_id: [u8; CHAIN_ID_LEN],
     iteration: u32,
-    ck: Zeroizing<[u8; 32]>,
+    ck: Key,
     vk: HybridVerifyingKey,
-    /// Kutulu: `Vec` öğe taşırken anahtarların silinmeyen kopyaları kalmasın.
-    #[allow(clippy::vec_box)]
-    cached: Vec<Box<(u32, Zeroizing<[u8; 32]>)>>,
+    cached: Vec<(u32, Key)>,
 }
 
 impl GroupReceiver {
@@ -141,7 +144,7 @@ impl GroupReceiver {
         let state = state_bytes(&self.group_id, &self.chain_id, self.iteration, &self.ck, &self.vk);
         let mut v = Zeroizing::new(Vec::with_capacity(state.len() + self.cached.len() * 36));
         v.extend_from_slice(&state);
-        for (n, mk) in self.cached.iter().map(|e| &**e) {
+        for (n, mk) in &self.cached {
             v.extend_from_slice(&n.to_be_bytes());
             v.extend_from_slice(&mk[..]);
         }
@@ -161,7 +164,7 @@ impl GroupReceiver {
         let mut r = Self::from_distribution(&raw[..base])?;
         for c in raw[base..].chunks(36) {
             let mut c = Reader(c);
-            r.cached.push(Box::new((c.u32()?, c.key()?)));
+            r.cached.push((c.u32()?, c.key()?));
         }
         Ok(r)
     }
@@ -173,6 +176,10 @@ impl GroupReceiver {
 
     /// İmzayı doğrular, mesajı çözer. Hata durumunda alıcı durumu değişmez.
     pub fn decrypt(&mut self, msg: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        clean_stack(|| self.decrypt_inner(msg))
+    }
+
+    fn decrypt_inner(&mut self, msg: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let min = 1 + CHAIN_ID_LEN + 4 + hybrid::SEAL_OVERHEAD + SIGNATURE_LEN;
         if msg.len() < min || msg[0] != VERSION || msg[1..1 + CHAIN_ID_LEN] != self.chain_id {
             return Err(err());
@@ -188,15 +195,14 @@ impl GroupReceiver {
         let mut s = self.clone();
         let mk = if it < s.iteration {
             let i = s.cached.iter().position(|e| e.0 == it).ok_or_else(err)?;
-            let e = s.cached.remove(i);
-            e.1.clone()
+            s.cached.remove(i).1
         } else {
             if it - s.iteration > MAX_SKIP {
                 return Err(err());
             }
             while s.iteration < it {
                 let (mk, next) = step(&s.ck);
-                s.cached.push(Box::new((s.iteration, mk)));
+                s.cached.push((s.iteration, mk));
                 s.ck = next;
                 s.iteration += 1;
             }

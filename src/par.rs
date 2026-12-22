@@ -4,6 +4,7 @@
 //! çekirdeklere dağıtılır, çıktı yine **sırayla** yazılır; sonuç tek çekirdekli işlemle bayt
 //! bayt aynıdır. Veri yarışı derleyici tarafından engellenir (`Send`/`Sync`), `unsafe` yoktur.
 //! wasm32 gibi iş parçacığı olmayan hedeflerde otomatik olarak tek çekirdeğe düşer.
+use crate::crypto::clean_stack;
 use crate::error::{Error, Result};
 use crate::format::fill;
 use std::io::Read;
@@ -33,6 +34,7 @@ pub(crate) fn batch_len() -> usize {
 }
 
 /// `f`'yi öğeler üzerinde paralel çalıştırır (bitişik bölümlere ayırarak). İlk hatayı döndürür.
+/// İşçilerin yığını temizlenir: işletim sistemi kütüphanesi onu yeniden kullanmak üzere saklar.
 pub(crate) fn for_each_mut<T, F>(items: &mut [T], f: F) -> Result<()>
 where
     T: Send,
@@ -40,14 +42,14 @@ where
 {
     let w = workers().min(items.len());
     if w <= 1 {
-        return items.iter_mut().try_for_each(&f);
+        return clean_stack(|| items.iter_mut().try_for_each(&f));
     }
     let per = items.len().div_ceil(w);
     let f = &f;
     std::thread::scope(|s| {
         let handles: Vec<_> = items
             .chunks_mut(per)
-            .map(|part| s.spawn(move || part.iter_mut().try_for_each(f)))
+            .map(|part| s.spawn(move || clean_stack(|| part.iter_mut().try_for_each(f))))
             .collect();
         let mut result = Ok(());
         for h in handles {
@@ -134,7 +136,7 @@ where
         return (ra, b());
     }
     std::thread::scope(|s| {
-        let h = s.spawn(a);
+        let h = s.spawn(|| clean_stack(a));
         let rb = b();
         let ra = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         (ra, rb)

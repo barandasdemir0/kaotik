@@ -5,7 +5,8 @@
 //! `kaotik_buf_free` ile serbest bırakır (içerik önce sıfırlanır). Böylece tampon taşması olamaz.
 //!
 //! Dönüş kodları: `KAOTIK_OK` (0), `KAOTIK_ERR_ARG` (1), `KAOTIK_ERR_CRYPTO` (2), `KAOTIK_ERR_PANIC` (3).
-//! Doğrulama fonksiyonları (`kaotik_verify*`) 1 = geçerli, 0 = geçersiz döndürür.
+//! `kaotik_verify`, `kaotik_slh_verify` ve `kaotik_verify_password` yalnızca 1 = geçerli, 0 = geçersiz
+//! döndürür. `kaotik_verify_file` bunlardan değildir: dosya biçimini denetler, olağan kodları verir.
 #![cfg(feature = "ffi")]
 // Safety (tüm `unsafe extern "C"` fonksiyonlar için): işaretçiler NULL olabilir (len=0 ise) ya da
 // `len` bayt okunabilir belleği göstermelidir; `KaotikBuf*` çıktılar yazılabilir olmalıdır.
@@ -76,11 +77,18 @@ fn guard(f: impl FnOnce() -> Result<i32, i32>) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(KAOTIK_ERR_PANIC)).unwrap_or_else(|code| code)
 }
 
+/// Doğrulama sonucu: yalnızca kesin geçerlide 1. Hatalı argüman ve panik de 0'dır: sonucu
+/// `if (kaotik_verify(...))` diye sınayan C kodu bir hata kodunu "geçerli" sanamaz.
+fn verdict(f: impl FnOnce() -> Result<bool, i32>) -> i32 {
+    matches!(catch_unwind(AssertUnwindSafe(f)), Ok(Ok(true))) as i32
+}
+
 /// `f`'nin ürettiği tamponları `outs`'a verir. Çıktılar önce boşaltılır: hata durumunda hepsi
 /// `{NULL, 0}` kalır.
 unsafe fn produce<const N: usize>(outs: [*mut KaotikBuf; N], f: impl FnOnce() -> Result<[Vec<u8>; N], i32>) -> i32 {
     guard(|| {
-        if !outs.iter().all(|&o| reset(o)) {
+        // Kısa devre yok: biri NULL olsa da diğerleri boşaltılır (çağıran çöp göstericiyi bırakmasın).
+        if !outs.iter().fold(true, |ok, &o| reset(o) & ok) {
             return Err(KAOTIK_ERR_ARG);
         }
         for (out, data) in outs.into_iter().zip(f()?) {
@@ -100,6 +108,28 @@ unsafe fn make_handle<T>(out: *mut *mut T, f: impl FnOnce() -> Result<T, i32>) -
         *out = Box::into_raw(Box::new(f()?));
         Ok(KAOTIK_OK)
     })
+}
+
+/// `f`'nin kurduğu oturumu ve yanındaki tamponu verir; hata durumunda ikisi de boş kalır.
+unsafe fn make_session(
+    session_out: *mut *mut KaotikSession,
+    buf_out: *mut KaotikBuf,
+    f: impl FnOnce() -> Result<(Session, Vec<u8>), i32>,
+) -> i32 {
+    let ready = reset(buf_out);
+    let mut data = Vec::new();
+    let code = make_handle(session_out, || {
+        if !ready {
+            return Err(KAOTIK_ERR_ARG);
+        }
+        let (s, d) = f()?;
+        data = d;
+        Ok(KaotikSession(s))
+    });
+    if code == KAOTIK_OK {
+        emit(buf_out, data);
+    }
+    code
 }
 
 unsafe fn free_handle<T>(handle: *mut T) {
@@ -190,8 +220,10 @@ pub unsafe extern "C" fn kaotik_decrypt_aes(
     produce([out], || {
         let pw = input_str(password, password_len)?;
         // Hata durumunda o ana dek çözülen düz metin silinir.
-        let mut plain = Zeroizing::new(Vec::new());
-        crypto(crate::decrypt_aes(Cursor::new(input(cipher, cipher_len)?), &mut *plain, pw))?;
+        let cipher = input(cipher, cipher_len)?;
+        // Düz metin şifreliden kısadır: tampon hiç büyümez, büyürken kopya bırakmaz.
+        let mut plain = Zeroizing::new(Vec::with_capacity(cipher.len()));
+        crypto(crate::decrypt_aes(Cursor::new(cipher), &mut *plain, pw))?;
         Ok([std::mem::take(&mut *plain)])
     })
 }
@@ -219,12 +251,7 @@ pub unsafe extern "C" fn kaotik_verify_password(
     password: *const u8, password_len: usize,
     phc: *const u8, phc_len: usize,
 ) -> i32 {
-    guard(|| {
-        let (Ok(pw), Ok(h)) = (input_str(password, password_len), input_str(phc, phc_len)) else {
-            return Ok(0);
-        };
-        Ok(crate::passhash::verify_password(pw, h) as i32)
-    })
+    verdict(|| Ok(crate::passhash::verify_password(input_str(password, password_len)?, input_str(phc, phc_len)?)))
 }
 
 // --- Hibrit KEM / açık anahtarla şifreleme --------------------------------------
@@ -319,13 +346,9 @@ pub unsafe extern "C" fn kaotik_verify(
     ctx: *const u8, ctx_len: usize,
     sig: *const u8, sig_len: usize,
 ) -> i32 {
-    guard(|| {
-        let (Ok(pk), Ok(m), Ok(c), Ok(s)) =
-            (input(public_key, public_len), input(msg, msg_len), input(ctx, ctx_len), input(sig, sig_len))
-        else {
-            return Ok(0);
-        };
-        Ok(HybridVerifyingKey::from_bytes(pk).is_ok_and(|vk| vk.verify(m, c, s)) as i32)
+    verdict(|| {
+        let vk = crypto(HybridVerifyingKey::from_bytes(input(public_key, public_len)?))?;
+        Ok(vk.verify(input(msg, msg_len)?, input(ctx, ctx_len)?, input(sig, sig_len)?))
     })
 }
 
@@ -359,13 +382,9 @@ pub unsafe extern "C" fn kaotik_slh_verify(
     ctx: *const u8, ctx_len: usize,
     sig: *const u8, sig_len: usize,
 ) -> i32 {
-    guard(|| {
-        let (Ok(pk), Ok(m), Ok(c), Ok(s)) =
-            (input(public_key, public_len), input(msg, msg_len), input(ctx, ctx_len), input(sig, sig_len))
-        else {
-            return Ok(0);
-        };
-        Ok(SlhVerifyingKey::from_bytes(pk).is_ok_and(|vk| vk.verify(m, c, s)) as i32)
+    verdict(|| {
+        let vk = crypto(SlhVerifyingKey::from_bytes(input(public_key, public_len)?))?;
+        Ok(vk.verify(input(msg, msg_len)?, input(ctx, ctx_len)?, input(sig, sig_len)?))
     })
 }
 
@@ -395,17 +414,10 @@ pub unsafe extern "C" fn kaotik_session_initiate(
     session_out: *mut *mut KaotikSession,
     init_out: *mut KaotikBuf,
 ) -> i32 {
-    guard(|| {
-        if session_out.is_null() || !reset(init_out) {
-            return Err(KAOTIK_ERR_ARG);
-        }
-        *session_out = ptr::null_mut();
+    make_session(session_out, init_out, || {
         let id = crypto(HybridSigningKey::from_bytes(input(identity_secret, identity_len)?))?;
         let b = crypto(PrekeyBundle::from_bytes(input(bundle, bundle_len)?))?;
-        let (s, init) = crypto(Session::initiate(&id, &b))?;
-        *session_out = Box::into_raw(Box::new(KaotikSession(s)));
-        emit(init_out, init);
-        Ok(KAOTIK_OK)
+        crypto(Session::initiate(&id, &b))
     })
 }
 
@@ -418,17 +430,11 @@ pub unsafe extern "C" fn kaotik_session_respond(
     session_out: *mut *mut KaotikSession,
     peer_identity_out: *mut KaotikBuf,
 ) -> i32 {
-    guard(|| {
-        if session_out.is_null() || !reset(peer_identity_out) {
-            return Err(KAOTIK_ERR_ARG);
-        }
-        *session_out = ptr::null_mut();
+    make_session(session_out, peer_identity_out, || {
         let id = crypto(HybridSigningKey::from_bytes(input(identity_secret, identity_len)?))?;
         let pk = crypto(HybridKemSecretKey::from_bytes(input(prekey_secret, prekey_len)?))?;
         let (s, peer) = crypto(Session::respond(&id, &pk, input(init, init_len)?))?;
-        *session_out = Box::into_raw(Box::new(KaotikSession(s)));
-        emit(peer_identity_out, peer.to_bytes());
-        Ok(KAOTIK_OK)
+        Ok((s, peer.to_bytes()))
     })
 }
 
@@ -819,5 +825,47 @@ mod tests {
     #[test]
     fn ffi_panic_becomes_error_code() {
         assert_eq!(guard(|| panic!("deneme")), KAOTIK_ERR_PANIC);
+    }
+
+    /// `if (kaotik_verify(...))` yazan C kodu hiçbir hata kodunu "geçerli" sanmamalı.
+    #[test]
+    fn ffi_verdict_is_one_only_for_valid() {
+        assert_eq!(verdict(|| Ok(true)), 1);
+        assert_eq!(verdict(|| Ok(false)), 0);
+        assert_eq!(verdict(|| Err(KAOTIK_ERR_ARG)), 0);
+        assert_eq!(verdict(|| panic!("deneme")), 0);
+    }
+
+    /// Çıktılardan biri NULL'sa diğeri çöp değerle bırakılmaz: hata sonrası `kaotik_buf_free`
+    /// ilklenmemiş göstericiyi serbest bırakırdı.
+    #[test]
+    fn ffi_null_output_still_clears_the_others() {
+        unsafe {
+            let junk = || KaotikBuf { ptr: ptr::dangling_mut(), len: 77 };
+            for null_first in [true, false] {
+                let mut b = junk();
+                let o: *mut KaotikBuf = &mut b;
+                let (x, y) = if null_first { (ptr::null_mut(), o) } else { (o, ptr::null_mut()) };
+                assert_eq!(kaotik_kem_keypair(x, y), KAOTIK_ERR_ARG);
+                assert!(b.ptr.is_null() && b.len == 0, "{null_first}");
+            }
+            type Out = (*mut *mut KaotikSession, *mut KaotikBuf);
+            let calls: [&dyn Fn(Out) -> i32; 2] = [
+                &|(s, b)| kaotik_session_initiate(ptr::null(), 0, ptr::null(), 0, s, b),
+                &|(s, b)| kaotik_session_respond(ptr::null(), 0, ptr::null(), 0, ptr::null(), 0, s, b),
+            ];
+            for call in calls {
+                let mut b = junk();
+                assert_eq!(call((ptr::null_mut(), &mut b)), KAOTIK_ERR_ARG);
+                assert!(b.ptr.is_null() && b.len == 0);
+                let mut s: *mut KaotikSession = ptr::dangling_mut();
+                assert_eq!(call((&mut s, ptr::null_mut())), KAOTIK_ERR_ARG);
+                assert!(s.is_null());
+                // Her iki çıktı da var, girdi geçersiz.
+                (b, s) = (junk(), ptr::dangling_mut());
+                assert_eq!(call((&mut s, &mut b)), KAOTIK_ERR_CRYPTO);
+                assert!(s.is_null() && b.ptr.is_null() && b.len == 0);
+            }
+        }
     }
 }

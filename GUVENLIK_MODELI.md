@@ -120,6 +120,9 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Orta | Argon2id çalışma belleği (64–256 MiB, paroladan türetilmiş ara bloklar) crate tarafından **sıfırlanmadan** serbest bırakılıyordu (`crypto`, `keystore`, `passhash`). | Bellek bizim tarafımızdan ayrılıp kullanım sonrası sıfırlanıyor (`argon2` `zeroize` özelliği). |
 | Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
 | Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
+| Orta | Gizli veriden kopyalar bellekte kalıyordu: AES nesnesi ham anahtarı, Kyber kipi ve C arayüzü düz metni, anahtar bölme ana tohumu serbest bırakılan öbekte; ML-KEM/imza tohumları, dosya anahtarı ve küçük dosyanın düz metni yığında. | Uzun ömürlü anahtarlar kutuda taşınır, bağımlılıkların `zeroize` özelliği açık, her gizli işlemden sonra yığın sıfırlanır. `tests/secret_residue.rs` serbest bırakılan her öbeği, `tests/process_memory.rs` sürecin bütün yazılabilir belleğini tarar. |
+| Orta | Kilitli iki anahtar aynı bellek sayfasındaysa birini bırakmak ötekinin kilidini de açıyordu (`munlock` sayaç tutmaz) → anahtar takas dosyasına yazılabilirdi. | Sayfa başına sayaç; kilit son anahtarla birlikte açılır. |
+| Orta | C doğrulama işlevleri iç hatada 3 döndürüyordu: `if (kaotik_verify(...))` bunu "geçerli" sayardı. | Yalnızca kesin geçerlide 1, diğer her durumda 0. |
 | Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
@@ -277,6 +280,9 @@ CI'da yakalamaktır.
   yan kanal ya da vektörlerin kapsamadığı uç durumlar için kanıt değildir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
+- Bellek silme en iyi çabadır: `sha2`, `hmac` ve `hkdf` paketleri özet durumlarını kendileri silmez
+  (yığındakiler işlem sonunda bizim silmemizle gider), yazmaçlar ve işletim sisteminin sayfa
+  kopyaları kapsam dışıdır.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
 - Kaotik katman standart değildir ve kriptanalizden geçmemiştir; güvenlik iddiası ona dayanmaz.
   Zayıf olsa bile sistemi zayıflatamayacak biçimde yerleştirildi:

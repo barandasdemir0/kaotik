@@ -19,16 +19,18 @@
 //! 3. Bob `Session::respond(kimliği, ön_anahtar_gizli, init_mesajı)` → `(oturum, alice_kimliği)`.
 //! 4. Her iki taraf `encrypt` / `decrypt`. Oturum durumu `export(storage_key)` ile şifreli saklanır.
 
+use crate::crypto::clean_stack;
 use crate::error::{Error, Result};
 use crate::hybrid::{
-    self, derive_subkey, HybridKemPublicKey, HybridKemSecretKey, HybridSigningKey, HybridVerifyingKey,
-    KEM_CIPHERTEXT_LEN, KEM_PUBLIC_LEN, KEM_SECRET_LEN, SIGNATURE_LEN, SIGN_PUBLIC_LEN,
+    self, derive_subkey, secret_box, HybridKemPublicKey, HybridKemSecretKey, HybridSigningKey, HybridVerifyingKey,
+    SecretBox, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_LEN, KEM_SECRET_LEN, SIGNATURE_LEN, SIGN_PUBLIC_LEN,
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
-type Key = Zeroizing<[u8; 32]>;
+/// Kutulu: oturum taşınırken ya da klonlanırken yığında zincir anahtarı kopyası kalmaz.
+pub(crate) type Key = SecretBox<32>;
 /// Atlanmış mesaj: (başlık anahtarı, mesaj no, mesaj anahtarı).
 type SkippedKey = (Key, u32, Key);
 
@@ -90,24 +92,22 @@ impl PrekeyBundle {
 #[derive(Clone)]
 pub struct Session {
     ad: [u8; 32],
-    root: Zeroizing<[u8; 32]>,
+    root: Key,
     my_sk: HybridKemSecretKey,
     peer_pk: Option<Vec<u8>>,
-    send_ck: Option<Zeroizing<[u8; 32]>>,
+    send_ck: Option<Key>,
     send_ct: Vec<u8>,
     send_n: u32,
     prev_n: u32,
-    recv_ck: Option<Zeroizing<[u8; 32]>>,
+    recv_ck: Option<Key>,
     recv_n: u32,
     /// Başlık anahtarları (gönderme/alma, mevcut ve bir sonraki tur).
-    hks: Option<Zeroizing<[u8; 32]>>,
-    nhks: Zeroizing<[u8; 32]>,
-    hkr: Option<Zeroizing<[u8; 32]>>,
-    nhkr: Zeroizing<[u8; 32]>,
-    /// Aynı turun anahtarları ardışıktır. Kutuludur: `Vec` öğe taşırken ya da büyürken anahtarların
-    /// silinmeyen kopyaları kalırdı.
-    #[allow(clippy::vec_box)]
-    skipped: Vec<Box<SkippedKey>>,
+    hks: Option<Key>,
+    nhks: Key,
+    hkr: Option<Key>,
+    nhkr: Key,
+    /// Aynı turun anahtarları ardışıktır.
+    skipped: Vec<SkippedKey>,
 }
 
 fn ad_for(initiator: &HybridVerifyingKey, responder: &HybridVerifyingKey) -> [u8; 32] {
@@ -124,7 +124,7 @@ fn kdf_rk(root: &[u8; 32], ss: &[u8]) -> (Key, Key, Key) {
     let hk = Hkdf::<Sha512>::new(Some(root), ss);
     let mut okm = Zeroizing::new([0u8; 96]);
     hk.expand(b"kaotik-ratchet-root-v2", &mut okm[..]).expect("96 <= 255*64");
-    (key32(&okm[..32]), key32(&okm[32..64]), key32(&okm[64..]))
+    (secret_box(&okm[..32]), secret_box(&okm[32..64]), secret_box(&okm[64..]))
 }
 
 /// Mesaj zinciri: (mesaj anahtarı, sonraki zincir anahtarı).
@@ -166,6 +166,10 @@ impl Session {
 
     /// Alice: Bob'un paketini doğrular, oturumu başlatır. `init` mesajı Bob'a iletilmelidir.
     pub fn initiate(me: &HybridSigningKey, bundle: &PrekeyBundle) -> Result<(Self, Vec<u8>)> {
+        clean_stack(|| Self::initiate_inner(me, bundle))
+    }
+
+    fn initiate_inner(me: &HybridSigningKey, bundle: &PrekeyBundle) -> Result<(Self, Vec<u8>)> {
         if !bundle.verify() {
             return Err(Error::Crypto("Prekey signature invalid".into()));
         }
@@ -201,6 +205,10 @@ impl Session {
     /// Bob: Alice'in `init` mesajını doğrular. Dönen kimliği uygulama kendi rehberiyle
     /// karşılaştırmalıdır (güvenlik numarası / QR doğrulaması).
     pub fn respond(me: &HybridSigningKey, prekey: &HybridKemSecretKey, init: &[u8]) -> Result<(Self, HybridVerifyingKey)> {
+        clean_stack(|| Self::respond_inner(me, prekey, init))
+    }
+
+    fn respond_inner(me: &HybridSigningKey, prekey: &HybridKemSecretKey, init: &[u8]) -> Result<(Self, HybridVerifyingKey)> {
         let need = 1 + SIGN_PUBLIC_LEN + KEM_PUBLIC_LEN + KEM_CIPHERTEXT_LEN + SIGNATURE_LEN;
         if init.len() != need || init[0] != VERSION {
             return Err(err());
@@ -254,6 +262,10 @@ impl Session {
     /// Mesajı şifreler. `aad` isteğe bağlı ek bağlam (ör. sohbet id). Başlık da şifrelenir:
     /// ağdaki gözlemci tur/mesaj numarasını veya KEM anahtarlarını göremez.
     pub fn encrypt(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        clean_stack(|| self.encrypt_inner(plaintext, aad))
+    }
+
+    fn encrypt_inner(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         if self.send_ck.is_none() {
             self.ratchet_send()?;
         }
@@ -270,10 +282,12 @@ impl Session {
 
     /// Mesajı çözer. Başarısız olursa oturum durumu **değişmez**.
     pub fn decrypt(&mut self, msg: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let mut s = self.clone();
-        let pt = s.decrypt_inner(msg, aad)?;
-        *self = s;
-        Ok(pt)
+        clean_stack(|| {
+            let mut s = self.clone();
+            let pt = s.decrypt_inner(msg, aad)?;
+            *self = s;
+            Ok(pt)
+        })
     }
 
     fn open_header(&self, hk: &[u8; 32], enc_hdr: &[u8]) -> Option<Header> {
@@ -286,15 +300,11 @@ impl Session {
         let full_aad = [&self.ad[..], enc_hdr, aad].concat();
         // 1) Atlanmış mesaj mı? Her farklı başlık anahtarı yalnızca bir kez denenir
         //    (aksi halde tek bir sahte mesaj binlerce AEAD denemesine yol açar → DoS).
-        for i in 0..self.skipped.len() {
-            let hk = &self.skipped[i].0;
-            if i > 0 && self.skipped[i - 1].0 == *hk {
-                continue;
-            }
-            let Some(h) = self.open_header(hk, enc_hdr) else { continue };
-            // Başlık bu anahtarla açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin
-            // yeni bir mesajı olabilir → 2. adıma geç.
-            let Some(j) = self.skipped.iter().position(|e| e.0 == *hk && e.1 == h.n) else { break };
+        let mut chains = self.skipped.chunk_by(|a, b| a.0 == b.0).map(|c| &c[0].0);
+        let opened = chains.find_map(|hk| Some((hk, self.open_header(hk, enc_hdr)?)));
+        // Başlık açıldı ama numara atlanmışlarda yoksa, mesaj aynı zincirin yeni bir mesajı
+        // olabilir → 2. adım.
+        if let Some(j) = opened.and_then(|(hk, h)| self.skipped.iter().position(|e| e.0 == *hk && e.1 == h.n)) {
             let used = self.skipped.remove(j);
             return hybrid::open(&used.2, body, &full_aad);
         }
@@ -334,7 +344,7 @@ impl Session {
         }
         while self.recv_n < until {
             let (mk, next) = kdf_ck(&ck);
-            self.skipped.push(Box::new((hk.clone(), self.recv_n, mk)));
+            self.skipped.push((hk.clone(), self.recv_n, mk));
             ck = next;
             self.recv_n += 1;
         }
@@ -369,7 +379,7 @@ impl Session {
         put_opt(&mut v, self.hkr.as_ref().map(|k| &k[..]));
         v.extend_from_slice(&self.nhkr[..]);
         v.extend_from_slice(&(self.skipped.len() as u32).to_be_bytes());
-        for (hk, n, mk) in self.skipped.iter().map(|e| &**e) {
+        for (hk, n, mk) in &self.skipped {
             v.extend_from_slice(&hk[..]);
             v.extend_from_slice(&n.to_be_bytes());
             v.extend_from_slice(&mk[..]);
@@ -403,7 +413,7 @@ impl Session {
         }
         let mut skipped = Vec::with_capacity(count);
         for _ in 0..count {
-            skipped.push(Box::new((r.key()?, r.u32()?, r.key()?)));
+            skipped.push((r.key()?, r.u32()?, r.key()?));
         }
         if !r.0.is_empty() {
             return Err(err());
@@ -420,8 +430,7 @@ impl Session {
     }
 
     pub fn import(storage_key: &[u8; 32], blob: &[u8]) -> Result<Self> {
-        let raw = hybrid::open(storage_key, blob, b"kaotik-ratchet-state")?;
-        Self::from_bytes(&raw)
+        clean_stack(|| Self::from_bytes(&hybrid::open(storage_key, blob, b"kaotik-ratchet-state")?))
     }
 }
 
@@ -431,17 +440,11 @@ impl Drop for Session {
     }
 }
 
-fn key32(b: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut k = Zeroizing::new([0u8; 32]);
-    k.copy_from_slice(b);
-    k
-}
-
-fn key32_checked(b: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+fn key32_checked(b: &[u8]) -> Result<Key> {
     if b.len() != 32 {
         return Err(err());
     }
-    Ok(key32(b))
+    Ok(secret_box(b))
 }
 
 fn put_opt(v: &mut Vec<u8>, data: Option<&[u8]>) {
@@ -473,7 +476,7 @@ impl<'a> Reader<'a> {
         Ok(u32::from_be_bytes(self.array()?))
     }
     pub fn key(&mut self) -> Result<Key> {
-        Ok(key32(self.take(32)?))
+        Ok(secret_box(self.take(32)?))
     }
     fn opt(&mut self) -> Result<Option<&'a [u8]>> {
         match self.u32()? {
@@ -655,7 +658,7 @@ mod tests {
         let mut b = Session::from_bytes(&b.to_bytes()).unwrap();
         assert_eq!(b.skipped.len(), 40);
         // Anahtarlar kutulu: `remove` ve büyüme yalnızca işaretçi taşır.
-        assert_eq!(size_of_val(&b.skipped[0]), size_of::<usize>());
+        assert!(size_of::<SkippedKey>() < 32, "keys live behind pointers");
         assert!((0..40u8).all(|i| b.decrypt(&m[i as usize], b"").unwrap()[..] == [i]));
     }
 
@@ -672,7 +675,7 @@ mod tests {
         let full = Session::from_bytes(&b.to_bytes()).unwrap();
         assert_eq!(full.skipped.len(), MAX_SKIPPED_STORED);
         let mut over = b.clone();
-        over.skipped.push(Box::new((key32(&[1; 32]), 0, key32(&[2; 32]))));
+        over.skipped.push((secret_box(&[1; 32]), 0, secret_box(&[2; 32])));
         assert!(Session::from_bytes(&over.to_bytes()).is_err());
         assert!(b.decrypt(&m[0], b"").is_err());
         assert_eq!(&b.decrypt(&m[total - 1], b"").unwrap()[..], &(total as u32 - 1).to_be_bytes());

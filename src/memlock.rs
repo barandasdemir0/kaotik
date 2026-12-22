@@ -2,8 +2,10 @@
 //! sayfalar takas alanına (swap / pagefile / hazırda bekletme dosyası) yazılmaz; bırakılırken önce
 //! sıfırlanır, sonra kilit kaldırılır. Kilit sınırı (RLIMIT_MEMLOCK) aşılırsa sessizce kilitsiz
 //! devam eder: güvenlik kazancı ek bir katmandır, çalışma şartı değildir.
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::ops::Deref;
+use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Boyutu bilinmeyen kaynaklardan (boru, FIFO) okunabilecek en fazla bayt.
@@ -67,42 +69,134 @@ impl Drop for Locked {
     }
 }
 
-#[cfg(unix)]
-fn lock(p: *const u8, n: usize) -> bool {
-    // SAFETY: p..p+n bu nesnenin sahip olduğu canlı bir ayırmadır.
-    unsafe { libc::mlock(p.cast(), n) == 0 }
+/// Kilitli sayfa → onu kullanan canlı tampon sayısı. İşletim sistemi kilitleri **saymaz**: aynı
+/// sayfayı paylaşan iki tampondan (küçük anahtarlar hep öyledir) biri bırakılınca sayfanın kilidi
+/// tümüyle kalkar ve diğeri takasa açılırdı. Sayfa ancak son kullanıcısıyla birlikte çözülür.
+static PAGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn pages(p: *const u8, n: usize) -> std::ops::RangeInclusive<usize> {
+    let size = sys::page_size();
+    p as usize / size..=(p as usize + n - 1) / size
 }
-#[cfg(unix)]
+
+/// `n` > 0.
+fn lock(p: *const u8, n: usize) -> bool {
+    let mut held = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = sys::lock(p, n);
+    if ok {
+        pages(p, n).for_each(|page| *held.entry(page).or_default() += 1);
+    }
+    ok
+}
+
+/// Yalnızca başarılı bir [`lock`] ile aynı aralık için.
 fn unlock(p: *const u8, n: usize) {
-    // SAFETY: aynı aralık, hâlâ ayrılmış (Vec henüz düşmedi).
-    unsafe {
-        libc::munlock(p.cast(), n);
+    let mut held = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for page in pages(p, n) {
+        let users = held.get_mut(&page).expect("page was counted by lock");
+        *users -= 1;
+        if *users == 0 {
+            held.remove(&page);
+            sys::unlock_page(page * sys::page_size());
+        }
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    pub fn page_size() -> usize {
+        // SAFETY: yan etkisiz sorgu.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
+    pub fn lock(p: *const u8, n: usize) -> bool {
+        // SAFETY: p..p+n çağıranın sahip olduğu canlı bir ayırmadır.
+        unsafe { libc::mlock(p.cast(), n) == 0 }
+    }
+    pub fn unlock_page(addr: usize) {
+        // SAFETY: munlock belleğe dokunmaz; adres daha önce kilitlenmiş bir sayfadır.
+        unsafe {
+            libc::munlock(addr as *const _, 1);
+        }
     }
 }
 
 #[cfg(windows)]
-fn lock(p: *const u8, n: usize) -> bool {
-    // SAFETY: p..p+n bu nesnenin sahip olduğu canlı bir ayırmadır.
-    unsafe { windows_sys::Win32::System::Memory::VirtualLock(p.cast(), n) != 0 }
-}
-#[cfg(windows)]
-fn unlock(p: *const u8, n: usize) {
-    // SAFETY: aynı aralık, hâlâ ayrılmış.
-    unsafe {
-        windows_sys::Win32::System::Memory::VirtualUnlock(p.cast(), n);
+mod sys {
+    use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
+    /// Windows'un desteklenen tüm mimarilerinde 4 KiB.
+    pub fn page_size() -> usize {
+        4096
+    }
+    pub fn lock(p: *const u8, n: usize) -> bool {
+        // SAFETY: p..p+n çağıranın sahip olduğu canlı bir ayırmadır.
+        unsafe { VirtualLock(p.cast(), n) != 0 }
+    }
+    pub fn unlock_page(addr: usize) {
+        // SAFETY: VirtualUnlock belleğe dokunmaz; adres daha önce kilitlenmiş bir sayfadır.
+        unsafe {
+            VirtualUnlock(addr as *const _, 1);
+        }
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn lock(_: *const u8, _: usize) -> bool {
-    false
+mod sys {
+    pub fn page_size() -> usize {
+        1 << 16
+    }
+    pub fn lock(_: *const u8, _: usize) -> bool {
+        false
+    }
+    pub fn unlock_page(_: usize) {}
 }
-#[cfg(not(any(unix, windows)))]
-fn unlock(_: *const u8, _: usize) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Çekirdeğe göre bu adresin sayfası kilitli mi (`/proc/self/smaps`, VmFlags `lo`)?
+    #[cfg(target_os = "linux")]
+    fn kernel_says_locked(addr: usize) -> bool {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            let range = line.split(' ').next().and_then(|r| r.split_once('-'));
+            let hex = |s: &str| usize::from_str_radix(s, 16).ok();
+            if let Some((Some(a), Some(b))) = range.map(|(a, b)| (hex(a), hex(b))) {
+                inside = (a..b).contains(&addr);
+            } else if let (true, Some(flags)) = (inside, line.strip_prefix("VmFlags:")) {
+                return flags.split(' ').any(|f| f == "lo");
+            }
+        }
+        panic!("address not mapped");
+    }
+
+    /// Aynı sayfadaki iki anahtardan biri bırakılınca diğeri kilitli kalmalı; sonuncuyla kilit kalkmalı.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_one_buffer_keeps_its_page_neighbour_locked() {
+        // Başka testlerin tamponlarıyla paylaşılmayan, sayfaya hizalı üç sayfa.
+        let size = sys::page_size();
+        let layout = std::alloc::Layout::from_size_align(3 * size, size).unwrap();
+        // SAFETY: boyu sıfır olmayan geçerli düzen; sonda aynı düzenle bırakılır.
+        let base = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!base.is_null());
+        let at = |ofs: usize| (base as usize + ofs) as *const u8;
+        let state = || [0, 1, 2].map(|i| kernel_says_locked(base as usize + i * size));
+
+        assert!(lock(at(100), 64) && lock(at(200), 64), "same page");
+        // İlk sayfanın son baytından üçüncünün ilk baytına kadar.
+        assert!(lock(at(size - 1), size + 2));
+        assert_eq!(state(), [true; 3]);
+        unlock(at(100), 64);
+        assert_eq!(state(), [true; 3]);
+        unlock(at(size - 1), size + 2);
+        assert_eq!(state(), [true, false, false], "the neighbour is still locked");
+        unlock(at(200), 64);
+        assert_eq!(state(), [false; 3]);
+        // SAFETY: yukarıdaki ayırma.
+        unsafe { std::alloc::dealloc(base, layout) };
+    }
 
     #[test]
     fn locked_buffer_reads_and_locks() {

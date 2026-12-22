@@ -89,6 +89,8 @@ const KAOTIK_PAD_BLOCK: usize = 256;
 const KAOTIK_PAD_EXTRA_MAX_BLOCKS: usize = 8;
 /// Kaotik dolgu üst sınırı: len-prefix + hizalama + ekstra bloklar.
 const MAX_KAOTIK_PADDING_OVERHEAD: usize = 8 + (KAOTIK_PAD_BLOCK - 1) + KAOTIK_PAD_EXTRA_MAX_BLOCKS * KAOTIK_PAD_BLOCK;
+/// v9 gövde tavanı: en büyük dolgulu düz metin ve iki etiket.
+const MAX_V9_BODY: usize = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
 /// Yan-kanal zaman farkını azaltmak için minimum decrypt süresi.
 #[cfg(not(target_arch = "wasm32"))]
 const MIN_DECRYPT_DURATION: Duration = Duration::from_millis(120);
@@ -98,7 +100,7 @@ const MIN_DECRYPT_DURATION: Duration = Duration::from_millis(120);
 fn with_min_duration<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
-    let result = f();
+    let result = crypto::clean_stack(f);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::sleep(MIN_DECRYPT_DURATION.saturating_sub(start.elapsed()));
     result
@@ -230,12 +232,11 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
                 return cascade::decrypt_stream(&mut reader, &mut writer, password, version);
             }
             format::VERSION_KAOTIK_CASCADE => {
-                let max_body = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
-                let padded = cascade::decrypt_v9(&mut reader, password, max_body)?;
+                let padded = cascade::decrypt_v9(&mut reader, password, MAX_V9_BODY)?;
                 writer.write_all(remove_random_padding(&padded)?)?;
                 return Ok(None);
             }
-            v if v > format::VERSION_KAOTIK_FRAMED => return Err(Error::Format("Unsupported kaotik version".into())),
+            format::VERSION_KAOTIK_FRAMED.. => return Err(Error::Format("Unsupported kaotik version".into())),
             _ => {}
         }
         // Eski biçimler (v2/v3/v5): kaotik katman parolayla anahtarlanır; yalnızca okunur.
@@ -414,8 +415,7 @@ pub fn encrypt_kyber<R: Read, W: Write>(
     let ss = Zeroizing::new(ss);
     let aes_key = ss.first_chunk::<32>().ok_or_else(|| Error::Crypto("Kyber shared secret too short".into()))?;
     let nonce = crypto::gen_nonce()?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader.read_to_end(&mut plaintext)?;
+    let plaintext = format::read_secret(&mut reader)?;
     let ciphertext_with_tag = crypto::aes_gcm_encrypt(aes_key, &nonce, &plaintext)?;
     drop(plaintext);
     format::write_header(&mut writer, format::VERSION_LEGACY, format::FORMAT_KYBER)?;
@@ -462,9 +462,13 @@ fn aes_cipher(key: &[u8; crypto::KEY_LEN]) -> aes_gcm::Aes256Gcm {
 /// Format v8: başlık ve parça sırası AAD ile doğrulanır; son parça işaretlidir, böylece dosya
 /// sonunun kesilmesi, parça eklenmesi/yer değiştirmesi ve başlık (KDF) değişikliği tespit edilir.
 /// Parçalar çekirdeklere dağıtılıp yerinde şifrelenir; çıktı sıralıdır.
-pub fn encrypt_aes<R: Read, W: Write>(reader: R, mut writer: W, password: &str) -> Result<()> {
-    use aes_gcm::aead::AeadInPlace;
+pub fn encrypt_aes<R: Read, W: Write>(reader: R, writer: W, password: &str) -> Result<()> {
     validate_password(password)?;
+    crypto::clean_stack(|| encrypt_aes_chunks(reader, writer, password))
+}
+
+fn encrypt_aes_chunks<R: Read, W: Write>(reader: R, mut writer: W, password: &str) -> Result<()> {
+    use aes_gcm::aead::AeadInPlace;
     let salt = crypto::gen_salt()?;
     let base_nonce = crypto::gen_nonce()?;
     let kdf = crypto::KDF_ARGON2;
@@ -631,7 +635,7 @@ pub fn verify_file<R: Read>(mut reader: R) -> Result<()> {
                 return Err(Error::Format("Unsupported KDF for kaotik v9".into()));
             }
         }
-        (format::FORMAT_KAOTIK, v) if v > format::VERSION_KAOTIK_CASCADE => {
+        (format::FORMAT_KAOTIK, format::VERSION_KAOTIK_CASCADE..) => {
             return Err(Error::Format("Unsupported kaotik version".into()));
         }
         (format::FORMAT_KAOTIK | format::FORMAT_AES, _) => {
@@ -675,6 +679,13 @@ fn verify_aes_chunks<R: Read>(reader: &mut R, v8: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parça numarası nonce'ta 32 bittir: sınır, sayacın hiç başa dönmemesini sağlar. Değeri büyütmek
+    /// aynı anahtarla nonce tekrarı, küçültmek var olan büyük dosyaların reddi demektir.
+    #[test]
+    fn aes_chunk_numbers_stop_before_the_nonce_counter_wraps() {
+        assert_eq!(aes_plan().2, 0xFFFF_FFFE);
+    }
     use crate::chaotic;
     use crate::crypto::SALT_LEN;
     use std::io::Cursor;

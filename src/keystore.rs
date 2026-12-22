@@ -10,7 +10,8 @@
 //! anahtar zincirine koy; uygulama verilerini (ratchet oturumları, kimlik anahtarları) bu
 //! anahtarla `seal` et. Yedek/taşıma için `lock` ile parolalı kopya çıkar.
 use crate::error::{Error, Result};
-use crate::hybrid;
+use crate::crypto::clean_stack;
+use crate::hybrid::{self, secret_box, SecretBox};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KKEY";
@@ -48,20 +49,21 @@ impl KdfParams {
     }
 }
 
-fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<SecretBox<32>> {
     use argon2::{Algorithm, Argon2, Params, Version};
     // Zararlı dosyanın aşırı bellek istemesini engelle (en fazla 4 GiB, 64 geçiş).
     if p.m_cost_kib > 4 * 1024 * 1024 || p.t_cost > 64 || p.p_cost == 0 || p.p_cost > 16 {
         return Err(Error::Format("Unsupported KDF parameters".into()));
     }
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| Error::Crypto(e.to_string()))?;
-    let mut key = Zeroizing::new([0u8; 32]);
-    crate::crypto::argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password, salt, &mut key[..])?;
+    let mut key = secret_box(&[0; 32]);
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    clean_stack(|| crate::crypto::argon2id_into(&argon, password, salt, &mut key[..]))?;
     Ok(key)
 }
 
 /// Yeni kutunun başlığı (`magic || sürüm || tuz || parametreler`) ve parolanın anahtarı.
-fn new_box(magic: &[u8; 4], password: &str, p: KdfParams) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+fn new_box(magic: &[u8; 4], password: &str, p: KdfParams) -> Result<(Vec<u8>, SecretBox<32>)> {
     if password.is_empty() {
         return Err(Error::Password("Empty password".into()));
     }
@@ -79,7 +81,7 @@ fn read_params(hdr: &[u8]) -> KdfParams {
 }
 
 /// Var olan kutunun başlığından anahtarı türetir.
-fn box_key(magic: &[u8; 4], password: &str, hdr: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+fn box_key(magic: &[u8; 4], password: &str, hdr: &[u8]) -> Result<SecretBox<32>> {
     if &hdr[..4] != magic || hdr[4] != VERSION {
         return Err(bad());
     }
@@ -128,6 +130,7 @@ pub fn params_of(blob: &[u8]) -> Option<KdfParams> {
 #[cfg(feature = "keyring")]
 pub mod os {
     use crate::error::{Error, Result};
+    use crate::hybrid::{secret_box, SecretBox};
     use zeroize::Zeroizing;
 
     fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
@@ -165,11 +168,12 @@ pub mod os {
 
     /// Kayıtlı cihaz anahtarını döndürür; yalnızca kayıt **yoksa** yenisini üretip saklar. Okuma
     /// hatasında yeni anahtar yazmak, eskisiyle şifrelenmiş her oturumu açılamaz yapardı.
-    pub fn device_key(service: &str, account: &str) -> Result<Zeroizing<[u8; 32]>> {
+    pub fn device_key(service: &str, account: &str) -> Result<SecretBox<32>> {
         if let Some(k) = find(service, account)? {
-            let k: &[u8; 32] =
-                k[..].try_into().map_err(|_| Error::Format("keyring: stored device key has the wrong length".into()))?;
-            return Ok(Zeroizing::new(*k));
+            if k.len() != 32 {
+                return Err(Error::Format("keyring: stored device key has the wrong length".into()));
+            }
+            return Ok(secret_box(&k));
         }
         let k = crate::hybrid::generate_key()?;
         store(service, account, &k[..])?;

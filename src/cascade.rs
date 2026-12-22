@@ -433,10 +433,10 @@ pub(crate) fn encrypt_stream<R: Read, W: Write>(
     opts: Option<crate::frame::FrameOptions>,
     layout: Layout,
 ) -> Result<()> {
-    match opts {
+    crypto::clean_stack(|| match opts {
         Some(o) => encrypt_chunks(crate::frame::FrameReader::new(r, o), w, password, layout),
         None => encrypt_chunks(r, w, password, Layout::V10),
-    }
+    })
 }
 
 /// Gizli biçim için tuz: bilinen bir Kaotik etiketiyle başlamasın.

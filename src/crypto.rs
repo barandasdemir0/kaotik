@@ -87,9 +87,7 @@ pub fn aes_gcm_encrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plainte
         aead::{Aead, KeyInit, Payload},
         Aes256Gcm,
     };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    cipher
-        .encrypt(nonce.into(), Payload { msg: plaintext, aad })
+    clean_stack(|| Aes256Gcm::new(key.into()).encrypt(nonce.into(), Payload { msg: plaintext, aad }))
         .map_err(|e| Error::Crypto(e.to_string()))
 }
 
@@ -98,9 +96,7 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
         aead::{Aead, KeyInit, Payload},
         Aes256Gcm,
     };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    cipher
-        .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
+    clean_stack(|| Aes256Gcm::new(key.into()).decrypt(nonce.into(), Payload { msg: ciphertext, aad }))
         .map_err(|_| Error::Crypto("Decryption failed".into()))
 }
 
@@ -108,7 +104,7 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
 /// zamanlama gürültüsü karıştırılır (bkz. [`crate::entropy`]); biri bozuk ya da arka kapılı olsa
 /// bile diğerleri çıktıyı korur.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    crate::entropy::fill(buf)
+    clean_stack(|| crate::entropy::fill(buf))
 }
 
 pub fn gen_salt() -> Result<[u8; SALT_LEN]> {
@@ -136,6 +132,27 @@ pub fn nonce_for_chunk(base_nonce: &[u8; NONCE_LEN], chunk_index: u32) -> [u8; N
 /// Sıfırlar hassas bellek; derleyici bu yazımı eleyemez (`zeroize`).
 pub fn secure_zero(buf: &mut [u8]) {
     zeroize::Zeroize::zeroize(buf);
+}
+
+/// [`clean_stack`]'in sıfırladığı derinlik: ölçülen en derin artığın (~21 KiB) üç katı.
+const STACK_WIPE: usize = 64 * 1024;
+
+/// `f`'yi çalıştırır, sonra kullandığı yığın bölgesini sıfırlar. Bir anahtar değer olarak
+/// döndürüldükçe ya da yazmaçlar taştıkça derleyici yığında kopyalar bırakır; `Zeroizing` yalnızca
+/// son sahibini siler, bu kopyaları göremez (libsodium'daki karşılığı `sodium_stackzero`).
+pub(crate) fn clean_stack<T>(f: impl FnOnce() -> T) -> T {
+    #[inline(never)]
+    fn run<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    /// `run`'ın çerçevesinin yerine oturur.
+    #[inline(never)]
+    fn wipe() {
+        std::hint::black_box(&mut [0u8; STACK_WIPE]);
+    }
+    let r = run(f);
+    wipe();
+    r
 }
 
 #[cfg(test)]

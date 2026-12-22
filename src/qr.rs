@@ -328,6 +328,31 @@ mod tests {
         assert_eq!(ecc, [0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55]);
     }
 
+    fn digest(qrs: &[Qr]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for q in qrs {
+            h.update(q.modules.iter().map(|&d| d as u8).collect::<Vec<_>>());
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Her sürüm × her maske, tam dolu ve dolgulu veriyle: bütün modüller iki bağımsız kodlayıcının
+    /// (Python `qrcodegen` ve `qrcode`) ürettiğiyle aynıdır; tek modül değişse özet değişir.
+    #[test]
+    fn every_version_and_mask_matches_an_independent_encoder() {
+        let mut all = Vec::new();
+        for (v, n) in [14usize, 26, 42, 62, 84, 106].into_iter().enumerate() {
+            let data: Vec<u8> = (0..n).map(|i| (i * 73 + (v + 1) * 11 + 5) as u8).collect();
+            all.extend((0..8).map(|m| Qr::encode_with(&data, Some(m)).unwrap()));
+            all.push(Qr::encode_with(&data[..n - 3], Some(0)).unwrap());
+        }
+        assert_eq!(digest(&all), "90fef91a7e62bbb5ee19ea8c14e62d3497633f0e78c2a9922319663fa3981a02");
+        // Maske seçimi (ceza puanı) dahil.
+        let fp = Qr::encode(b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789").unwrap();
+        assert_eq!(digest(&[fp]), "d2157fe9798a89e7db04834a099b1ebe441cf6f8ef1cec58ce4dd5e6cedef279");
+    }
+
     #[test]
     fn fingerprint_fits_and_renders() {
         let fp = b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789";

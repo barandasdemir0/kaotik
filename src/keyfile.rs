@@ -20,8 +20,11 @@
 //! - Açık: `"KPQP" || ver || açık_anahtar`
 //! - Gizli: `"KPQS" || ver || gizli_anahtar` (işletim sistemi izinleriyle korunmalı), ya da
 //!   isteğe bağlı olarak [`crate::keystore::lock`] ile parolayla kilitlenmiş hâli (`"KKEY"`).
+use crate::crypto::clean_stack;
 use crate::error::{Error, Result};
-use crate::hybrid::{self, HybridKemPublicKey, HybridKemSecretKey, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_LEN, KEM_SECRET_LEN};
+use crate::hybrid::{
+    self, random_box, secret_box, HybridKemPublicKey, HybridKemSecretKey, SecretBox, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_LEN, KEM_SECRET_LEN,
+};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
@@ -123,14 +126,16 @@ pub fn today_days() -> u32 {
 /// açık kart ve iptal sertifikası tohumdan **yeniden üretilebilir**. v1: ham anahtar.
 pub struct KeyMaterial {
     kem: HybridKemSecretKey,
-    seed: Option<Zeroizing<[u8; 32]>>,
+    seed: Option<SecretBox<32>>,
     expires_days: u32,
 }
 
-fn revocation_secret(seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-revocation-v1"), seed);
-    let mut r = Zeroizing::new([0u8; 32]);
-    hk.expand(b"revocation secret", &mut *r).expect("32 <= 255*64");
+fn revocation_secret(seed: &[u8; 32]) -> SecretBox<32> {
+    let mut r = secret_box(&[0; 32]);
+    clean_stack(|| {
+        let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-revocation-v1"), seed);
+        hk.expand(b"revocation secret", &mut r[..]).expect("32 <= 255*64");
+    });
     r
 }
 
@@ -141,20 +146,20 @@ fn revocation_hash(r: &[u8]) -> [u8; 32] {
 impl KeyMaterial {
     /// `expires_days`: UNIX gün numarası, 0 = süresiz.
     pub fn generate(expires_days: u32) -> Result<Self> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        crate::crypto::random_bytes(&mut *seed)?;
-        Ok(Self::from_seed(seed, expires_days))
+        Ok(Self::from_boxed(random_box()?, expires_days))
     }
 
-    pub fn from_seed(seed: Zeroizing<[u8; 32]>, expires_days: u32) -> Self {
+    pub fn from_seed(seed: &[u8; 32], expires_days: u32) -> Self {
+        Self::from_boxed(secret_box(seed), expires_days)
+    }
+
+    fn from_boxed(seed: SecretBox<32>, expires_days: u32) -> Self {
         Self { kem: HybridKemSecretKey::from_master_seed(&seed), seed: Some(seed), expires_days }
     }
 
     /// Kâğıt yedek yükünden (tohum || son kullanma).
     pub fn from_paper(p: &[u8; crate::paper::PAYLOAD_LEN]) -> Self {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&p[..32]);
-        Self::from_seed(seed, u32::from_be_bytes([p[32], p[33], p[34], p[35]]))
+        Self::from_boxed(secret_box(&p[..32]), u32::from_be_bytes([p[32], p[33], p[34], p[35]]))
     }
 
     pub fn kem(&self) -> &HybridKemSecretKey {
@@ -192,9 +197,7 @@ impl KeyMaterial {
             return Self::from_bytes(&inner, None);
         }
         if b.len() == SEC_V2_LEN && &b[..4] == SEC_MAGIC && b[4] == KEY_V2 {
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(&b[5..37]);
-            return Ok(Self::from_seed(seed, u32::from_be_bytes([b[37], b[38], b[39], b[40]])));
+            return Ok(Self::from_boxed(secret_box(&b[5..37]), u32::from_be_bytes([b[37], b[38], b[39], b[40]])));
         }
         if b.len() != 5 + KEM_SECRET_LEN || &b[..4] != SEC_MAGIC || b[4] != VERSION {
             return Err(Error::Format("Not a Kaotik secret key file".into()));
@@ -229,9 +232,9 @@ impl KeyMaterial {
     }
 
     /// Kâğıt yedek yükü (tohum || son kullanma).
-    pub fn paper_payload(&self) -> Result<Zeroizing<[u8; crate::paper::PAYLOAD_LEN]>> {
+    pub fn paper_payload(&self) -> Result<Box<Zeroizing<[u8; crate::paper::PAYLOAD_LEN]>>> {
         let seed = self.seed.as_ref().ok_or_else(|| Error::Format("Old (v1) keys have no seed; make a new key".into()))?;
-        let mut p = Zeroizing::new([0u8; crate::paper::PAYLOAD_LEN]);
+        let mut p = Box::new(Zeroizing::new([0u8; crate::paper::PAYLOAD_LEN]));
         p[..32].copy_from_slice(&seed[..]);
         p[32..].copy_from_slice(&self.expires_days.to_be_bytes());
         Ok(p)
@@ -320,7 +323,7 @@ const SHARE_CHECK_LEN: usize = 16;
 const SHARE_BODY: usize = 5 + KEM_SECRET_LEN + SHARE_CHECK_LEN;
 
 fn share_check(secret: &[u8]) -> [u8; SHARE_CHECK_LEN] {
-    let d = Sha256::new().chain_update(b"kaotik-share-check-v1").chain_update(secret).finalize();
+    let d = clean_stack(|| Sha256::new().chain_update(b"kaotik-share-check-v1").chain_update(secret).finalize());
     d[..SHARE_CHECK_LEN].try_into().expect("16")
 }
 
@@ -341,9 +344,9 @@ pub fn split_key(km: &KeyMaterial, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>
     split_bytes(km.to_bytes(), &km.kem().public_key(), k, n)
 }
 
-fn split_bytes(mut secret: Zeroizing<Vec<u8>>, pk: &HybridKemPublicKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
-    let check = share_check(&secret);
-    secret.extend_from_slice(&check);
+fn split_bytes(secret: Zeroizing<Vec<u8>>, pk: &HybridKemPublicKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    // Tek ayırma: `secret`'i büyütmek, ana tohumun silinmemiş bir kopyasını bırakırdı.
+    let secret = Zeroizing::new([&secret[..], &share_check(&secret)].concat());
     let mut set_id = [0u8; 16];
     crate::crypto::random_bytes(&mut set_id)?;
     let pk_hash = share_pk_hash(pk);
@@ -471,15 +474,14 @@ fn wrap_for(pk: &HybridKemPublicKey, dek: &[u8; 32], label: &[u8], out: &mut Vec
     Ok(())
 }
 
-fn unwrap_any(sk: &HybridKemSecretKey, stanzas: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+fn unwrap_any(sk: &HybridKemSecretKey, stanzas: &[u8], label: &[u8]) -> Result<SecretBox<32>> {
     for st in stanzas.as_chunks::<STANZA_LEN>().0 {
         let (ct, rest) = st.split_at(KEM_CIPHERTEXT_LEN);
         let (wrapped, tag) = rest.split_at(32);
         // Yanlış alıcıda ML-KEM örtük ret: rastgele sır → sarmayı açamaz → sonraki.
         let ss = sk.decapsulate(ct)?;
         let wrap = hybrid::derive_subkey(&ss[..], label, ct);
-        let mut k = Zeroizing::new([0u8; 32]);
-        k.copy_from_slice(wrapped);
+        let mut k = secret_box(wrapped);
         if wrap_open(&wrap, ct, &mut k[..], tag) {
             return Ok(k);
         }
@@ -512,9 +514,9 @@ struct V4Payload {
     count: usize,
     k: u8,
     x: u8,
-    key: Zeroizing<[u8; 32]>,
+    key: SecretBox<32>,
     /// v5 kapsülü: hibrit sır (maske HQC bloğundan sonra kaldırılır).
-    v5: Option<Zeroizing<[u8; 32]>>,
+    v5: Option<SecretBox<32>>,
 }
 
 /// v4 kapsülü; `hqc` verilirse v5 kapsülü: yükteki anahtar üç aileli sırla maskelenir, HQC
@@ -583,9 +585,7 @@ fn v4_try(sk: &HybridKemSecretKey, st: &[u8]) -> Option<V4Payload> {
     if !ok || !(1..=MAX_RECIPIENTS).contains(&count) {
         return None;
     }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&p[5..]);
-    Some(V4Payload { kind: p[0], count, k: p[3], x: p[4], key, v5 })
+    Some(V4Payload { kind: p[0], count, k: p[3], x: p[4], key: secret_box(&p[5..]), v5 })
 }
 
 /// v5: eşleşen kapsülün HQC girdisiyle anahtar alanının maskesini kaldırır.
@@ -660,22 +660,20 @@ struct Part {
     n: usize,
     k: u8,
     x: u8,
-    share: Zeroizing<[u8; 32]>,
+    share: SecretBox<32>,
 }
 
 fn parse_part(b: &[u8]) -> Result<Part> {
     if b.len() != PART_LEN || &b[..4] != PART_MAGIC || !(1..=2).contains(&b[4]) {
         return Err(Error::Format("Not a Kaotik threshold part".into()));
     }
-    let mut share = Zeroizing::new([0u8; 32]);
-    share.copy_from_slice(&b[41..]);
     Ok(Part {
         v5: b[4] == 2,
         hash: b[5..37].try_into().expect("32"),
         n: u16::from_be_bytes([b[37], b[38]]) as usize,
         k: b[39],
         x: b[40],
-        share,
+        share: secret_box(&b[41..]),
     })
 }
 
@@ -692,7 +690,7 @@ fn read_v4<R: Read>(
     keys: &[&HybridKemSecretKey],
     parts: &[&[u8]],
     r: &mut R,
-) -> Result<(Zeroizing<[u8; 32]>, usize, Option<u8>, bool)> {
+) -> Result<(SecretBox<32>, usize, Option<u8>, bool)> {
     let bad = || Error::Crypto("Decryption failed (not for these keys, or not a Kaotik file)".into());
     let parts: Vec<Part> = parts.iter().map(|p| parse_part(p)).collect::<Result<_>>()?;
     let mut n_known: Option<usize> = parts.first().map(|p| p.n);
@@ -766,16 +764,18 @@ fn read_v4<R: Read>(
         )));
     }
     let picked: Vec<(u8, &[u8])> = shares.iter().take(k as usize).map(|s| (s.0, &s.1[..])).collect();
-    let joined = crate::shamir::combine(&picked)?;
-    let mut dek = Zeroizing::new([0u8; 32]);
-    dek.copy_from_slice(&joined);
+    let dek = secret_box(&crate::shamir::combine(&picked)?);
     Ok((dek, n, Some(k), v5))
 }
 
 /// Eşikli v4 dosyadan **kendi parçanızı** çıkarır (dosyanın kendisini açmaz). Parça, yalnızca bu
 /// dosyaya bağlıdır; k parça bir araya gelince dosya açılır. Parçayı birleştirecek kişiye
 /// güvenli kanaldan (ör. `seal` ile ona şifreleyerek) gönderin.
-pub fn open_part<R: Read>(sk: &HybridKemSecretKey, mut r: R) -> Result<Zeroizing<Vec<u8>>> {
+pub fn open_part<R: Read>(sk: &HybridKemSecretKey, r: R) -> Result<Zeroizing<Vec<u8>>> {
+    clean_stack(|| open_part_from(sk, r))
+}
+
+fn open_part_from<R: Read>(sk: &HybridKemSecretKey, mut r: R) -> Result<Zeroizing<Vec<u8>>> {
     let bad = || Error::Crypto("Decryption failed (not for this key, or not a Kaotik file)".into());
     let mut stanzas = Vec::new();
     let mut st = vec![0u8; V4_STANZA];
@@ -837,10 +837,13 @@ pub fn seal_with<R: Read, W: Write>(
     recipients: &[HybridKemPublicKey],
     opts: SealOptions,
     r: R,
-    mut w: W,
+    w: W,
 ) -> Result<()> {
-    let mut dek = Zeroizing::new([0u8; 32]);
-    crate::crypto::random_bytes(&mut *dek)?;
+    clean_stack(|| seal_framed(recipients, opts, r, w))
+}
+
+fn seal_framed<R: Read, W: Write>(recipients: &[HybridKemPublicKey], opts: SealOptions, r: R, mut w: W) -> Result<()> {
+    let dek = random_box()?;
     let framed = crate::frame::FrameReader::new(
         r,
         crate::frame::FrameOptions {
@@ -913,9 +916,13 @@ pub fn open_full<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Resu
 pub fn open_with<R: Read, W: Write>(
     keys: &[&HybridKemSecretKey],
     parts: &[&[u8]],
-    mut r: R,
+    r: R,
     w: W,
 ) -> Result<OpenInfo> {
+    clean_stack(|| open_any(keys, parts, r, w))
+}
+
+fn open_any<R: Read, W: Write>(keys: &[&HybridKemSecretKey], parts: &[&[u8]], mut r: R, w: W) -> Result<OpenInfo> {
     let mut head = [0u8; 5];
     let got = crate::format::fill(&mut r, &mut head)?;
     let legacy = got == 5 && &head[..4] == FILE_MAGIC && (VERSION..=VERSION_V3).contains(&head[4]);
@@ -983,6 +990,15 @@ pub fn open<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<()
 pub fn rekey<R: Read + Send, W: Write + Send>(
     sk: &HybridKemSecretKey,
     new_recipients: &[HybridKemPublicKey],
+    r: R,
+    w: W,
+) -> Result<()> {
+    clean_stack(|| rekey_header(sk, new_recipients, r, w))
+}
+
+fn rekey_header<R: Read + Send, W: Write + Send>(
+    sk: &HybridKemSecretKey,
+    new_recipients: &[HybridKemPublicKey],
     mut r: R,
     mut w: W,
 ) -> Result<()> {
@@ -1018,7 +1034,7 @@ fn rekey_legacy<R: Read + Send, W: Write + Send>(
 ) -> Result<()> {
     let (pr, pw) = std::io::pipe()?;
     std::thread::scope(|s| {
-        let opener = s.spawn(move || open(sk, r, pw));
+        let opener = s.spawn(|| clean_stack(|| open(sk, r, pw)));
         let sealed = seal_to_many(new_recipients, pr, w);
         // Açma hatası (bozuk / yanlış anahtar) her zaman öncelikli: yarım düz metinden üretilen
         // çıktı kullanılmamalıdır.
@@ -1148,7 +1164,7 @@ mod tests {
 
     #[test]
     fn card_v3_carries_hqc_and_is_checked() {
-        let km = KeyMaterial::from_seed(Zeroizing::new([5u8; 32]), 30000);
+        let km = KeyMaterial::from_seed(&[5u8; 32], 30000);
         let card = km.public_card();
         assert_eq!((card.len(), card[4]), (PUB_V3_LEN, CARD_V3));
         let pc = PublicCard::parse(&card).unwrap();
@@ -1209,7 +1225,7 @@ mod tests {
 
     #[test]
     fn key_material_v2_roundtrip_and_header_checks() {
-        let km = KeyMaterial::from_seed(Zeroizing::new([9u8; 32]), 20_500);
+        let km = KeyMaterial::from_seed(&[9u8; 32], 20_500);
         let b = km.to_bytes();
         let back = KeyMaterial::from_bytes(&b, None).unwrap();
         assert_eq!(back.expires_days(), 20_500);
@@ -1251,7 +1267,7 @@ mod tests {
         assert!(fmt(v4_header(&lots, &[0; 32], Some(2), false).map(drop)).contains("Threshold must be"));
 
         // Aynı pay iki kez verilmek k farklı pay sayılmaz; fazladan pay sorun değildir.
-        let km = KeyMaterial::from_seed(Zeroizing::new([9u8; 32]), 0);
+        let km = KeyMaterial::from_seed(&[9u8; 32], 0);
         let sh = split_key(&km, 2, 3).unwrap();
         let km_fmt = |r: Result<KeyMaterial>| match r {
             Err(Error::Format(m)) => m,
@@ -1330,7 +1346,7 @@ mod tests {
 
     #[test]
     fn public_card_parse_and_revocation_checks() {
-        let km = KeyMaterial::from_seed(Zeroizing::new([3u8; 32]), 0);
+        let km = KeyMaterial::from_seed(&[3u8; 32], 0);
         let card = PublicCard::parse(&km.public_card()).unwrap();
         let v1 = PublicCard::parse(include_bytes!("../tests/fixtures/test.pub")).unwrap();
         assert_eq!(v1.expires_days, 0);
@@ -1349,7 +1365,7 @@ mod tests {
         for short in [&b""[..], b"KREV", b"KREV\x01"] {
             assert!(!card.is_revoked_by(short));
         }
-        let other = KeyMaterial::from_seed(Zeroizing::new([4u8; 32]), 0).revocation().unwrap();
+        let other = KeyMaterial::from_seed(&[4u8; 32], 0).revocation().unwrap();
         assert!(!card.is_revoked_by(&other));
         assert!(card.check_usable(0, std::slice::from_ref(&other)).is_ok());
         assert!(card.check_usable(0, &[other, cert]).is_err());
@@ -1369,7 +1385,7 @@ mod tests {
         assert!(combine_shares(&[s1]).is_err());
         assert!(combine_shares(&[s1, s1]).is_err());
         // v2 anahtar payları (farklı uzunluk) ile karışmaz.
-        let km = KeyMaterial::from_seed(Zeroizing::new([8u8; 32]), 0);
+        let km = KeyMaterial::from_seed(&[8u8; 32], 0);
         let v2 = split_key(&km, 2, 3).unwrap();
         assert_eq!(combine_key(&[&v2[0], &v2[2]]).unwrap().public_card(), km.public_card());
         assert!(combine_key(&[s1, &v2[1]]).is_err());
