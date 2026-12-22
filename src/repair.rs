@@ -643,4 +643,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn layout_prefilter_rejects_each_bad_field() {
+        let lay = |b: &[u8]| parse_layout(&b[..FIXED]).map(|l| (l.len, l.s, l.k, l.m, l.g));
+        assert_eq!(lay(&forge(VERSION, 10_000, 4096, 3, 1, 1)), Some((10_000, 4096, 3, 1, 1)));
+        assert!(lay(&forge(VERSION, 1, 1 << 20, 254, 1, 7)).is_some());
+        assert!(lay(&forge(VERSION, 1, 1, 200, 55, 1)).is_some());
+        for (i, x) in [(0, 1u8), (3, 0x80)] {
+            let mut b = forge(VERSION, 10_000, 4096, 3, 1, 1);
+            b[i] ^= x;
+            assert!(lay(&b).is_none(), "magic byte {i}");
+        }
+        assert!(lay(&forge(VERSION + 1, 10_000, 4096, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 0, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, (1 << 20) + 1, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 3, 1, 0)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 3, 0, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 200, 56, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 1, 255, 1)).is_none());
+    }
+
+    #[test]
+    fn either_header_copy_alone_is_enough() {
+        let d = data(300_000);
+        let sc = make(&d, 10);
+        let hl = Layout::new(d.len() as u64, 10).unwrap().header_len();
+        let works = |sc: &[u8]| {
+            let mut out = Vec::new();
+            repair(Cursor::new(&d), Cursor::new(sc), &mut out).is_ok_and(|n| n == 0) && out == d
+        };
+        assert!(works(&sc));
+        // Baştaki kopyanın sabit alanları bozuk → yalnızca sondaki konumundan bulunabilir.
+        let mut head = sc.clone();
+        head[0] ^= 1;
+        assert!(works(&head));
+        let mut head = sc.clone();
+        head[13] ^= 0x40;
+        assert!(works(&head));
+        // Sondaki kopya bozuk → baştaki kullanılır.
+        let mut tail = sc.clone();
+        let t = tail.len();
+        tail[t - 1] ^= 1;
+        assert!(works(&tail));
+        let mut tail = sc.clone();
+        tail[t - hl] ^= 1;
+        assert!(works(&tail));
+        // Baştaki kopya kesik (sidecar sabit alandan kısa) → hata, çökme yok.
+        assert!(!works(&sc[..FIXED - 1]));
+        // İkisi de bozuk → hata.
+        let mut both = sc.clone();
+        both[0] ^= 1;
+        both[t - 1] ^= 1;
+        assert!(!works(&both));
+    }
 }
