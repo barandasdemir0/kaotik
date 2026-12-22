@@ -488,6 +488,62 @@ mod tests {
         sc
     }
 
+    /// Alanları verilen, özeti doğru (yani yalnızca alan denetimlerinin reddedebileceği) başlık.
+    fn forge(ver: u8, len: u64, s: u32, k: u16, m: u16, g: u32) -> Vec<u8> {
+        let mut h = [&MAGIC[..], &[ver]].concat();
+        h.extend_from_slice(&len.to_be_bytes());
+        h.extend_from_slice(&s.to_be_bytes());
+        h.extend_from_slice(&k.to_be_bytes());
+        h.extend_from_slice(&m.to_be_bytes());
+        h.extend_from_slice(&g.to_be_bytes());
+        h.extend_from_slice(&[0x11; 32]);
+        let n = if s == 0 { 1 } else { len.div_ceil(s as u64).max(1) as usize };
+        let hashes = (n + g as usize * m as usize).min(1 << 16);
+        h.resize(h.len() + hashes * HASH, 0x22);
+        let check: [u8; 32] = Sha256::digest(&h).into();
+        h.extend_from_slice(&check);
+        h
+    }
+
+    #[test]
+    fn header_fields_are_validated_even_with_a_valid_checksum() {
+        let ok = |b: &[u8]| parse_header(b).is_some();
+        assert!(ok(&forge(VERSION, 10_000, 4096, 3, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 1 << 20, 1, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 4096, 254, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 4096, 3, 1, 1)));
+        let mut trailing = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        trailing.extend_from_slice(&[0; 100]);
+        assert!(ok(&trailing));
+        assert!(!ok(&forge(VERSION + 1, 10_000, 4096, 3, 1, 1)));
+        let mut magic = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        magic[0] ^= 1;
+        assert!(!ok(&magic));
+        assert!(!ok(&forge(VERSION, 10_000, 0, 3, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, (1 << 20) + 1, 1, 1, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 3, 1, 0)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 3, 0, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 0, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, 4096, 255, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, 4096, 254, 2, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 2, 1, 1)));
+        // Kesik başlıklar panik yapmadan reddedilir.
+        let full = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        assert!(!ok(&full[..full.len() - 1]));
+        for n in 0..FIXED + 32 {
+            assert!(!ok(&full[..n]));
+        }
+    }
+
+    #[test]
+    fn create_rejects_size_mismatch() {
+        let d = data(10);
+        let mut out = Vec::new();
+        assert!(create(Cursor::new(&d), 9, 10, &mut out).is_err());
+        assert!(create(Cursor::new(&d), 11, 10, &mut out).is_err());
+        assert!(create(Cursor::new(&d), 10, 10, &mut out).is_ok());
+    }
+
     #[test]
     fn fill_retries_interrupts_and_reports_errors() {
         struct R(u8, std::io::ErrorKind);
