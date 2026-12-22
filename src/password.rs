@@ -90,62 +90,35 @@ fn char_pool_bits(c: char) -> f64 {
     pool.log2()
 }
 
-/// `s[i..]` başındaki en uzun sözlük kelimesi (leetspeak çözülmüş); (uzunluk, leet_kullanıldı).
-fn match_word(raw: &[char], norm: &[char], i: usize) -> Option<(usize, bool)> {
-    let mut best: Option<(usize, bool)> = None;
-    for w in COMMON_WORDS {
-        let wl: Vec<char> = w.chars().collect();
-        if i + wl.len() <= norm.len() && norm[i..i + wl.len()] == wl[..] {
-            let leet = raw[i..i + wl.len()].iter().any(|c| !c.is_alphabetic());
-            if best.is_none_or(|(l, _)| wl.len() > l) {
-                best = Some((wl.len(), leet));
-            }
-        }
-    }
-    best
+/// `norm` (leetspeak çözülmüş) başındaki en uzun sözlük kelimesinin uzunluğu.
+fn match_word(norm: &[char]) -> Option<usize> {
+    // Sözlük yalnızca ASCII'dir: bayt sayısı karakter sayısıdır.
+    COMMON_WORDS.iter().filter(|w| norm.len() >= w.len() && w.chars().eq(norm[..w.len()].iter().copied())).map(|w| w.len()).max()
 }
 
-/// `s[i..]` başında 19xx / 20xx yılı.
-fn match_year(raw: &[char], i: usize) -> bool {
-    if i + 4 > raw.len() || !raw[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let y: u32 = raw[i..i + 4].iter().collect::<String>().parse().unwrap_or(0);
-    (1900..=2099).contains(&y)
+/// Baştaki 19xx / 20xx yılı.
+fn match_year(raw: &[char]) -> bool {
+    matches!(raw, ['1', '9', a, b, ..] | ['2', '0', a, b, ..] if a.is_ascii_digit() && b.is_ascii_digit())
 }
 
-/// `s[i..]` başında (≥3) klavye/alfabe dizisi, ileri veya geri; uzunluk.
-fn match_sequence(lower: &[char], i: usize) -> usize {
+/// Baştaki klavye/alfabe dizisinin (ileri veya geri) uzunluğu.
+fn match_sequence(lower: &[char]) -> usize {
     let mut best = 0;
     for seq in SEQUENCES {
         let fwd: Vec<char> = seq.chars().collect();
-        let rev: Vec<char> = fwd.iter().rev().copied().collect();
-        for s in [&fwd, &rev] {
+        let rev: Vec<char> = seq.chars().rev().collect();
+        for s in [fwd, rev] {
             for start in 0..s.len() {
-                let mut n = 0;
-                while i + n < lower.len() && start + n < s.len() && lower[i + n] == s[start + n] {
-                    n += 1;
-                }
-                if n >= 3 && n > best {
-                    best = n;
-                }
+                best = best.max(s[start..].iter().zip(lower).take_while(|(a, b)| a == b).count());
             }
         }
     }
     best
 }
 
-/// `s[i..]` başında aynı karakterin tekrarı (≥3); uzunluk.
-fn match_repeat(chars: &[char], i: usize) -> usize {
-    let mut n = 1;
-    while i + n < chars.len() && chars[i + n] == chars[i] {
-        n += 1;
-    }
-    if n >= 3 {
-        n
-    } else {
-        0
-    }
+/// Baştaki karakterin art arda kaç kez geçtiği.
+fn match_repeat(chars: &[char]) -> usize {
+    chars.iter().take_while(|c| **c == chars[0]).count()
 }
 
 /// Parolanın tahmini gücü (bit). Kalıplar ucuz, rastgele karakterler pahalı sayılır.
@@ -177,13 +150,14 @@ pub fn estimate_bits(password: &str) -> f64 {
                 n => (n as f64 + 1.0).log2() + 1.0,
             }
         };
-        let (len, cost) = if let Some((len, leet)) = match_word(&raw, &norm, i) {
+        let (len, cost) = if let Some(len) = match_word(&norm[i..]) {
+            let leet = raw[i..i + len].iter().any(|c| !c.is_alphabetic());
             (len, 11.0 + caps(len) + if leet { 1.0 } else { 0.0 })
-        } else if match_year(&raw, i) {
+        } else if match_year(&raw[i..]) {
             (4, 7.0)
         } else {
-            let seq = match_sequence(&lower, i);
-            let rep = match_repeat(&lower, i);
+            let seq = match_sequence(&lower[i..]);
+            let rep = match_repeat(&lower[i..]);
             if seq >= rep && seq >= 3 {
                 (seq, 4.0 + (seq as f64).log2() + caps(seq))
             } else if rep >= 3 {

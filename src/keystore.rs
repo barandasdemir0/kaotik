@@ -14,6 +14,7 @@ use crate::hybrid;
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KKEY";
+const STREAM_MAGIC: &[u8; 4] = b"KSPW";
 const VERSION: u8 = 1;
 const SALT_LEN: usize = 32;
 const HEADER_LEN: usize = 4 + 1 + SALT_LEN + 12;
@@ -59,78 +60,68 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 3
     Ok(key)
 }
 
-/// Gizli veriyi parolayla kilitler.
-pub fn lock(password: &str, secret: &[u8], params: KdfParams) -> Result<Vec<u8>> {
+/// Yeni kutunun başlığı (`magic || sürüm || tuz || parametreler`) ve parolanın anahtarı.
+fn new_box(magic: &[u8; 4], password: &str, p: KdfParams) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     if password.is_empty() {
         return Err(Error::Password("Empty password".into()));
     }
     let mut salt = [0u8; SALT_LEN];
     crate::crypto::random_bytes(&mut salt)?;
-    let mut hdr = Vec::with_capacity(HEADER_LEN);
-    hdr.extend_from_slice(MAGIC);
-    hdr.push(VERSION);
-    hdr.extend_from_slice(&salt);
-    for v in [params.m_cost_kib, params.t_cost, params.p_cost] {
-        hdr.extend_from_slice(&v.to_be_bytes());
+    let cost = [p.m_cost_kib, p.t_cost, p.p_cost].map(u32::to_be_bytes);
+    let hdr = [magic, &[VERSION][..], &salt, cost.as_flattened()].concat();
+    Ok((hdr, derive(password.as_bytes(), &salt, p)?))
+}
+
+/// Başlıktaki Argon2id parametreleri (`hdr` en az [`HEADER_LEN`] bayt).
+fn read_params(hdr: &[u8]) -> KdfParams {
+    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..][..4].try_into().expect("4"));
+    KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) }
+}
+
+/// Var olan kutunun başlığından anahtarı türetir.
+fn box_key(magic: &[u8; 4], password: &str, hdr: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    if &hdr[..4] != magic || hdr[4] != VERSION {
+        return Err(bad());
     }
-    let key = derive(password.as_bytes(), &salt, params)?;
+    derive(password.as_bytes(), &hdr[5..5 + SALT_LEN], read_params(hdr))
+}
+
+fn bad() -> Error {
+    Error::Crypto("Decryption failed".into())
+}
+
+/// Gizli veriyi parolayla kilitler.
+pub fn lock(password: &str, secret: &[u8], params: KdfParams) -> Result<Vec<u8>> {
+    let (hdr, key) = new_box(MAGIC, password, params)?;
     let body = hybrid::seal(&key, secret, &hdr)?;
-    hdr.extend_from_slice(&body);
-    Ok(hdr)
+    Ok([hdr, body].concat())
 }
 
 /// `lock` çıktısını açar. Yanlış parola veya değiştirilmiş dosya → hata.
 pub fn unlock(password: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let bad = || Error::Crypto("Decryption failed".into());
-    if blob.len() < HEADER_LEN + hybrid::SEAL_OVERHEAD || &blob[..4] != MAGIC || blob[4] != VERSION {
+    if blob.len() < HEADER_LEN + hybrid::SEAL_OVERHEAD {
         return Err(bad());
     }
     let (hdr, body) = blob.split_at(HEADER_LEN);
-    let salt = &hdr[5..5 + SALT_LEN];
-    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().expect("4"));
-    let params = KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-    let key = derive(password.as_bytes(), salt, params)?;
-    hybrid::open(&key, body, hdr).map_err(|_| bad())
+    hybrid::open(&*box_key(MAGIC, password, hdr)?, body, hdr).map_err(|_| bad())
 }
 
-/// Parolayla akış şifreleme (sınırsız boyut): `KKEY başlığı (gövdesiz) || seal_stream`.
+/// Parolayla akış şifreleme (sınırsız boyut): `KSPW başlığı (gövdesiz) || seal_stream`.
 pub fn lock_stream<R: std::io::Read, W: std::io::Write>(password: &str, params: KdfParams, r: R, mut w: W) -> Result<()> {
-    if password.is_empty() {
-        return Err(Error::Password("Empty password".into()));
-    }
-    let mut salt = [0u8; SALT_LEN];
-    crate::crypto::random_bytes(&mut salt)?;
-    let mut hdr = Vec::with_capacity(HEADER_LEN);
-    hdr.extend_from_slice(b"KSPW");
-    hdr.push(VERSION);
-    hdr.extend_from_slice(&salt);
-    for v in [params.m_cost_kib, params.t_cost, params.p_cost] {
-        hdr.extend_from_slice(&v.to_be_bytes());
-    }
-    let key = derive(password.as_bytes(), &salt, params)?;
+    let (hdr, key) = new_box(STREAM_MAGIC, password, params)?;
     w.write_all(&hdr)?;
     crate::stream::seal_stream(&key, &hdr, r, w)
 }
 
 pub fn unlock_stream<R: std::io::Read, W: std::io::Write>(password: &str, mut r: R, w: W) -> Result<()> {
     let mut hdr = [0u8; HEADER_LEN];
-    r.read_exact(&mut hdr).map_err(|_| Error::Crypto("Decryption failed".into()))?;
-    if &hdr[..4] != b"KSPW" || hdr[4] != VERSION {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().expect("4"));
-    let params = KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-    let key = derive(password.as_bytes(), &hdr[5..5 + SALT_LEN], params)?;
-    crate::stream::open_stream(&key, &hdr, r, w)
+    r.read_exact(&mut hdr).map_err(|_| bad())?;
+    crate::stream::open_stream(&*box_key(STREAM_MAGIC, password, &hdr)?, &hdr, r, w)
 }
 
 /// Kutunun hangi parametrelerle kilitlendiği (parola gerekmez) — yükseltme kararı için.
 pub fn params_of(blob: &[u8]) -> Option<KdfParams> {
-    if blob.len() < HEADER_LEN || &blob[..4] != MAGIC {
-        return None;
-    }
-    let num = |i: usize| u32::from_be_bytes(blob[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().ok().unwrap_or_default());
-    Some(KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) })
+    (blob.len() >= HEADER_LEN && blob.starts_with(MAGIC)).then(|| read_params(blob))
 }
 
 /// İşletim sistemi anahtar zinciri.

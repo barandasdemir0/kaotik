@@ -153,7 +153,7 @@ impl VerifyingKey {
     /// İnsan tarafından karşılaştırılabilir parmak izi (yayınlarken duyurmak için).
     pub fn fingerprint(&self) -> String {
         let d = Sha256::new().chain_update(b"kaotik-sign-fingerprint-v1").chain_update(self.to_bytes()).finalize();
-        d[..16].chunks(2).map(|c| format!("{:02X}{:02X}", c[0], c[1])).collect::<Vec<_>>().join("-")
+        crate::keyfile::hex_groups(&d)
     }
 }
 
