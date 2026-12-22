@@ -537,6 +537,67 @@ mod tests {
         assert!(long < short * 10 && short < long * 10, "short={short} long={long}");
     }
 
+    fn test_modulus() -> Vec<u8> {
+        let mut n = vec![0x5au8; N_LIMBS * 8];
+        n[0] = 0xc3;
+        let last = n.len() - 1;
+        n[last] = 0x6b;
+        n
+    }
+
+    #[test]
+    fn header_validation_rejects_each_bad_field() {
+        let n = test_modulus();
+        let hdr = |magic: &[u8], ver: u8, t: u64, n: &[u8]| [magic, &[ver][..], &t.to_be_bytes()[..], n].concat();
+        let (t, got) = read_header(&mut &hdr(MAGIC, VERSION, 7, &n)[..]).unwrap();
+        assert_eq!((t, &got[..]), (7, &n[..]));
+        assert!(read_header(&mut &hdr(b"KTLX", VERSION, 7, &n)[..]).is_err());
+        assert!(read_header(&mut &hdr(MAGIC, VERSION + 1, 7, &n)[..]).is_err());
+        assert!(read_header(&mut &hdr(MAGIC, VERSION, 0, &n)[..]).is_err());
+        assert!(read_header(&mut &hdr(MAGIC, VERSION, 7, &n[1..])[..]).is_err());
+        let mut low = n.clone();
+        low[0] = 0x7f;
+        assert!(read_header(&mut &hdr(MAGIC, VERSION, 7, &low)[..]).is_err());
+        let mut even = n.clone();
+        let last = even.len() - 1;
+        even[last] = 0x6a;
+        assert!(read_header(&mut &hdr(MAGIC, VERSION, 7, &even)[..]).is_err());
+        // Ayrı ayrı geçerli bitler, birlikte de geçerli: 0x81…01.
+        let mut edge = n.clone();
+        edge[0] = 0x81;
+        edge[last] = 0x01;
+        assert!(read_header(&mut &hdr(MAGIC, VERSION, 7, &edge)[..]).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_resume_validation() {
+        let n = test_modulus();
+        let mut s = Solver::new(&n, 10);
+        assert_eq!((s.total(), s.done()), (10, 0));
+        assert!(!s.step(4));
+        let cp = s.checkpoint();
+        let mut fresh = Solver::new(&n, 10);
+        assert!(fresh.resume(&cp));
+        assert_eq!(fresh.done(), 4);
+        assert!(!fresh.resume(&cp[..cp.len() - 1]));
+        let mut bad = cp.clone();
+        bad[0] ^= 1;
+        assert!(!fresh.resume(&bad));
+        // t uyuşmazlığı, done > t ve başka N reddedilir; done == t kabul edilir.
+        let with = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut c = cp.clone();
+            f(&mut c);
+            c
+        };
+        assert!(!fresh.resume(&with(&|c| c[5..13].copy_from_slice(&11u64.to_be_bytes()))));
+        assert!(!fresh.resume(&with(&|c| c[13..21].copy_from_slice(&11u64.to_be_bytes()))));
+        assert!(fresh.resume(&with(&|c| c[13..21].copy_from_slice(&10u64.to_be_bytes()))));
+        assert_eq!(fresh.done(), 10);
+        assert!(!fresh.resume(&with(&|c| c[21 + 5] ^= 1)));
+        let mut other = Solver::new(&n, 11);
+        assert!(!other.resume(&cp));
+    }
+
     #[test]
     fn montgomery_matches_schoolbook() {
         let m = from_be(&[0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x13, 0x57, 0x9b, 0xdf, 0x24, 0x68, 0xac, 0xed]);
