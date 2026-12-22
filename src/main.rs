@@ -13,11 +13,8 @@ mod cli_ext;
 
 const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
 
-/// Gizli içerik (anahtar dosyası, çözülmüş düz metin) için dosya oluşturur:
-/// unix'te yeni dosya yalnızca sahibine açık (0600) olur; mevcut dosyanın
-/// izinleri de 0600'e çekilir.
 /// Gizli anahtar için: yalnızca yeni dosya (mevcut anahtarın üzerine yazılmaz), 0600.
-fn create_new_private(path: &str) -> io::Result<File> {
+fn create_new_private(path: impl AsRef<std::path::Path>) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -28,6 +25,9 @@ fn create_new_private(path: &str) -> io::Result<File> {
     opts.open(path)
 }
 
+/// Gizli içerik (anahtar dosyası, çözülmüş düz metin) için dosya oluşturur:
+/// unix'te yeni dosya yalnızca sahibine açık (0600) olur; mevcut dosyanın
+/// izinleri de 0600'e çekilir.
 fn create_private(path: &str) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -1227,14 +1227,7 @@ impl AtomicOutput {
         let mut rnd = [0u8; 8];
         kaotik::crypto::random_bytes(&mut rnd).map_err(|e| io::Error::other(e.to_string()))?;
         let tmp = dir.join(format!(".{}.{}.kaotik-tmp", name, u64::from_le_bytes(rnd)));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let f = opts.open(&tmp)?;
+        let f = create_new_private(&tmp)?;
         Ok((Self { tmp, target, done: false }, f))
     }
 
@@ -1246,9 +1239,7 @@ impl AtomicOutput {
         self.done = true;
         Ok(())
     }
-}
 
-impl AtomicOutput {
     /// Çıktı bir klasör arşiviyse (doğrulanmış üst bilgi) geçici dosyadan klasöre açar; değilse
     /// normal `commit`. Açma, şifre çözme ve tüm doğrulamalar **bittikten sonra** yapılır.
     fn commit_maybe_dir(self, f: io::BufWriter<File>, meta: Option<&[u8]>) -> kaotik::Result<()> {
@@ -1576,12 +1567,37 @@ fn run(env_pw: Option<Zeroizing<String>>) -> kaotik::Result<()> {
     result
 }
 
+/// Var olan bir anahtar dosyasının üzerine yazılmaz.
+fn refuse_existing(paths: &[&str]) -> kaotik::Result<()> {
+    match paths.iter().find(|p| std::path::Path::new(p).exists()) {
+        Some(p) => Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key"))),
+        None => Ok(()),
+    }
+}
+
+/// `--protect`: gizli anahtarı `KAOTIK_PASSWORD` / `--password-file` parolasıyla kilitler.
+fn maybe_lock(secret: Zeroizing<Vec<u8>>, protect: bool, strong_kdf: bool) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+    if !protect {
+        return Ok(secret);
+    }
+    let pw = Zeroizing::new(get_password(env_password(), None)?);
+    kaotik::validate_password(&pw)?;
+    Ok(Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?))
+}
+
+/// `f`'nin yazdığı dosya yalnızca başarıda `out` adını alır; hata durumunda geride dosya kalmaz.
+fn write_atomic<T>(out: &str, f: impl FnOnce(&mut io::BufWriter<File>) -> kaotik::Result<T>) -> kaotik::Result<T> {
+    let (guard, file) = AtomicOutput::create(out)?;
+    let mut w = io::BufWriter::with_capacity(1 << 20, file);
+    let r = f(&mut w)?;
+    guard.commit(w)?;
+    Ok(r)
+}
+
 /// Kyber-768 şifreleme; gizli anahtar yalnızca **yeni** bir dosyaya yazılır (var olan anahtarın
 /// üzerine yazmak, onunla şifrelenmiş eski dosyaları açılamaz yapardı).
 fn encrypt_kyber_new_key<R: Read, W: Write>(reader: R, writer: W, password: &str, path: &str) -> kaotik::Result<()> {
-    if std::path::Path::new(path).exists() {
-        return Err(kaotik::Error::Format(format!("{path} already exists; refusing to overwrite a key")));
-    }
+    refuse_existing(&[path])?;
     let mut key = Zeroizing::new(Vec::new());
     encrypt_kyber(reader, writer, password, &mut *key)?;
     create_new_private(path)?.write_all(&key)?;
@@ -1592,10 +1608,7 @@ fn make_repair(input: &str, pct: u8, output: Option<String>) -> kaotik::Result<(
     let f = File::open(input)?;
     let len = f.metadata()?.len();
     let out = output.unwrap_or_else(|| format!("{input}.krep"));
-    let (guard, o) = AtomicOutput::create(&out)?;
-    let mut w = io::BufWriter::new(o);
-    kaotik::repair::create(io::BufReader::new(f), len, pct, &mut w)?;
-    guard.commit(w)?;
+    write_atomic(&out, |w| kaotik::repair::create(io::BufReader::new(f), len, pct, w))?;
     eprintln!("Repair data: {out} ({pct}%; keep it next to the file)");
     Ok(())
 }
@@ -2026,11 +2039,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 }
                 None => None,
             };
-            let (guard, out) = AtomicOutput::create(&output)?;
-            let mut w = io::BufWriter::with_capacity(1 << 20, out);
-            kaotik::encrypt_deniable(io::BufReader::new(decoy), decoy_len, &decoy_password, hidden, reserve, &mut w)?;
-            guard.commit(w)?;
-            Ok(())
+            write_atomic(&output, |w| {
+                kaotik::encrypt_deniable(io::BufReader::new(decoy), decoy_len, &decoy_password, hidden, reserve, w)
+            })
         }
         Commands::PlausibleOpen {
             input,
@@ -2134,11 +2145,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     return Err(kaotik::Error::Format("--tpm cannot be combined with --protect, --keyring, --split or --yubikey".into()));
                 }
                 let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
-                for p in [&key_path, &pub_path] {
-                    if std::path::Path::new(p).exists() {
-                        return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
-                    }
-                }
+                refuse_existing(&[&key_path, &pub_path])?;
                 let blob = tpm::seal(&km.to_bytes())?;
                 create_new_private(&key_path)?.write_all(&blob)?;
                 eprintln!(
@@ -2152,11 +2159,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     return Err(kaotik::Error::Format("--yubikey cannot be combined with --protect, --keyring or --split".into()));
                 }
                 let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
-                for p in [&key_path, &pub_path] {
-                    if std::path::Path::new(p).exists() {
-                        return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
-                    }
-                }
+                refuse_existing(&[&key_path, &pub_path])?;
                 let blob = yubikey::lock(slot, &km.to_bytes())?;
                 create_new_private(&key_path)?.write_all(&blob)?;
                 eprintln!("Secret key: {key_path} (bound to YubiKey slot {slot})");
@@ -2167,26 +2170,13 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     return Err(kaotik::Error::Format("--split cannot be combined with --protect or --keyring".into()));
                 }
                 let pub_path = format!("{output}.pub");
-                if std::path::Path::new(&pub_path).exists() {
-                    return Err(kaotik::Error::Format(format!("{pub_path} already exists; refusing to overwrite a key")));
-                }
+                refuse_existing(&[&pub_path])?;
                 write_shares(&km, &spec, &output)?;
                 return write_public_card(&km, &pub_path);
             }
-            let secret = km.to_bytes();
-            let secret_out: Zeroizing<Vec<u8>> = if protect {
-                let pw = Zeroizing::new(get_password(env_password(), None)?);
-                kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
-            } else {
-                secret
-            };
+            let secret_out = maybe_lock(km.to_bytes(), protect, strong_kdf)?;
             let pub_path = format!("{output}.pub");
-            for p in [format!("{output}.key"), pub_path.clone()] {
-                if std::path::Path::new(&p).exists() {
-                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
-                }
-            }
+            refuse_existing(&[&format!("{output}.key"), &pub_path])?;
             if let Some(name) = &keyring {
                 keyring_store(name, &km.to_bytes())?;
                 eprintln!("Secret key stored in OS keyring as \"{name}\".");
@@ -2296,19 +2286,8 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             raw.zeroize();
             let km = kaotik::keyfile::KeyMaterial::from_paper(&payload);
             let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
-            for p in [&key_path, &pub_path] {
-                if std::path::Path::new(p).exists() {
-                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
-                }
-            }
-            let secret = km.to_bytes();
-            let out: Zeroizing<Vec<u8>> = if protect {
-                let pw = Zeroizing::new(get_password(env_password(), None)?);
-                kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
-            } else {
-                secret
-            };
+            refuse_existing(&[&key_path, &pub_path])?;
+            let out = maybe_lock(km.to_bytes(), protect, strong_kdf)?;
             create_new_private(&key_path)?.write_all(&out)?;
             eprintln!("Secret key: {key_path}");
             write_public_card(&km, &pub_path)
@@ -2321,11 +2300,8 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 None => None,
             };
             let (reader, meta) = open_input(&input)?;
-            let (guard, f) = AtomicOutput::create(&output)?;
-            let mut w = io::BufWriter::new(f);
             let opts = kaotik::keyfile::SealOptions { signer: signer.as_ref(), pad: !no_pad, meta, threshold, labeled, size_class };
-            kaotik::keyfile::seal_with(&pks, opts, reader, &mut w)?;
-            guard.commit(w)?;
+            write_atomic(&output, |w| kaotik::keyfile::seal_with(&pks, opts, reader, w))?;
             if let Some(k) = threshold {
                 eprintln!("Threshold file: any {k} of the {} recipients must cooperate to open it", pks.len());
             }
@@ -2395,29 +2371,15 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let sk = select_secret_key(key, keyring, &shares)?;
             let pks = load_public_keys(&to, &revoked, &load_trusted(&trust)?)?;
             let reader = io::BufReader::new(File::open(&input)?);
-            let (guard, f) = AtomicOutput::create(&output)?;
-            let mut w = io::BufWriter::new(f);
-            kaotik::keyfile::rekey(&sk, &pks, reader, &mut w)?;
-            guard.commit(w)?;
+            write_atomic(&output, |w| kaotik::keyfile::rekey(&sk, &pks, reader, w))?;
             eprintln!("Rekeyed for {} recipient(s)", pks.len());
             Ok(())
         }
         Commands::SignKeygen { output, protect, strong_kdf } => {
             let (key_path, pub_path) = (format!("{output}.sigkey"), format!("{output}.sigpub"));
-            for p in [&key_path, &pub_path] {
-                if std::path::Path::new(p).exists() {
-                    return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
-                }
-            }
+            refuse_existing(&[&key_path, &pub_path])?;
             let sk = kaotik::signfile::SigningKey::generate()?;
-            let secret = sk.to_bytes();
-            let secret_out = if protect {
-                let pw = Zeroizing::new(get_password(env_password(), None)?);
-                kaotik::validate_password(&pw)?;
-                Zeroizing::new(kaotik::keystore::lock(&pw, &secret, lock_params(strong_kdf))?)
-            } else {
-                secret
-            };
+            let secret_out = maybe_lock(sk.to_bytes(), protect, strong_kdf)?;
             create_new_private(&key_path)?.write_all(&secret_out)?;
             let vk = sk.verifying_key();
             std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_path)?.write_all(&vk.to_bytes())?;
@@ -2430,10 +2392,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             let sk = kaotik::signfile::SigningKey::from_bytes(&raw, pw.as_deref().map(|s| s.as_str()))?;
             let sig = sk.sign(io::BufReader::new(File::open(&input)?))?;
             let out = output.unwrap_or_else(|| format!("{input}.sig"));
-            let (guard, f) = AtomicOutput::create(&out)?;
-            let mut w = io::BufWriter::new(f);
-            w.write_all(&sig)?;
-            guard.commit(w)?;
+            write_atomic(&out, |w| Ok(w.write_all(&sig)?))?;
             eprintln!("Signature: {out}");
             Ok(())
         }
@@ -2493,10 +2452,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             if meta.is_some() {
                 return Err(kaotik::Error::Format("Time-lock a single file (archive a folder first with seal/encrypt)".into()));
             }
-            let (guard, f) = AtomicOutput::create(&output)?;
-            let mut w = io::BufWriter::new(f);
-            kaotik::timelock::lock(t, reader, &mut w)?;
-            guard.commit(w)?;
+            write_atomic(&output, |w| kaotik::timelock::lock(t, reader, w))?;
             eprintln!(
                 "Locked: {t} sequential steps (~{} on this computer at {rate}/s).\n\
                  Faster hardware may open it sooner (typically up to ~10x); more cores do not help.",
@@ -2537,10 +2493,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 }
             }
             eprintln!();
-            let (guard, f) = AtomicOutput::create(&output)?;
-            let mut w = io::BufWriter::new(f);
-            kaotik::timelock::open_body(&solver, r, &mut w)?;
-            guard.commit(w)?;
+            write_atomic(&output, |w| kaotik::timelock::open_body(&solver, r, w))?;
             let _ = std::fs::remove_file(&cp_path);
             eprintln!("Opened: {output}");
             Ok(())
@@ -2569,11 +2522,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
         Commands::RepairFix { input, with, output } => {
             let sc = with.unwrap_or_else(|| format!("{input}.krep"));
             let target = output.unwrap_or_else(|| input.clone());
-            let (guard, o) = AtomicOutput::create(&target)?;
-            let mut w = io::BufWriter::new(o);
-            let n = kaotik::repair::repair(File::open(&input)?, File::open(&sc)?, &mut w)?;
-            let (before, after) = (std::fs::metadata(&input)?.len(), w.get_ref().metadata()?.len());
-            guard.commit(w)?;
+            let before = std::fs::metadata(&input)?.len();
+            let n = write_atomic(&target, |w| kaotik::repair::repair(File::open(&input)?, File::open(&sc)?, w))?;
+            let after = std::fs::metadata(&target)?.len();
             if n == 0 && before > after {
                 eprintln!("Removed {} extra byte(s) from the end; result verified against the recorded checksum: {target}", before - after);
             } else if n == 0 {
