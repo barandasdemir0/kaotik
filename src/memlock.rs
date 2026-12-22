@@ -194,6 +194,12 @@ mod tests {
         assert_eq!(state(), [true, false, false], "the neighbour is still locked");
         unlock(at(200), 64);
         assert_eq!(state(), [false; 3]);
+        // Tam sayfa sonunda biten tampon sonraki sayfayı saymaz: oradaki komşu bırakılınca çözülür.
+        assert!(lock(at(size - 64), 64) && lock(at(size), 64));
+        unlock(at(size), 64);
+        assert_eq!(state(), [true, false, false]);
+        unlock(at(size - 64), 64);
+        assert_eq!(state(), [false; 3]);
         // SAFETY: yukarıdaki ayırma.
         unsafe { std::alloc::dealloc(base, layout) };
     }

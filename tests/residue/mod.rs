@@ -1,9 +1,5 @@
 //! Bellek artığı testlerinin ortak parçaları: kendisi kopya bırakmayan düz metin üreteci ve denetçisi.
 use std::io::{Read, Write};
-use std::sync::Mutex;
-
-/// Bellek süreç geneldir: testler sırayla çalışır.
-static TURN: Mutex<()> = Mutex::new(());
 
 /// 16 baytlık tanınabilir desen; düz metin bunun tekrarıdır.
 pub const MARK: &[u8; 16] = b"<<gizli-metin!>>";
@@ -46,8 +42,4 @@ impl Write for Check {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-pub fn turn() -> std::sync::MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
 }

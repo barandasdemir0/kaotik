@@ -6,7 +6,7 @@
 //! "ayır, kopyala, bırak" yoludur: büyüyen her tampon eski kopyasını taratır.
 mod residue;
 
-use residue::{plain, turn, Check, MARK, PASSWORD};
+use residue::{plain, Check, MARK, PASSWORD};
 use kaotik::hybrid::{HybridKemSecretKey, HybridSigningKey};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -20,6 +20,12 @@ static PATTERNS: [[AtomicU64; 2]; MAX] = [const { [const { AtomicU64::new(0) }; 
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static LEAKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 thread_local!(static BUSY: Cell<bool> = const { Cell::new(false) });
+
+/// Desenler ve kayıtlar süreç geneldir: testler sırayla çalışır.
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct Scanner;
 

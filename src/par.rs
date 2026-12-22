@@ -173,6 +173,25 @@ mod tests {
         }
     }
 
+    /// Çok öğe birden çok iş parçacığına dağılır; tek öğe ve boş dizi çağıranda kalır.
+    #[test]
+    fn work_is_spread_only_when_it_pays() {
+        let threads = |n: usize| {
+            let mut v = vec![None; n];
+            for_each_mut(&mut v, |x| {
+                *x = Some(std::thread::current().id());
+                Ok(())
+            })
+            .unwrap();
+            v.into_iter().map(Option::unwrap).collect::<Vec<_>>()
+        };
+        let me = std::thread::current().id();
+        assert_eq!(threads(0), []);
+        assert_eq!(threads(1), [me]);
+        let many = threads(64);
+        assert_eq!(many.iter().any(|&id| id != many[0]), workers() > 1);
+    }
+
     #[test]
     fn parallel_matches_serial_and_reports_errors() {
         let mut v: Vec<u64> = (0..10_000).collect();

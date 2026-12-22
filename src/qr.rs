@@ -65,7 +65,7 @@ fn data_capacity(v: usize) -> usize {
     raw_modules(v) / 8 - BLOCKS[v - 1] * ECC_PER_BLOCK[v - 1]
 }
 
-/// ISO 18004 Tablo 10 formülleri, standarttaki yazımıyla.
+/// ISO 18004 Tablo 10 formülleri.
 #[allow(clippy::manual_is_multiple_of)]
 fn mask_bit(m: u8, x: usize, y: usize) -> bool {
     match m {
@@ -75,8 +75,8 @@ fn mask_bit(m: u8, x: usize, y: usize) -> bool {
         3 => (x + y) % 3 == 0,
         4 => (x / 3 + y / 2) % 2 == 0,
         5 => x * y % 2 + x * y % 3 == 0,
-        6 => (x * y % 2 + x * y % 3) % 2 == 0,
-        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+        6 => (x * y + x * y % 3) % 2 == 0,
+        _ => (x + y + x * y % 3) % 2 == 0,
     }
 }
 
@@ -149,21 +149,20 @@ impl Qr {
             self.set_fn(i, 6, i % 2 == 0);
         }
         for (cx, cy) in [(3, 3), (s - 4, 3), (3, s - 4)] {
-            for dy in -4i32..=4 {
-                for dx in -4i32..=4 {
-                    let (x, y) = (cx as i32 + dx, cy as i32 + dy);
-                    if (0..s as i32).contains(&x) && (0..s as i32).contains(&y) {
-                        let d = dx.abs().max(dy.abs());
-                        self.set_fn(x as usize, y as usize, d != 2 && d != 4);
+            for y in 0..s {
+                for x in 0..s {
+                    let d = x.abs_diff(cx).max(y.abs_diff(cy));
+                    if d <= 4 {
+                        self.set_fn(x, y, d != 2 && d != 4);
                     }
                 }
             }
         }
         if v >= 2 {
             let c = s - 7;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    self.set_fn((c as i32 + dx) as usize, (c as i32 + dy) as usize, dx.abs().max(dy.abs()) != 1);
+            for y in c - 2..=c + 2 {
+                for x in c - 2..=c + 2 {
+                    self.set_fn(x, y, x.abs_diff(c).max(y.abs_diff(c)) != 1);
                 }
             }
         }
@@ -240,16 +239,12 @@ impl Qr {
         let line = |get: &dyn Fn(usize) -> bool, p: &mut u32| {
             let mut run = 1;
             for i in 1..s {
-                if get(i) == get(i - 1) {
-                    run += 1;
-                    if run == 5 {
-                        *p += 3;
-                    } else if run > 5 {
-                        *p += 1;
-                    }
-                } else {
-                    run = 1;
-                }
+                run = if get(i) == get(i - 1) { run + 1 } else { 1 };
+                *p += match run {
+                    ..5 => 0,
+                    5 => 3,
+                    _ => 1,
+                };
             }
             const PAT: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
             for st in 0..s.saturating_sub(10) {
@@ -293,7 +288,7 @@ impl Qr {
         for y in (0..n).step_by(2) {
             for x in 0..n {
                 let top = light(x, y);
-                let bot = y + 1 >= n || light(x, y + 1);
+                let bot = light(x, y + 1); // `n` tektir: son satırın altı karenin dışı, yani açık
                 out.push(match (top, bot) {
                     (true, true) => '█',
                     (true, false) => '▀',
@@ -348,9 +343,59 @@ mod tests {
             all.push(Qr::encode_with(&data[..n - 3], Some(0)).unwrap());
         }
         assert_eq!(digest(&all), "90fef91a7e62bbb5ee19ea8c14e62d3497633f0e78c2a9922319663fa3981a02");
-        // Maske seçimi (ceza puanı) dahil.
+        // Maske seçimi dahil.
         let fp = Qr::encode(b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789").unwrap();
         assert_eq!(digest(&[fp]), "d2157fe9798a89e7db04834a099b1ebe441cf6f8ef1cec58ce4dd5e6cedef279");
+    }
+
+    /// Ceza puanları Python `qrcode` paketininkilerle (`util.lost_point`) aynıdır; en düşüğü seçilir.
+    #[test]
+    fn penalties_match_an_independent_encoder() {
+        let want = [
+            [364, 404, 311, 571, 421, 433, 509, 599],
+            [487, 588, 463, 565, 655, 609, 532, 595],
+            [738, 732, 537, 697, 557, 632, 578, 674],
+            [802, 895, 734, 904, 807, 763, 863, 779],
+            [1128, 915, 1144, 1047, 1010, 1117, 980, 1088],
+            [1272, 1209, 1286, 1234, 1138, 1225, 1181, 1418],
+        ];
+        for ((v, n), want) in [14usize, 26, 42, 62, 84, 106].into_iter().enumerate().zip(want) {
+            let data: Vec<u8> = (0..n).map(|i| (i * 73 + (v + 1) * 11 + 5) as u8).collect();
+            let with = |m| Qr::encode_with(&data, Some(m)).unwrap();
+            assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|m| with(m).penalty()), want, "v{}", v + 1);
+            let best = (0..8).min_by_key(|&m| want[m as usize]).unwrap();
+            assert!(Qr::encode(&data).unwrap().modules == with(best).modules, "v{}", v + 1);
+        }
+    }
+
+    /// Terminal çizimi geri okununca kare aynen, çevresinde 4 modül açık kenarla çıkar.
+    #[test]
+    fn terminal_drawing_reads_back() {
+        for n in [14usize, 39, 106] {
+            let q = Qr::encode(&vec![b'k'; n]).unwrap();
+            let side = q.size + 8;
+            let mut rows: Vec<Vec<bool>> = Vec::new(); // true: açık
+            for line in q.to_terminal().lines() {
+                let halves = |c| match c {
+                    '█' => (true, true),
+                    '▀' => (true, false),
+                    '▄' => (false, true),
+                    ' ' => (false, false),
+                    c => panic!("{c:?}"),
+                };
+                let (top, bottom): (Vec<_>, Vec<_>) = line.chars().map(halves).unzip();
+                assert_eq!(top.len(), side);
+                rows.extend([top, bottom]);
+            }
+            // Kenar tektir: son satırın alt yarısı fazladandır ve açıktır.
+            assert_eq!(rows.len(), side + 1);
+            for (y, row) in rows.iter().enumerate() {
+                for (x, &light) in row.iter().enumerate() {
+                    let inside = (4..side - 4).contains(&x) && (4..side - 4).contains(&y);
+                    assert_eq!(light, !(inside && q.get(x - 4, y - 4)), "({x}, {y})");
+                }
+            }
+        }
     }
 
     #[test]
@@ -360,7 +405,6 @@ mod tests {
         assert_eq!(q.size, 29); // sürüm 3
         // Bulucu desenin köşesi koyu, ayıracı açık.
         assert!(q.get(0, 0) && !q.get(7, 0) && q.get(6, 6));
-        assert!(q.to_terminal().lines().count() > 10);
         assert!(Qr::encode(&[0u8; 107]).is_err());
     }
 }

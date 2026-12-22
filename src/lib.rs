@@ -1492,8 +1492,18 @@ mod tests {
         assert!(t.elapsed() >= MIN_DECRYPT_DURATION, "{:?}", t.elapsed());
     }
 
-    /// Eski biçimlerde (v5, v9) okuma tavanı 256 MiB civarındadır: daha uzun bir gövde sonuna kadar
-    /// belleğe okunmaz, tavanda kesilip "too large" ile reddedilir (bellek tüketimi koruması).
+    /// Dolgu tavanı tam tutar: hizalama en kötü boyda, rastgele ek blok en çokken aşılmaz, erişilir.
+    #[test]
+    fn padding_overhead_limit_is_exact() {
+        let text = [0u8; KAOTIK_PAD_BLOCK - 7]; // uzunluk alanıyla bloğu bir bayt taşar
+        let most = (0..500).map(|_| apply_random_padding(&text).unwrap().len() - text.len()).max();
+        assert_eq!(most, Some(MAX_KAOTIK_PADDING_OVERHEAD));
+        assert_eq!(MAX_KAOTIK_PADDING_OVERHEAD, 2311);
+    }
+
+    /// Eski biçimlerde (v5, v9) okuma tavanı en büyük geçerli dosyadır (256 MiB metin, 2311 bayt dolgu,
+    /// etiketler): daha uzun bir gövde sonuna kadar belleğe okunmaz, tavanda kesilip "too large" ile
+    /// reddedilir (bellek tüketimi koruması). Sayılar bilerek sabitlerden bağımsız yazılıdır.
     #[test]
     fn legacy_bodies_over_the_read_cap_are_cut_off() {
         struct Count<R>(R, u64);
@@ -1505,7 +1515,11 @@ mod tests {
             }
         }
         let body = (MAX_KAOTIK_SIZE + (8 << 20)) as u64;
-        for version in [format::VERSION_KAOTIK_PADDED, format::VERSION_KAOTIK_CASCADE] {
+        let largest = (256u64 << 20) + 2311;
+        for (version, read) in [
+            (format::VERSION_KAOTIK_PADDED, 7 + largest + 32 + 64 + 1),
+            (format::VERSION_KAOTIK_CASCADE, 7 + (32 + 1 + 24 + 12) + largest + 32 + 1),
+        ] {
             let mut head = Vec::new();
             format::write_header(&mut head, version, format::FORMAT_KAOTIK).unwrap();
             head.extend_from_slice(&[0u8; 32]);
@@ -1513,7 +1527,7 @@ mod tests {
             let mut r = Count(Cursor::new(head.clone()).chain(std::io::repeat(0).take(body)), 0);
             let e = decrypt_kaotik(&mut r, &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
             assert!(e.contains("too large"), "v{version}: {e}");
-            assert!(r.1 < head.len() as u64 + body - (4 << 20), "v{version}: {} bayt okundu", r.1);
+            assert_eq!(r.1, read, "v{version}");
         }
     }
 

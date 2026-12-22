@@ -6,7 +6,7 @@
 mod residue;
 
 use kaotik::hybrid::{HybridKemSecretKey, HybridSigningKey};
-use residue::{plain, turn, Check, MARK, PASSWORD};
+use residue::{plain, Check, MARK, PASSWORD};
 use std::io::Cursor;
 use zeroize::Zeroizing;
 
@@ -65,6 +65,17 @@ fn search(secrets: &[Secret]) -> Vec<String> {
     found
 }
 
+/// Tek test: ayrı testler ayrı iş parçacıklarında koşar, biten birinin yığını tam taranırken
+/// eşlemden kalkar ve arama çöker.
+#[test]
+fn nothing_secret_stays_in_the_process() {
+    search_finds_a_leftover();
+    nothing_is_left_in_the_whole_process();
+    #[cfg(feature = "extras")]
+    past_chat_keys_are_gone();
+    file_keys_are_gone();
+}
+
 /// `f` kendi iş parçacığında çalışır (yığını sonra da eşli kalır), sonra tüm bellek aranır.
 fn hunt(what: &str, secrets: &[Secret], f: impl FnOnce() + Send) {
     std::thread::scope(|s| s.spawn(f).join().unwrap());
@@ -77,9 +88,7 @@ fn password() -> Zeroizing<String> {
     Zeroizing::new(PASSWORD.to_string())
 }
 
-#[test]
 fn search_finds_a_leftover() {
-    let _t = turn();
     let key: [u8; 16] = std::array::from_fn(|i| (i * 31 + 5) as u8);
     let secrets = [secret("key", &key[..])];
     let kept = std::hint::black_box(Box::new(key));
@@ -87,9 +96,7 @@ fn search_finds_a_leftover() {
     drop(kept);
 }
 
-#[test]
 fn nothing_is_left_in_the_whole_process() {
-    let _t = turn();
     let files = [secret("password", PASSWORD.as_bytes()), secret("plaintext", MARK)];
     // Tek parça ve çok parça: parçalar başka iş parçacıklarında işlenir.
     for n in [64usize, 3_000_000] {
@@ -161,12 +168,10 @@ fn nothing_is_left_in_the_whole_process() {
 /// İleri gizlilik: oturum ilerledikten sonra **eski** kök, KEM ve zincir anahtarları bellekte
 /// kalmamalı; kalırsa o anki bellek dökümü geçmiş mesajları açar.
 #[cfg(feature = "extras")]
-#[test]
 fn past_chat_keys_are_gone() {
     use kaotik::group::{GroupReceiver, GroupSender};
     use kaotik::hybrid;
     use kaotik::ratchet::{PrekeyBundle, Session};
-    let _t = turn();
     let (a, b) = (HybridSigningKey::generate().unwrap(), HybridSigningKey::generate().unwrap());
     let store = hybrid::generate_key().unwrap();
     // Kaydedilmiş durum: sürüm(1) || ad(32) || kök(32) || KEM gizli anahtarı(96) || ...
@@ -205,10 +210,8 @@ fn past_chat_keys_are_gone() {
 }
 
 /// Dosya anahtarı ve onu kuran paylar: ikisinden biri kalırsa bellek dökümü dosyayı açar.
-#[test]
 fn file_keys_are_gone() {
     use kaotik::keyfile::{open_part, open_with, rekey, seal_with, KeyMaterial, PublicCard, SealOptions};
-    let _t = turn();
     let km: [_; 2] = std::array::from_fn(|_| KeyMaterial::generate(0).unwrap());
     let pk = km.each_ref().map(|k| PublicCard::parse(&k.public_card()).unwrap().pk);
     let (secrets, parts) = std::thread::scope(|s| {
