@@ -84,6 +84,9 @@ pub fn sign_keypair() -> Result<KeyPair, JsError> {
 
 #[wasm_bindgen]
 pub fn sign(secret_key: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, JsError> {
+    if crate::hybrid::is_internal_context(ctx) {
+        return Err(JsError::new("context is reserved for kaotik itself"));
+    }
     HybridSigningKey::from_bytes(secret_key).map_err(js)?.sign(msg, ctx).map_err(js)
 }
 

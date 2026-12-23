@@ -52,6 +52,14 @@ impl NewKeyFile {
     }
 }
 
+impl NewKeyFile {
+    /// Çıktı yerine konmadan hemen önce çağrılır: bundan sonra gelen sinyal, şifreli dosyası diskte
+    /// kalmış bir anahtarı silmesin (dosya açılamaz olurdu). Hata yolunda `Drop` yine siler.
+    fn disarm(&mut self) {
+        cleanup::release(self.slot.take());
+    }
+}
+
 impl Drop for NewKeyFile {
     fn drop(&mut self) {
         if !self.keep {
@@ -150,18 +158,31 @@ mod cleanup {
 
     /// Süreci sonlandıran (varsayılan eylemi "bitir" olan) sinyaller.
     #[cfg(unix)]
-    const SIGNALS: [libc::c_int; 10] = [
-        libc::SIGINT,
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-        libc::SIGPIPE,
-        libc::SIGXFSZ,
-        libc::SIGXCPU,
-        libc::SIGALRM,
-        libc::SIGUSR1,
-        libc::SIGUSR2,
-    ];
+    fn signals() -> Vec<libc::c_int> {
+        let mut v = vec![
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
+            libc::SIGXFSZ,
+            libc::SIGXCPU,
+            libc::SIGALRM,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+            libc::SIGPROF,
+            libc::SIGVTALRM,
+            libc::SIGIO,
+            libc::SIGSYS,
+            libc::SIGTRAP,
+        ];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            v.push(libc::SIGPWR);
+            v.extend(libc::SIGRTMIN()..=libc::SIGRTMAX());
+        }
+        v
+    }
 
     #[cfg(unix)]
     extern "C" fn on_signal(sig: libc::c_int) {
@@ -175,7 +196,7 @@ mod cleanup {
 
     #[cfg(unix)]
     pub fn install() {
-        for sig in SIGNALS {
+        for sig in signals() {
             // SAFETY: önce mevcut eylem sorgulanır; yok sayılan sinyal (ör. `nohup`) hiç
             // değiştirilmez, böylece arada gelen sinyal süreci öldüremez. İşleyici yalnızca
             // async-signal-safe çağrılar yapar.
@@ -192,10 +213,22 @@ mod cleanup {
         }
     }
 
+    /// Windows: ertelenmiş kapsamdayken Ctrl+C / Ctrl+Break yalnızca not edilir (pencere kapatma
+    /// ertelenemez).
+    #[cfg(windows)]
+    static DEFERRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(windows)]
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     #[cfg(windows)]
     pub fn install() {
         /// Konsol olayları (Ctrl+C, Ctrl+Break, pencere kapatma) ayrı bir iş parçacığında gelir.
-        unsafe extern "system" fn on_ctrl(_: u32) -> windows_sys::core::BOOL {
+        unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
+            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+            if (kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT) && DEFERRING.load(SeqCst) {
+                PENDING.store(true, SeqCst);
+                return 1; // işlendi: süreç kapsam bitince sonlanır
+            }
             remove_all();
             0 // varsayılan işleyici süreci sonlandırır
         }
@@ -222,13 +255,15 @@ mod cleanup {
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
-            for sig in SIGNALS {
+            for sig in signals() {
                 libc::sigaddset(&mut set, sig);
             }
             let mut old: libc::sigset_t = std::mem::zeroed();
             libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
             Deferred { old }
         }
+        #[cfg(windows)]
+        DEFERRING.store(true, SeqCst);
         #[cfg(not(unix))]
         Deferred {}
     }
@@ -239,6 +274,14 @@ mod cleanup {
             // SAFETY: önceki maske geri yüklenir.
             unsafe {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut());
+            }
+            #[cfg(windows)]
+            {
+                DEFERRING.store(false, SeqCst);
+                if PENDING.load(SeqCst) {
+                    remove_all();
+                    std::process::exit(0xC000_013Au32 as i32); // STATUS_CONTROL_C_EXIT
+                }
             }
         }
     }
@@ -265,6 +308,7 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). --password-file ya da KAOTIK_PASSWORD verilmişse o kullanılır.
         #[arg(short, long)]
         password: Option<String>,
         #[arg(short, long, default_value = "kaotik")]
@@ -311,6 +355,7 @@ enum Commands {
         input: String,
         #[arg(short, long)]
         output: String,
+        /// Parola (önerilmez: işlem listesinde görünür). --password-file ya da KAOTIK_PASSWORD verilmişse o kullanılır.
         #[arg(short, long)]
         password: Option<String>,
         #[arg(short, long, default_value = "kaotik")]
@@ -354,7 +399,7 @@ enum Commands {
         #[arg(long, default_value_t = 64)]
         fake_packets: u32,
     },
-    /// Winnowing: chaff paketlerden gerçek payload'u çıkarır.
+    /// Winnowing: chaff paketlerden gerçek yükü çıkarır (CHFF1/2/3).
     ChaffUnpack {
         #[arg(short, long)]
         input: String,
@@ -364,7 +409,7 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Şifreli veriyi taşıyıcı dosyanın bitlerine gömer.
+    /// Veriyi taşıyıcı dosyanın bitlerine gömer. Yük şifrelenmez: önce `encrypt` ile şifreleyin.
     StegoEmbed {
         #[arg(long)]
         carrier: String,
@@ -501,7 +546,7 @@ enum Commands {
         #[arg(long)]
         expires: Option<String>,
     },
-    /// Mevcut gizli anahtarı Shamir paylarına böler (K/N). Anahtar parolalıysa KAOTIK_PASSWORD.
+    /// Mevcut gizli anahtarı Shamir paylarına böler (K/N). Anahtar parolalıysa --password-file ya da KAOTIK_PASSWORD.
     Split {
         /// Gizli anahtar dosyası (<ad>.key)
         #[arg(long)]
@@ -531,7 +576,7 @@ enum Commands {
         /// (--to a.pub --to b.pub): her alıcı kendi gizli anahtarıyla açar.
         #[arg(long = "to", required = true)]
         to: Vec<String>,
-        /// Gönderen olarak imzala (<ad>.sigkey; kilitliyse KAOTIK_PASSWORD). İmza şifrenin içindedir
+        /// Gönderen olarak imzala (<ad>.sigkey; kilitliyse --password-file ya da KAOTIK_PASSWORD). İmza şifrenin içindedir
         /// ve alıcı listesine bağlıdır: alıcı dosyanın sizden geldiğini ve kendisine gönderildiğini doğrular.
         #[arg(long)]
         sign_with: Option<String>,
@@ -586,7 +631,7 @@ enum Commands {
         /// Yalnızca bu göndericinin (<ad>.sigpub) geçerli imzasını taşıyan dosyayı kabul et.
         #[arg(long)]
         from: Option<String>,
-        /// Gizli anahtar dosyası (<ad>.key). Parolayla kilitliyse KAOTIK_PASSWORD.
+        /// Gizli anahtar dosyası (<ad>.key). Parolayla kilitliyse --password-file ya da KAOTIK_PASSWORD.
         #[arg(long)]
         key: Option<String>,
         /// Gizli anahtarı işletim sistemi anahtar zincirinden al (keygen --keyring ile verilen ad).
@@ -689,7 +734,7 @@ enum Commands {
     Sign {
         #[arg(short, long)]
         input: String,
-        /// İmza gizli anahtarı (<ad>.sigkey). Kilitliyse KAOTIK_PASSWORD.
+        /// İmza gizli anahtarı (<ad>.sigkey). Kilitliyse --password-file ya da KAOTIK_PASSWORD.
         #[arg(long)]
         key: String,
         #[arg(short, long)]
@@ -742,7 +787,7 @@ enum Commands {
         /// Onaylanacak kart (<ad>.pub).
         #[arg(long)]
         card: String,
-        /// Ana imza anahtarı (<ad>.sigkey; kilitliyse KAOTIK_PASSWORD).
+        /// Ana imza anahtarı (<ad>.sigkey; kilitliyse --password-file ya da KAOTIK_PASSWORD).
         #[arg(long = "with")]
         with: String,
         /// Kartın sahibi (ör. "Ali Yılmaz <ali@ornek>"); sertifikaya imzayla bağlanır.
@@ -1425,7 +1470,7 @@ fn load_shares(paths: &[String]) -> kaotik::Result<kaotik::keyfile::KeyMaterial>
 }
 
 /// Hedefle aynı dizinde 0600 geçici dosya; `commit` ile atomik olarak hedefe taşınır,
-/// aksi halde silinir (Unix'te SIGINT/SIGTERM/SIGHUP ile kesilince de). Akışlı çözmede
+/// aksi halde silinir (Unix'te sonlandırıcı sinyallerde, Windows'ta Ctrl+C / konsol kapatmada da). Akışlı çözmede
 /// doğrulanmamış/yarım düz metin diskte kalmaz; SIGKILL ya da elektrik kesintisi bunun dışındadır.
 struct AtomicOutput {
     slot: Option<usize>,
@@ -1497,19 +1542,28 @@ fn is_windows_device(p: &std::path::Path) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    let Some(stem) = p.file_name().and_then(|n| n.to_str()).map(|n| n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase())
+    let Some(stem) = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.split(['.', ':']).next().unwrap_or("").trim_end().to_ascii_uppercase())
     else {
         return false;
     };
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    let port = |pre: &str| {
+        stem.strip_prefix(pre)
+            .is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT")
 }
 
-/// İki yol aynı dosyayı mı gösteriyor (ikisi de varsa)?
+/// İki yol aynı dosyayı mı gösteriyor (ikisi de varsa)? Unix'te aygıt + inode: sabit bağ da yakalanır.
 fn same_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(a).is_ok_and(|a| std::fs::metadata(b).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino())))
+    }
+    #[cfg(not(unix))]
     std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
@@ -1665,7 +1719,11 @@ fn password_from(env: Option<String>, arg: Option<String>, var: &str, flag: &str
         return Ok(pwd);
     }
     let pwd = arg.ok_or_else(|| kaotik::Error::Format(missing.into()))?;
-    eprintln!("Warning: {flag} on command line may be visible. Prefer --password-file or {var}.");
+    if var == PASSWORD_ENV {
+        eprintln!("Warning: {flag} on command line may be visible. Prefer --password-file or {var}.");
+    } else {
+        eprintln!("Warning: {flag} on command line may be visible. Prefer {var}.");
+    }
     Ok(pwd)
 }
 
@@ -1961,6 +2019,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                         }
                         _ => return Err(kaotik::Error::Format("Invalid mode. Use kaotik, aes, or kyber.".into())),
                     }
+                    if let Some(k) = &mut new_key {
+                        k.disarm();
+                    }
                     guard.commit(w)?;
                     if let Some(k) = &mut new_key {
                         k.keep = true;
@@ -2017,6 +2078,9 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                         .map_err(kaotik::Error::Format)?;
                 }
 
+                if let Some(k) = &mut new_key {
+                    k.disarm();
+                }
                 if output == "-" {
                     if mutating {
                         // Durum ilerlemez, ama sonraki şifrelemeler ilerletince de tohum bulunabilsin.
@@ -2162,8 +2226,10 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
 
                 let unwrapped = cli_ext::deadman_unwrap(&outer, emergency_key.as_deref())
                     .map_err(kaotik::Error::Format)?;
+                // Düz metin şifreli metinden kısadır: baştan ayrılan tampon büyürken sıfırlanmamış
+                // eski kopyalar bırakmaz.
+                let mut out_buf = Zeroizing::new(Vec::with_capacity(unwrapped.len()));
                 let mut reader = io::Cursor::new(unwrapped);
-                let mut out_buf = Zeroizing::new(Vec::new());
 
                 match mode.to_lowercase().as_str() {
                     "kaotik" => {
@@ -2382,11 +2448,11 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             } else {
                 kaotik::read_header(&mut io::Cursor::new(&blob))?
             };
-            // CLI ile oluşturulan dosyalar bağlam türetilmiş parolayı, kütüphane/FFI ile
-            // oluşturulanlar ham parolayı kullanır: önce CLI biçimi, sonra ham parola denenir.
             if strong_kdf && fmt != kaotik::FORMAT_KAOTIK {
                 return Err(kaotik::Error::Format("--strong-kdf works with kaotik files only".into()));
             }
+            // CLI ile oluşturulan dosyalar bağlam türetilmiş parolayı, kütüphane/FFI ile
+            // oluşturulanlar ham parolayı kullanır: önce CLI biçimi, sonra ham parola denenir.
             let old_ctx = Zeroizing::new(cli_ext::derive_context_password(&old_pwd, None, None, None));
             let try_decrypt = |pw: &str| -> kaotik::Result<(Zeroizing<Vec<u8>>, String, Option<kaotik::frame::FrameInfo>)> {
                 let mut plain = Zeroizing::new(Vec::new());
@@ -2416,11 +2482,29 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                 };
                 Ok((plain, from, info))
             };
-            let (plain, from, info) = match try_decrypt(&old_ctx) {
-                Ok(r) => r,
-                Err(kaotik::Error::Crypto(_)) => try_decrypt(&old_pwd)?,
+            let ((plain, from, info), used_pwd) = match try_decrypt(&old_ctx) {
+                Ok(r) => (r, &old_ctx[..]),
+                Err(kaotik::Error::Crypto(_)) => (try_decrypt(&old_pwd)?, &old_pwd[..]),
                 Err(e) => return Err(e),
             };
+            // İnkâr edilebilir (iki eşit yarılı) dosya: açılan içerik bir yarıdır; yeniden yazmak diğer
+            // yarıyı (gizli içerik olabilir) sessizce silerdi.
+            if stealth && blob.len() % 2 == 0 {
+                let half = blob.len() / 2;
+                let opens = |part: &[u8]| {
+                    let r = io::Cursor::new(part);
+                    if strong_kdf {
+                        kaotik::decrypt_kaotik_seekable_strong(r, io::sink(), used_pwd).is_ok()
+                    } else {
+                        kaotik::decrypt_kaotik_seekable(r, io::sink(), used_pwd).is_ok()
+                    }
+                };
+                if opens(&blob[..half]) || opens(&blob[half..]) {
+                    return Err(kaotik::Error::Format(
+                        "This is a deniable (two-part) file; migrating would drop the other part. Rebuild it with plausible-create".into(),
+                    ));
+                }
+            }
             // İmza yalnızca imzacının gizli anahtarıyla yeniden atılabilir; klasör bilgisi yalnızca
             // kaotik çerçevede taşınır. İkisi de sessizce düşürülmez.
             // Kimlik de sessizce değişmez: başka anahtarla imzalamak için --new-signer gerekir.
@@ -2445,8 +2529,10 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     Some(_) => {}
                 }
             }
-            // İmzalı bağlam (kütüphaneyle yazılmış dosyada alıcı listesi gibi) da korunur.
-            let (meta, ctx) = info.map_or((None, Vec::new()), |i| (i.meta, i.ctx));
+            // İmzalı bağlam (kütüphaneyle yazılmış dosyada alıcı listesi gibi) aynı imzacıda korunur;
+            // yeni imzacı, seçmediği bir bağlamı onaylamış olmasın diye düşürülür.
+            let signer_changed = info.as_ref().and_then(|i| i.signer.as_ref()).zip(signer.as_ref()).is_some_and(|(s, k)| k.verifying_key().to_bytes() != s.to_bytes());
+            let (meta, ctx) = info.map_or((None, Vec::new()), |i| (i.meta, if signer_changed { Vec::new() } else { i.ctx }));
             if meta.is_some() && to != "kaotik" {
                 return Err(kaotik::Error::Format("This file holds a folder; use --to kaotik".into()));
             }

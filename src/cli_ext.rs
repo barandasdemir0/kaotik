@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 
 const CHAFF_MAGIC: &[u8; 5] = b"CHFF1";
 const CHAFF_MAGIC_V2: &[u8; 5] = b"CHFF2";
+/// v3: yük AES-256-GCM ile şifrelidir; sahte paketler gerçeklerle aynı sıra numarası ve uzunluktadır.
+/// v1/v2'de yük düz metindi ve sahte paketler sıra numarasından ayırt ediliyordu (yalnızca okunur).
+const CHAFF_MAGIC_V3: &[u8; 5] = b"CHFF3";
 const DEADMAN_MAGIC: &[u8; 4] = b"DMS1";
 const DEADMAN_MAGIC_V2: &[u8; 4] = b"DMS2";
 const PLAUSIBLE_MAGIC: &[u8; 4] = b"PDN1";
@@ -104,8 +107,7 @@ pub fn derive_context_password(
 
 /// Not: tohum, önceki şifreli çıktının SHA-256 özetidir (gizli değildir); ek güvenlik sağlamaz.
 pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
-    let path = base_dir.join(MUTATION_STATE_FILE);
-    let data = fs::read(path).ok()?;
+    let data = read_state_file(&base_dir.join(MUTATION_STATE_FILE), 32).ok()?;
     if data.len() != 32 {
         return None;
     }
@@ -118,7 +120,7 @@ pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
 /// (geçmiş tutulmadan önce yazılmış dosya) güncel durum tohumu kullanılır.
 pub fn mutation_seed_for<R: Read>(base_dir: &Path, ciphertext: R) -> Result<Option<[u8; 32]>, String> {
     let digest = sha256_reader(ciphertext)?;
-    let history = match fs::read(base_dir.join(MUTATION_HISTORY_FILE)) {
+    let history = match read_state_file(&base_dir.join(MUTATION_HISTORY_FILE), MAX_HISTORY) {
         Ok(h) => h,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.to_string()),
@@ -142,7 +144,7 @@ pub fn record_mutation<R: Read>(base_dir: &Path, ciphertext: R, seed: Option<&[u
     if let Some(s) = seed {
         rec[32..].copy_from_slice(s);
     }
-    let mut f = private_opts().create(true).append(true).open(base_dir.join(MUTATION_HISTORY_FILE)).map_err(|e| e.to_string())?;
+    let mut f = open_state_file(private_opts().create(true).append(true), &base_dir.join(MUTATION_HISTORY_FILE))?;
     // Yarım kalmış bir önceki kayıt (disk doldu, süreç öldü) hizayı kaydırmasın: sıfırla tamamlanır.
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len % 64 != 0 {
@@ -153,8 +155,42 @@ pub fn record_mutation<R: Read>(base_dir: &Path, ciphertext: R, seed: Option<&[u
 }
 
 pub fn update_mutation_seed(base_dir: &Path, digest: &[u8; 32]) -> Result<(), String> {
-    let mut f = private_opts().create(true).truncate(true).open(base_dir.join(MUTATION_STATE_FILE)).map_err(|e| e.to_string())?;
+    let mut f = open_state_file(private_opts().create(true).truncate(true), &base_dir.join(MUTATION_STATE_FILE))?;
     f.write_all(digest).map_err(|e| e.to_string())
+}
+
+/// Geçmiş dosyasının üst sınırı (1 M kayıt).
+const MAX_HISTORY: u64 = 64 << 20;
+
+/// Durum/geçmiş dosyasını okur: sembolik bağ izlenmez, FIFO beklenmez, yalnızca normal dosya ve en
+/// çok `max` bayt (çalışma dizinine bırakılmış `/dev/zero` bağı belleği tüketemesin).
+fn read_state_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
+    }
+    let mut data = Vec::new();
+    f.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(std::io::Error::other(format!("{} is too large", path.display())));
+    }
+    Ok(data)
+}
+
+/// Yazmak için açar ve normal dosya olduğunu doğrular (FIFO / aygıt reddedilir).
+fn open_state_file(o: &fs::OpenOptions, path: &Path) -> Result<fs::File, String> {
+    let f = o.open(path).map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(f)
 }
 
 /// Durum ve geçmiş dosyaları yalnızca sahibine açık (0600) oluşturulur. Çalışma dizininde başkasının
@@ -165,7 +201,7 @@ fn private_opts() -> fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     o
 }
@@ -212,45 +248,55 @@ fn make_tag(password: &str, idx: u32, data: &[u8], salt: &[u8; 16]) -> [u8; 16] 
     tag
 }
 
+/// `"CHFF3" || tuz(16) || nonce(12) || gerçek_sayı u32 LE || toplam u32 LE || paketler`;
+/// paket = `sıra u32 LE || uzunluk u32 LE || etiket(16) || veri`. Gerçek paketler
+/// `AES-256-GCM(yük, AAD = başlık)` şifreli metninin 512 baytlık parçaları, etiket
+/// `HMAC-SHA256(k, sıra || veri)[..16]`; sahte paketler rastgele bir gerçek paketin sırasını ve
+/// uzunluğunu taşır, içerik ve etiket rastgeledir. Parolasız gözlemci paketleri ayıramaz.
 pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 16];
     crypto::random_bytes(&mut salt).map_err(|e| e.to_string())?;
-    let key = wrap_key(password, &salt, b"chaff")?;
+    let mut nonce = [0u8; 12];
+    crypto::random_bytes(&mut nonce).map_err(|e| e.to_string())?;
+    let key = wrap_key(password, &salt, b"chaff3")?;
+    let enc = chaff3_enc_key(&key)?;
+
+    let chunk = 512usize;
+    let real_count = u32::try_from((payload.len() + 16).div_ceil(chunk)).map_err(|_| "Payload too large".to_string())?;
+    let total = real_count.checked_add(fake_packets).ok_or("Too many packets")?;
+    let mut header = Vec::with_capacity(5 + 16 + 12 + 8);
+    header.extend_from_slice(CHAFF_MAGIC_V3);
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce);
+    header.extend_from_slice(&real_count.to_le_bytes());
+    header.extend_from_slice(&total.to_le_bytes());
+    let ct = crypto::aes_gcm_encrypt_aad(&enc, &nonce, payload, &header).map_err(|e| e.to_string())?;
 
     let mut packets: Vec<(u32, Vec<u8>, [u8; 16])> = Vec::new();
-    let chunk = 512usize;
-    let real_count = u32::try_from(payload.len().div_ceil(chunk)).map_err(|_| "Payload too large".to_string())?;
-
-    for (i, c) in payload.chunks(chunk).enumerate() {
+    for (i, c) in ct.chunks(chunk).enumerate() {
         let idx = i as u32;
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&hmac256(&key, &[&idx.to_le_bytes(), c])[..16]);
         packets.push((idx, c.to_vec(), tag));
     }
-
-    let mut lens = [0u8; 8];
-    for i in 0..fake_packets {
-        let idx = real_count.checked_add(i).ok_or("Too many packets")?;
-        crypto::random_bytes(&mut lens).map_err(|e| e.to_string())?;
-        let fake_len = 32 + (u64::from_le_bytes(lens) as usize % chunk);
-        let mut data = vec![0u8; fake_len];
+    let mut pick = [0u8; 8];
+    for _ in 0..fake_packets {
+        crypto::random_bytes(&mut pick).map_err(|e| e.to_string())?;
+        let idx = (u64::from_le_bytes(pick) % u64::from(real_count)) as u32;
+        let mut data = vec![0u8; packets[idx as usize].1.len()];
         crypto::random_bytes(&mut data).map_err(|e| e.to_string())?;
         let mut tag = [0u8; 16];
         crypto::random_bytes(&mut tag).map_err(|e| e.to_string())?;
         packets.push((idx, data, tag));
     }
-
-    let mut seed = seed_from_key(&hmac256(&key, &[b"shuffle"]));
+    // Karıştırma rastgele (parolaya bağlı değil): sıra hiçbir şey taşımaz.
     for i in (1..packets.len()).rev() {
-        let j = (splitmix64(&mut seed) as usize) % (i + 1);
+        crypto::random_bytes(&mut pick).map_err(|e| e.to_string())?;
+        let j = (u64::from_le_bytes(pick) % (i as u64 + 1)) as usize;
         packets.swap(i, j);
     }
 
-    let mut out = Vec::new();
-    out.extend_from_slice(CHAFF_MAGIC_V2);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&real_count.to_le_bytes());
-    out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+    let mut out = header;
     for (idx, data, tag) in packets {
         out.extend_from_slice(&idx.to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -260,11 +306,19 @@ pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<V
     Ok(out)
 }
 
+fn chaff3_enc_key(key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let okm = Zeroizing::new(crypto::hkdf_expand(&key[..], b"chaff3 enc", 32, None).map_err(|e| e.to_string())?);
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&okm);
+    Ok(k)
+}
+
 pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if blob.len() < 5 + 16 + 4 + 4 {
         return Err("Invalid chaff blob".into());
     }
-    let v2 = &blob[..5] == CHAFF_MAGIC_V2;
+    let v3 = &blob[..5] == CHAFF_MAGIC_V3;
+    let v2 = v3 || &blob[..5] == CHAFF_MAGIC_V2;
     if !v2 && &blob[..5] != CHAFF_MAGIC {
         return Err("Invalid chaff magic".into());
     }
@@ -272,6 +326,14 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&blob[off..off + 16]);
     off += 16;
+    let mut nonce = [0u8; 12];
+    if v3 {
+        if blob.len() < off + 12 + 8 {
+            return Err("Invalid chaff blob".into());
+        }
+        nonce.copy_from_slice(&blob[off..off + 12]);
+        off += 12;
+    }
     let mut rc = [0u8; 4];
     rc.copy_from_slice(&blob[off..off + 4]);
     off += 4;
@@ -284,7 +346,14 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     if real_count > total || (total as usize).saturating_mul(24) > blob.len() - off {
         return Err("Malformed chaff header".into());
     }
-    let key = if v2 { Some(wrap_key(password, &salt, b"chaff")?) } else { None };
+    let header_end = off;
+    let key = if v3 {
+        Some(wrap_key(password, &salt, b"chaff3")?)
+    } else if v2 {
+        Some(wrap_key(password, &salt, b"chaff")?)
+    } else {
+        None
+    };
 
     let mut real: Vec<Option<Vec<u8>>> = vec![None; real_count as usize];
     for _ in 0..total {
@@ -329,6 +398,11 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for p in real {
         out.extend_from_slice(&p.expect("checked above"));
+    }
+    if v3 {
+        let enc = chaff3_enc_key(key.as_ref().expect("v3 has a key"))?;
+        return crypto::aes_gcm_decrypt_aad(&enc, &nonce, &out, &blob[..header_end])
+            .map_err(|_| "Unable to decrypt chaff payload".to_string());
     }
     Ok(out)
 }
@@ -762,7 +836,7 @@ mod tests {
         assert!(polymorphic_unwrap(&p, BAD).is_err());
 
         let c = chaff_pack(&data, PW, 16).unwrap();
-        assert_eq!(&c[..5], CHAFF_MAGIC_V2);
+        assert_eq!(&c[..5], CHAFF_MAGIC_V3);
         assert_eq!(chaff_unpack(&c, PW).unwrap(), data);
         assert!(chaff_unpack(&c, BAD).is_err());
 

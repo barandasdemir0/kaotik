@@ -241,7 +241,8 @@ hiçbir stanzayı açamaz.
    paritesi her zaman açık anahtardaki `s`'ninkine eşittir (ağırlıklar tek); çevirme olmasa bu,
    kartı bilen herkese dosyayı rastgele bayttan ayırt ettirirdi. Çözücü, dolgu bitlerini sıfırladıktan
    sonra parite(`u`) ≠ parite(`s`) ise `u`'yu geri çevirir. Aşağıda `ct_q_kablo` dosyadaki baytlardır
-   (çevrilmiş olabilir, dolgu bitleri dâhil); `ct_q'` çevrilmemiş ve dolgu bitleri sıfır hâlidir. Bu kuraldan önce yazılmış dosyalarda parite hep tutar, onlar aynen açılır; bu kuraldan
+   (çevrilmiş olabilir, dolgu bitleri dâhil); `ct_q'` çevrilmemiş ve dolgu bitleri sıfır hâlidir.
+   Bu kuraldan önce yazılmış dosyalarda parite hep tutar, onlar aynen açılır; bu kuraldan
    sonra yazılan dosyaların yarısını eski sürümler açamaz.
 4. Üç aileli sır:
 
@@ -291,16 +292,13 @@ parmak izleri farklıdır.
        || u32 BE |imzacı| || imzacı_açık_anahtarı || u32 BE |imza| || imza
 kart_özeti = SHA-256("kaotik-card-cert-v1" || kartın tamamı)
 ileti      = "kaotik-card-cert-v1" || kart_özeti || verilme_günü || u16 BE |ad| || ad
-imza       = KSIG dosya imzası (§ imza dosyası): üçlü imza( SHA-512("kaotik-file-digest-v1" || ileti) ),
-             bağlam "kaotik file signature v1"
+imza       = KSIG dosya imzası (`src/signfile.rs` başındaki belge):
+             üçlü imza( SHA-512("kaotik-file-digest-v1" || ileti) ), bağlam "kaotik file signature v1"
 ```
 
 Dosya imzası (`sign`), `"kaotik-card-cert-v1"` ile başlayan içeriği imzalamayı, doğrulama (`verify-sig`)
 da kabul etmeyi reddeder: bir dosya imzası sertifika, sertifika imzası da dosya imzası olarak
 kullanılamaz.
-
-```
-```
 
 ## 7. Klasör arşivi (KDIR v2)
 

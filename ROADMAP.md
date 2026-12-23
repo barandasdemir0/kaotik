@@ -31,7 +31,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Resmî vektörler (NIST ACVP, HQC KAT, RFC 9380), her açılışta öz test.
 - [x] Kani biçimsel kanıtları, libFuzzer hedefleri, dudect zamanlama testleri.
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,
-      `archive`, `cert`, `paper`, `shamir` tarandı ve boşluklar testle kapatıldı.
+      `archive`, `cert`, `paper`, `shamir`, `lib` tarandı ve boşluklar testle kapatıldı.
 - [x] Eski biçimlerin sabit dosyalarla uyumluluk testi; bayt düzeyinde biçim belgesi ve onu
       koddan bağımsız sınayan test (`tests/format_spec.rs`).
 - [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, clippy, `cargo audit`, Kani, fuzz,
@@ -40,7 +40,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ## Sürenler
 
-- [ ] Mutasyon testi, kalan modüller: `lib`, `stream`, `password`, `passhash`, `signfile`,
+- [ ] Mutasyon testi, kalan modüller: `stream`, `password`, `passhash`, `signfile`,
       `hashsig`, `keystore`, `format`, `crypto`, `entropy`, `timing`; ardından `ratchet`,
       `timelock`, `repair`, `group`.
 

@@ -200,7 +200,8 @@ pub unsafe extern "C" fn kaotik_decrypt_aes(
         }
         let pw = arg!(input_str(password, password_len));
         // Zeroizing: hata yolunda ayrılmış kapasitenin tamamı sıfırlanır.
-        let mut plain = zeroize::Zeroizing::new(Vec::new());
+        // Kapasite baştan: düz metin şifreli metinden kısadır, tampon büyürken sıfırlanmamış kopya kalmaz.
+        let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(cipher_len));
         if crate::decrypt_aes(Cursor::new(arg!(input(cipher, cipher_len))), &mut *plain, pw).is_err() {
             return KAOTIK_ERR_CRYPTO;
         }
@@ -362,8 +363,13 @@ pub unsafe extern "C" fn kaotik_sign(
         if !reset(sig_out) {
             return KAOTIK_ERR_ARG;
         }
+        let ctx = arg!(input(ctx, ctx_len));
+        // Kütüphanenin kendi bağlamları (ratchet ön anahtarı, dosya imzası …) dışarıdan imzalatılamaz.
+        if crate::hybrid::is_internal_context(ctx) {
+            return KAOTIK_ERR_ARG;
+        }
         let sk = crypto!(HybridSigningKey::from_bytes(arg!(input(secret_key, secret_len))));
-        emit(sig_out, crypto!(sk.sign(arg!(input(msg, msg_len)), arg!(input(ctx, ctx_len)))));
+        emit(sig_out, crypto!(sk.sign(arg!(input(msg, msg_len)), ctx)));
         KAOTIK_OK
     })
 }
@@ -419,7 +425,11 @@ pub unsafe extern "C" fn kaotik_slh_sign(
             return KAOTIK_ERR_ARG;
         }
         let sk = crypto!(crate::hashsig::SlhSigningKey::from_bytes(arg!(input(secret_key, secret_len))));
-        emit(sig_out, crypto!(sk.sign(arg!(input(msg, msg_len)), arg!(input(ctx, ctx_len)))));
+        let ctx = arg!(input(ctx, ctx_len));
+        if crate::hybrid::is_internal_context(ctx) {
+            return KAOTIK_ERR_ARG;
+        }
+        emit(sig_out, crypto!(sk.sign(arg!(input(msg, msg_len)), ctx)));
         KAOTIK_OK
     })
 }

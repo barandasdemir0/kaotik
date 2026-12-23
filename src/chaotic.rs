@@ -68,7 +68,7 @@ fn cubic_step(x: u64, r: u64) -> u64 {
         .wrapping_add(r.rotate_left(13))
 }
 
-/// Önceki katman çıktısının hash'i (None = ilk katman). Avalanche etkisini artırır.
+/// Önceki katmanın dizi özeti (SHA-256(dizi); veriye bağlı değil; None = ilk katman).
 fn derive_extended_params(
     secret: &[u8],
     salt: &[u8],

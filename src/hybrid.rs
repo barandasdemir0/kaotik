@@ -100,6 +100,13 @@ pub fn generate_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
     random_array::<KEY_LEN>()
 }
 
+/// Kaotik'in kendi imza bağlamları `kaotik` ile başlar (dosya imzası, ratchet ön anahtarı, grup …).
+/// Genel imza API'leri (FFI, wasm) bunları dışarıdan imzalatmaz: aynı kimlik anahtarıyla uygulama
+/// verisi imzalanırken kütüphane içi bir ileti üretilemesin.
+pub fn is_internal_context(ctx: &[u8]) -> bool {
+    ctx.starts_with(b"kaotik")
+}
+
 /// Ham anahtarla kimlik doğrulamalı şifreleme. `aad` şifrelenmez ama doğrulanır
 /// (ör. sohbet id'si, gönderen, mesaj sırası). Çıktı: `ver(1) || nonce(24) || ct || tag(16)`.
 ///

@@ -125,7 +125,13 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Orta | Dosya imzası (`sign`) sertifika iletisiyle başlayan içeriği imzalayabiliyordu → sahte kart sertifikası; ters yönde sertifika imzası dosya imzası diye doğrulanıyordu. | İki yönde de reddedilir. |
 | Orta | 885'ten fazla alıcılı imzalı seal dosyası yazılıyor ama SIG çerçeve sınırı (64 KiB) yüzünden açılamıyordu. | SIG sınırı 128 KiB (1024 alıcı); yazıcı sınırı aşan bağlamı reddeder. |
 | Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_history`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
-| Düşük | Parola tahmincisi çok uzun girdide ikinci dereceden yavaşlıyordu (`--password-file` ile 120 KB ≈ 12 s); `--mutating` durum dosyaları çalışma dizinindeki sembolik bağı izleyip gösterdiği dosyayı eziyordu. | İlk 1024 karakter değerlendirilir (alt sınır); durum dosyaları O_NOFOLLOW ile açılır. |
+| Yüksek | `chaff-pack` yükü düz metin yazıyordu ve sahte paketler sıra numarasından ayırt ediliyordu: parolasız herkes yükü geri alıyordu. | CHFF3: yük AES-256-GCM ile şifreli, sahte paketler gerçeklerle aynı sıra ve uzunlukta. CHFF1/2 okunur. |
+| Orta | `--mutating` durum/geçmiş dosyalarının okunması sembolik bağı izliyordu: `/dev/zero`'a bağ belleği tüketiyor, FIFO süreci asıyordu. | O_NOFOLLOW + O_NONBLOCK, yalnızca normal dosya, boyut sınırı. |
+| Orta | Parola tahmincisi tek karakter eklenince zayıf kalıbı kabul ediyordu (`AaBbCcDdEeFfGgHhX`); ters kelimeleri ve küçük Unicode alfabelerini (`şçıüöü…`) tanımıyordu. | İç içe dizi koşulu, ters çevirme, alfabe büyüklüğü üst sınırı, kelime/dizi önceliği. |
+| Orta | Zaman kilidi hızı duvar saatiyle ölçülüyordu: meşgul makinede kilit birkaç kat kısa kalıyordu. | İş parçacığı CPU zamanıyla ölçülür. |
+| Orta | `migrate` inkâr edilebilir dosyanın diğer yarısını sessizce siliyordu. | Reddedilir (`plausible-create` ile yeniden kurun). |
+| Düşük | `--key-out`: çıktı yerine konduktan sonra gelen sinyal anahtarı siliyordu; aynı-dosya denetimi sabit bağla atlatılıyordu; FFI/wasm genel imza API'si kütüphane içi bağlamları (`kaotik…`) imzalayabiliyordu. | Sinyal kaydı yerine koymadan önce bırakılır; aygıt+inode karşılaştırması; iç bağlamlar reddedilir. |
+| Düşük | Parola tahmincisi çok uzun girdide ikinci dereceden yavaşlıyordu (`--password-file` ile 120 KB ≈ 12 s); `--mutating` durum dosyaları çalışma dizinindeki sembolik bağı izleyip gösterdiği dosyayı eziyordu. | İlk 1024 karakter değerlendirilir; durum dosyaları O_NOFOLLOW ile açılır. |
 | Düşük | CLI çıktıları yerinde yazılıyordu: hata ya da kesilmede yarım düz metin / bozuk hedef kalıyordu. | Geçici dosya + fsync + rename; sonlandırıcı sinyalde geçici dosya silinir, klasör açılırken sinyal bitişe ertelenir. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
@@ -210,7 +216,7 @@ gözlemlenen parolayı koruyamaz.
 |---|---|
 | **Parolasız kullanım:** `kaotik keygen` + `seal` / `open` | Yazılan bir sır yok; gözlemlenecek bir şey yok. Anahtar 256 bit rastgeledir. |
 | `keygen --yubikey` | Anahtar dosyası cihaz takılı olmadan açılmaz: parola gözlemlense bile tek başına yetmez. |
-| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. |
+| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. PIN ya da PCR politikası yoktur: bilgisayarın kendisi çalınırsa (ya da aynı makinede root / `tss` grubu) TPM anahtarı açar; cihaz çalınmasına karşı ayrıca parola gerekir. |
 | Eşikli açma (`seal --threshold K`) | K ayrı kişinin anahtarı gerekir: tek kişinin gözlemlenmesi yetmez. |
 
 Parola şartsa: kamerasız ve tek başına bir yerde yazın, klavyeyi kapatın (el hareketi), parolayı

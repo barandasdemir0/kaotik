@@ -93,6 +93,40 @@ fn migrate_keeps_folder_and_never_drops_signature() {
 }
 
 #[test]
+fn chaff_hides_the_payload_and_deniable_files_are_not_migrated() {
+    let t = Tmp::new("chaff");
+    let d = &t.0;
+    let secret = "GIZLI: banka hesabi 1234-5678, PIN 4321";
+    std::fs::write(d.join("s"), secret.repeat(40)).unwrap();
+    ok(d, &["chaff-pack", "--input", "s", "--output", "s.chaff", "--fake-packets", "16"]);
+    let blob = std::fs::read(d.join("s.chaff")).unwrap();
+    assert!(blob.starts_with(b"CHFF3") && !blob.windows(6).any(|w| w == b"GIZLI:"));
+    ok(d, &["chaff-unpack", "--input", "s.chaff", "--output", "s2"]);
+    assert_eq!(std::fs::read_to_string(d.join("s2")).unwrap(), secret.repeat(40));
+    let o = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+        .current_dir(d)
+        .env("KAOTIK_PASSWORD", "baska-bir-parola-123")
+        .args(["chaff-unpack", "--input", "s.chaff", "--output", "s3"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success() && !d.join("s3").exists());
+
+    std::fs::write(d.join("gor"), "gorunen").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+        .current_dir(d)
+        .env("KAOTIK_DECOY_PASSWORD", PW)
+        .args(["plausible-create", "--decoy-input", "gor", "-o", "kasa.kao"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    fails(d, &["migrate", "-i", "kasa.kao", "-o", "kasa2.kao", "--to", "kaotik"], "deniable");
+    assert!(!d.join("kasa2.kao").exists());
+    // Sıradan v12 dosya taşınabilir.
+    ok(d, &["encrypt", "-i", "gor", "-o", "g.kao"]);
+    ok(d, &["migrate", "-i", "g.kao", "-o", "g2.kao", "--to", "kaotik"]);
+}
+
+#[test]
 fn kyber_key_file_is_never_overwritten() {
     let t = Tmp::new("keyout");
     let d = &t.0;
@@ -206,9 +240,73 @@ mod unix {
         std::fs::write(d.join("v2"), "kurban").unwrap();
         std::os::unix::fs::symlink("v1", d.join(".kaotik_mutation_state")).unwrap();
         std::os::unix::fs::symlink("v2", d.join(".kaotik_mutation_history")).unwrap();
-        let _ = run(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"]);
+        fails(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"], "mutation state could not be saved");
         assert_eq!(std::fs::read_to_string(d.join("v1")).unwrap(), "kurbanin dosyasi");
         assert_eq!(std::fs::read_to_string(d.join("v2")).unwrap(), "kurban");
+    }
+
+    #[test]
+    fn output_targets_keys_and_pipes() {
+        use std::io::Write;
+        let t = Tmp::new("targets");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "gizli").unwrap();
+        // Sembolik bağ hedefi: gösterdiği dosya güncellenir, bağ yerinde kalır.
+        std::fs::write(d.join("gercek"), "eski").unwrap();
+        std::os::unix::fs::symlink("gercek", d.join("bag")).unwrap();
+        ok(d, &["encrypt", "-i", "a", "-o", "bag"]);
+        assert!(std::fs::symlink_metadata(d.join("bag")).unwrap().file_type().is_symlink());
+        ok(d, &["decrypt", "-i", "gercek", "-o", "c"]);
+        assert_eq!(std::fs::read_to_string(d.join("c")).unwrap(), "gizli");
+        // Kırık bağ reddedilir.
+        std::os::unix::fs::symlink("yok", d.join("kirik")).unwrap();
+        fails(d, &["encrypt", "-i", "a", "-o", "kirik"], "broken symbolic link");
+        // Anahtar dosyası, adı ya da sabit bağı çıktı olarak verilemez.
+        ok(d, &["encrypt", "-m", "kyber", "-i", "a", "-o", "k.enc", "--key-out", "k.key"]);
+        fails(d, &["decrypt", "-m", "kyber", "--key-file", "k.key", "-i", "k.enc", "-o", "k.key"], "different files");
+        std::fs::hard_link(d.join("k.key"), d.join("k2.key")).unwrap();
+        fails(d, &["decrypt", "-m", "kyber", "--key-file", "k.key", "-i", "k.enc", "-o", "k2.key"], "different files");
+        // Boru girdisi: belleğe okunup çözülür.
+        let enc = std::fs::read(d.join("gercek")).unwrap();
+        let mut ch = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+            .current_dir(d)
+            .env("KAOTIK_PASSWORD", PW)
+            .args(["decrypt", "-i", "/dev/stdin", "-o", "p"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(&enc).unwrap();
+        assert!(ch.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(d.join("p")).unwrap(), "gizli");
+    }
+
+    #[test]
+    fn read_only_target_is_refused_for_other_users() {
+        // root `access(W_OK)`'ı her zaman geçer; sınama yalnızca sıradan kullanıcıda anlamlıdır.
+        // SAFETY: yan etkisiz sistem çağrısı.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = Tmp::new("readonly");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "x").unwrap();
+        std::fs::write(d.join("ro"), "dokunma").unwrap();
+        std::fs::set_permissions(d.join("ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        fails(d, &["encrypt", "-i", "a", "-o", "ro"], "permission denied");
+        assert_eq!(std::fs::read_to_string(d.join("ro")).unwrap(), "dokunma");
+    }
+
+    #[test]
+    fn mutation_state_links_to_devices_are_not_read() {
+        let t = Tmp::new("mutzero");
+        let d = &t.0;
+        std::fs::write(d.join("a"), "x").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", d.join(".kaotik_mutation_state")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", d.join(".kaotik_mutation_history")).unwrap();
+        let t0 = std::time::Instant::now();
+        let _ = run(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"]);
+        let _ = run(d, &["decrypt", "-i", "a.kao", "-o", "b", "--mutating"]);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "{:?}", t0.elapsed());
     }
 
     #[test]

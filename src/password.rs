@@ -84,7 +84,19 @@ fn deleet(c: char) -> char {
     }
 }
 
+/// Önceki karaktere eklenen birleştirici işaret ya da görünmez biçim karakteri: neredeyse bilgisiz
+/// (parolayı "uzatmak" için kullanılabilir).
+fn is_mark_or_format(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
+        | 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
+        | 0x2066..=0x206F | 0xFEFF | 0xE0100..=0xE01EF)
+}
+
 fn char_pool_bits(c: char) -> f64 {
+    if is_mark_or_format(c) {
+        return 1.0;
+    }
     let pool: f64 = if c.is_ascii_digit() {
         10.0
     } else if c.is_ascii_alphabetic() {
@@ -172,8 +184,9 @@ fn longest_earlier_copy(s: &[char], i: usize) -> Option<usize> {
 /// Soldan sağa ayrıştırmanın göremediği iki dönüşüm de denenir, en ucuzu alınır: her karakteri aynı
 /// sayıda yinelenmiş parola ("AaBbCc", "112233") ve iç içe geçmiş iki dizi ("a1b2c3").
 ///
-/// Yalnızca ilk [`MAX_ESTIMATED`] karakter değerlendirilir: sonrası gücü düşüremeyeceğinden sonuç bir
-/// alt sınırdır, çok uzun girdide (`--password-file` ile büyük dosya) süre sabit kalır.
+/// Yalnızca ilk [`MAX_ESTIMATED`] karakter değerlendirilir (sonuç yaklaşıktır: kesim, uzun bir
+/// tekrarı bölüp tanınmasını engelleyebilir); çok uzun girdide (`--password-file` ile büyük dosya)
+/// süre sabit kalır. 1024 karakterlik parolanın gücü pratikte eşiğin çok üstündedir.
 pub fn estimate_bits(password: &str) -> f64 {
     let raw: Vec<char> = password.chars().take(MAX_ESTIMATED).collect();
     let password = &raw.iter().collect::<String>();
@@ -193,18 +206,47 @@ pub fn estimate_bits(password: &str) -> f64 {
             best = best.min(estimate_core(&head) + (k as f64).log2() + if case_mix { 1.0 } else { 0.0 });
         }
     }
-    // İç içe iki dizi: çift ve tek konumlar ayrı ayrı + 1 bit. Yalnızca iki yarı da açıkça kalıpsa
-    // (rastgele maliyetinin yarısından ucuz): rastgele parolayı bölmek sahte kalıplar doğurur.
+    // İç içe iki dizi: çift ve tek konumlar ayrı ayrı + 1 bit. Yarılardan biri açıkça kalıpsa
+    // (rastgele maliyetinin yarısından ucuz): rastgele yarı tam bedelini öder; ikisi de rastgeleyse
+    // bölmek sahte kalıplar doğuracağından denenmez.
     if raw.len() >= 6 {
         let even: String = raw.iter().step_by(2).collect();
         let odd: String = raw.iter().skip(1).step_by(2).collect();
         let random = |h: &str| h.chars().map(char_pool_bits).sum::<f64>();
         let (e, o) = (estimate_core(&even), estimate_core(&odd));
-        if e < random(&even) / 2.0 && o < random(&odd) / 2.0 {
+        if e < random(&even) / 2.0 || o < random(&odd) / 2.0 {
             best = best.min(e + o + 1.0);
         }
     }
-    best
+    // Ters çevrilmiş parola ("drowssaP"): sözlük kurallarının ilk denediklerinden.
+    let reversed: String = raw.iter().rev().collect();
+    best = best.min(estimate_core(&reversed) + 1.0);
+    // Üst sınır: bulunan karakter sınıflarının birleşimi kadar alfabeden rastgele seçim. Küçük bir
+    // alfabeyle ("çğıöşü" ya da birkaç emoji) yazılmış parolayı karakter başına 6 bit saymasın.
+    best.min(raw.len() as f64 * alphabet_size(&raw).log2())
+}
+
+/// Parolada görülen karakter sınıflarının toplam büyüklüğü. ASCII dışı ve Türkçe olmayan
+/// karakterler için yalnızca parolada geçen farklı karakterler sayılır (saldırgan da onları dener).
+fn alphabet_size(raw: &[char]) -> f64 {
+    const TR: &str = "çğıöşüÇĞİÖŞÜ";
+    let has = |f: &dyn Fn(char) -> bool| raw.iter().any(|&c| f(c));
+    let mut n = 0.0;
+    for (present, size) in [
+        (has(&|c| c.is_ascii_digit()), 10.0),
+        (has(&|c| c.is_ascii_lowercase()), 26.0),
+        (has(&|c| c.is_ascii_uppercase()), 26.0),
+        (has(&|c| c.is_ascii() && !c.is_ascii_alphanumeric()), 33.0),
+        (has(&|c| TR.contains(c)), 12.0),
+    ] {
+        if present {
+            n += size;
+        }
+    }
+    let mut other: Vec<char> = raw.iter().copied().filter(|&c| !c.is_ascii() && !TR.contains(c)).collect();
+    other.sort_unstable();
+    other.dedup();
+    (n + other.len() as f64).max(2.0)
 }
 
 fn estimate_core(password: &str) -> f64 {
@@ -235,7 +277,8 @@ fn estimate_core(password: &str) -> f64 {
                 n => (n as f64 + 1.0).log2() + 1.0,
             }
         };
-        let (len, cost) = if let Some((len, leet)) = match_word(&raw, &norm, i) {
+        // Kelime, aynı yerden başlayan daha uzun klavye/alfabe dizisinin önüne geçmez ("qwertyui").
+        let (len, cost) = if let Some((len, leet)) = match_word(&raw, &norm, i).filter(|&(wl, _)| wl >= match_sequence(&lower, i)) {
             (len, 11.0 + caps(len) + if leet { 1.0 } else { 0.0 })
         } else if match_year(&raw, i) {
             (4, 7.0)
@@ -324,10 +367,19 @@ mod tests {
             "qwertyuıopğüasdfghjklşi",
             "ğüşiöçğüşiöçğüşiöç1",
             "x7Qk#x7Qk#x7Qk#x7Qk#9",
-            // Yinelenmiş ve iç içe diziler.
+            // Görünmez / birleştirici karakterle uzatılmış kısa parola.
+            "q\u{301}m\u{301}z\u{301}r\u{301}k\u{301}v\u{301}t\u{301}x\u{301}",
+            "q\u{200d}m\u{200d}z\u{200d}r\u{200d}k\u{200d}v\u{200d}t\u{200d}x\u{200d}",
+            // Yinelenmiş ve iç içe diziler; tek karakter eklemek puanı kurtarmaz.
             "AaBbCcDdEeFfGgHh",
+            "AaBbCcDdEeFfGgHhX",
             "11223344556677889900",
             "A1b2c3d4e5f6g7h8",
+            "A1b2c3d4e5f6g7h8~",
+            "q1w2e3r4t5y6u7i8",
+            // Ters çevrilmiş kelimeler, küçük alfabe.
+            "drowssaP_emocleW_2024",
+            "şçıüöüöüöçşğöüğü",
         ] {
             assert!(validate_password(p).is_err(), "{p} ~{:.0} bits", estimate_bits(p));
         }

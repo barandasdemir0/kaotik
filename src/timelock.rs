@@ -296,6 +296,7 @@ pub fn squarings_per_second(ms: u64) -> Result<u64> {
     let mont = Mont::new(&from_be(&nb));
     let mut x = mont.to(&[3]);
     let start = std::time::Instant::now();
+    let cpu0 = thread_cpu_secs();
     let mut done = 0u64;
     while start.elapsed().as_millis() < ms as u128 {
         for _ in 0..1000 {
@@ -304,7 +305,28 @@ pub fn squarings_per_second(ms: u64) -> Result<u64> {
         done += 1000;
     }
     std::hint::black_box(&x);
-    Ok((done as f64 / start.elapsed().as_secs_f64()) as u64)
+    // İş parçacığının CPU zamanı: çekirdek o sırada meşgulse duvar saati hızı düşük ölçer ve kilit
+    // birkaç kat kısa kalırdı (yük kalkınca erken açılır).
+    let secs = match (cpu0, thread_cpu_secs()) {
+        (Some(a), Some(b)) if b - a > 0.05 => b - a,
+        _ => start.elapsed().as_secs_f64(),
+    };
+    Ok((done as f64 / secs) as u64)
+}
+
+/// Bu iş parçacığının harcadığı CPU zamanı (saniye); desteklenmeyen platformda `None`.
+fn thread_cpu_secs() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: geçerli bir yerel `timespec` yapısına yazar.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return Some(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9);
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 /// Zaman kilitli dosya: `"KTLK" || 1 || t(8) || N(256) || gizli_akış(anahtar)`.

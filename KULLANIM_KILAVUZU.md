@@ -173,7 +173,8 @@ kaotik encrypt --input belge.txt --output belge.kaos
 ```
 
 En iz bırakmayan yol parolayı dosyadan ya da süreç ikamesinden okumaktır (`--password-file`, her
-komutta geçerli). Ortam değişkeninde ve süreç listesinde hiç görünmez; sondaki satır sonu atılır:
+komutta ana parola için geçerli; `plausible-create`'in iki parolası `KAOTIK_DECOY_PASSWORD` /
+`KAOTIK_HIDDEN_PASSWORD` ile verilir). Ortam değişkeninde ve süreç listesinde hiç görünmez; sondaki satır sonu atılır:
 
 ```bash
 kaotik --password-file <(pass show kaotik) decrypt -i belge.kaos -o belge.txt
@@ -239,7 +240,8 @@ kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "ma
 
 ### 8.2 Chaffing and winnowing
 
-Gerçek yükün etrafına sahte paketler eklemek (Argon2id + HMAC ile etiketlenir):
+Yükü şifreleyip (AES-256-GCM, Argon2id) parçalarının arasına onlardan ayırt edilemeyen sahte
+paketler eklemek (gerçek paketler HMAC ile etiketlenir; eski CHFF1/CHFF2 dosyaları da açılır):
 
 ```bash
 kaotik chaff-pack --input payload.bin --output payload.chaff --password "mavi-kedi-yagmur-kalem-orman" --fake-packets 128
@@ -268,7 +270,8 @@ kaotik unseal-switch --input belge.switch --output belge.kaos --emergency-key "A
 
 ### 8.4 Steganografi
 
-Şifreli veriyi taşıyıcı bir dosyanın en düşük anlamlı bitlerine (LSB) gömmek:
+Veriyi taşıyıcı bir dosyanın en düşük anlamlı bitlerine (LSB) gömmek. Yük şifrelenmez: önce
+`encrypt` ile şifrelenmiş bir dosya gömün (örnekteki `belge.kaos` gibi):
 
 ```bash
 kaotik stego-embed --carrier video.bin --input belge.kaos --output video_stego.bin --password "mavi-kedi-yagmur-kalem-orman"
@@ -515,12 +518,12 @@ Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağla
 - **Kabuk tamamlama ve man**: `kaotik completions bash|zsh|fish|powershell|elvish`,
   `kaotik man --dir /usr/local/share/man/man1`.
 - **Eski dosyayı yeni biçime taşımak**: `kaotik migrate -i eski.kao -o yeni.kao --to kaotik`
-  (klasörler korunur; imzalı dosya aynı imzacının `--sign-with <anahtar>` ile yeniden imzalanır; başka bir
-  anahtarla imzalamak için `--new-signer` gerekir, `--strong-kdf` ile
-  yazılmış eski dosyada aynı bayrak verilir; yeni dosya standart profille yazılır; isteğe bağlı
-  `--new-password`). Standart Argon2id maliyeti (64 MiB) biçimin parçasıdır; etiketsiz dosyada
-  maliyeti saklayacak bir alan yoktur, bu yüzden `--strong-kdf` açarken de verilmelidir. Kaba kuvvete
-  karşı asıl koruma parolanın kendisidir.
+  (klasörler korunur; imzalı dosya, aynı imzacının anahtarıyla (`--sign-with <anahtar>`) yeniden
+  imzalanır; başka bir anahtarla imzalamak için `--new-signer` gerekir; `--strong-kdf` ile yazılmış
+  eski dosyada aynı bayrak verilir; yeni dosya standart profille yazılır; isteğe bağlı
+  `--new-password`; inkâr edilebilir dosya reddedilir, diğer yarısı silinirdi). Standart Argon2id
+  maliyeti (64 MiB) biçimin parçasıdır; etiketsiz dosyada maliyeti saklayacak bir alan yoktur, bu
+  yüzden `--strong-kdf` açarken de verilmelidir. Kaba kuvvete karşı asıl koruma parolanın kendisidir.
 
 ## 13. Boyut sınıfları, ana anahtar onayı, biçim belgesi
 
