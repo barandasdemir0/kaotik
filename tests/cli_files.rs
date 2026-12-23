@@ -288,3 +288,168 @@ fn password_variables_are_removed_from_the_environment() {
     let seen = String::from_utf8_lossy(&std::fs::read(d.path("seen")).unwrap()).into_owned();
     assert!(seen.contains("KAOTIK_MARK") && !seen.contains("PASSWORD") && !seen.contains(PW), "{seen}");
 }
+
+/// `info` her dosya türünü tanır. Bütün türlerde çıktı denetlenir: tanınmayan etiket "gizli biçim
+/// olabilir" metnine düşer ve kullanıcıyı yanıltır.
+#[test]
+fn info_names_every_file_kind() {
+    let d = Dir::new("info");
+    let info = |f: &str| {
+        let o = d.run(&["info", f]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for f in std::fs::read_dir(&fixtures).unwrap().map(Result::unwrap) {
+        std::fs::copy(f.path(), d.path("").join(f.file_name())).unwrap();
+    }
+    std::fs::copy(d.path("test4.revoke.cert"), d.path("test4.revoke")).unwrap();
+    d.ok(&["sign", "--key", "test.sigkey", "-i", "msg.bin", "-o", "msg.sig"]);
+    for (name, label) in [("yubi", "KYBK"), ("tpm", "KTPM"), ("aes9", "KAOS\x08\0\x03yarim")] {
+        d.write(name, label);
+    }
+    let unlabeled = "no recognizable label";
+    let table: &[(&str, &[&str])] = &[
+        ("msg.v5.kao", &["kaotik (legacy) (format version 5), 5956 bytes", "migrate", "valid (not decrypted)"]),
+        ("msg.v10.kao", &["kaotik v10 (format version 10), 4940 bytes", "Argon2id", "valid (not decrypted)"]),
+        ("msg.v11.kao", &["kaotik v11 (format version 11), 43084 bytes", "size hiding", "valid (not decrypted)"]),
+        ("msg.v8.aes", &["AES-256-GCM stream (format version 8), 4175 bytes", "valid (not decrypted)"]),
+        ("aes9", &["format version 8", "INVALID"]),
+        ("msg.v1.kpq", &["(seal) v1, 1 recipient(s), 5748 bytes", "older format", "not identified"]),
+        ("msg.v2.kpq", &["(seal) v2, 3 recipient(s)", "older format"]),
+        ("msg.v3.kpq", &["(seal) v3, 2 recipient(s)", "inside the encryption", "not identified"]),
+        ("msg.v4.kpq", &[unlabeled, "(46991 bytes)"]),
+        ("msg.v12.kao", &[unlabeled]),
+        ("empty.bin", &[unlabeled, "(0 bytes)"]),
+        ("test.key", &["SECRET key v1 — keep private"]),
+        ("test4.key", &["SECRET key v2 (seed; paper backup possible)"]),
+        ("test4.strong.key", &["SECRET key, password-locked"]),
+        ("yubi", &["SECRET key, bound to a YubiKey"]),
+        ("tpm", &["SECRET key, sealed to a TPM"]),
+        ("test3.share2", &["key share #2 (any 2 shares"]),
+        ("test.pub", &["card v1 (X25519 + ML-KEM-1024)", "older card", "29D4-60C9", "E642-F025-F841-BC9C", "town bleak annual", "expires: never"]),
+        ("test4.v3.pub", &["card v3 (X25519 + ML-KEM-1024 + HQC-256", "AB2A-D151-4F6D-9D40"]),
+        ("test4.pub", &["card v2", "REVOKED"]),
+        ("test.sigpub", &["signing public key", "29D4-60C9-DC5A-6C27", "clap perfect crash"]),
+        ("test.sigkey", &["SECRET signing key"]),
+        ("test.pub.cert", &["card certificate", "29D4-60C9-DC5A-6C27", "(Test Fixture)", "issued: 2026-12-17"]),
+        ("test4.revoke", &["revocation certificate"]),
+        ("msg.sig", &["detached signature"]),
+    ];
+    for (f, want) in table {
+        let out = info(f);
+        assert!(want.iter().all(|w| out.contains(w)), "{f}: {want:?}\n{out}");
+        assert_eq!(out.contains(unlabeled), want[0] == unlabeled, "{f}: {out}");
+        assert_eq!(out.contains("REVOKED"), *f == "test4.pub", "{f}: {out}");
+        assert_eq!(out.contains("older card"), matches!(*f, "test.pub" | "test4.pub"), "{f}: {out}");
+    }
+}
+
+/// `open` göndereni doğru anlatır: imzasız, bu alıcıya imzalı ve başkasınca yeniden şifrelenmiş.
+#[test]
+fn open_tells_who_the_sender_wrote_to() {
+    let d = Dir::new("sender");
+    d.write("a", "x");
+    d.ok(&["sign-keygen", "-o", "s"]);
+    d.ok(&["keygen", "-o", "k"]);
+    d.ok(&["keygen", "-o", "m"]);
+    d.ok(&["seal", "--to", "k.pub", "-i", "a", "-o", "unsigned"]);
+    d.ok(&["seal", "--to", "k.pub", "--sign-with", "s.sigkey", "-i", "a", "-o", "mine"]);
+    d.ok(&["rekey", "--key", "k.key", "--to", "m.pub", "-i", "mine", "-o", "moved"]);
+    for (key, file, unsigned, moved) in
+        [("k.key", "unsigned", true, false), ("k.key", "mine", false, false), ("m.key", "moved", false, true)]
+    {
+        let o = d.run(&["open", "--key", key, "-i", file, "-o", &format!("{file}.out")]);
+        let err = String::from_utf8(o.stderr).unwrap();
+        assert!(o.status.success() && d.read(&format!("{file}.out")) == "x", "{file}: {err}");
+        assert_eq!(err.contains("Not signed"), unsigned, "{file}: {err}");
+        assert_eq!(err.contains("did not encrypt this file for your key"), moved, "{file}: {err}");
+    }
+}
+
+/// Her katman tek başına uygulanır ve yalnızca kendi seçeneğiyle açılır: dosyadan ve borudan,
+/// tek dosyada ve klasörde.
+#[test]
+fn every_layer_works_alone() {
+    let d = Dir::new("layers");
+    d.write("a", "katmanli");
+    std::fs::create_dir(d.path("in")).unwrap();
+    d.write("in/a", "klasorde");
+    for layer in ["--polymorphic", "--entropy-poison", "--quantum-canary"] {
+        d.ok(&["encrypt", layer, "-i", "a", "-o", "e"]);
+        d.fails(&["decrypt", "-i", "e", "-o", "yok"], "");
+        assert!(!exists(d.path("yok")), "{layer}");
+        d.ok(&["decrypt", layer, "-i", "e", "-o", &layer[2..]]);
+        assert_eq!(d.read(&layer[2..]), "katmanli");
+        let piped = d.run(&["decrypt", layer, "-i", "e", "-o", "-"]);
+        assert!(piped.status.success() && piped.stdout == b"katmanli", "{layer}");
+    }
+    d.ok(&["encrypt", "--polymorphic", "-i", "in", "-o", "e"]);
+    d.fails(&["decrypt", "--polymorphic", "-i", "e", "-o", "-"], "holds a folder");
+    d.ok(&["decrypt", "--polymorphic", "-i", "e", "-o", "out"]);
+    assert_eq!(d.read("out/a"), "klasorde");
+}
+
+/// Süresi dolmamış dead-man zarfı bayraksız açılır; süresi dolanı yalnızca acil durum anahtarı açar.
+#[test]
+fn deadman_files_open_until_they_expire() {
+    let d = Dir::new("deadman");
+    d.write("a", "zarfli");
+    let seal = |until: &str| d.ok(&["encrypt", "--not-after-unix", until, "--emergency-key", "Acil-91!Lamba.Deniz", "-i", "a", "-o", "e"]);
+    seal("99999999999");
+    d.ok(&["decrypt", "-i", "e", "-o", "b"]);
+    assert_eq!(d.read("b"), "zarfli");
+    seal("1");
+    d.fails(&["decrypt", "-i", "e", "-o", "c"], "");
+    assert!(!exists(d.path("c")));
+    d.ok(&["decrypt", "--emergency-key", "Acil-91!Lamba.Deniz", "-i", "e", "-o", "c"]);
+    assert_eq!(d.read("c"), "zarfli");
+}
+
+/// `--honey`: yanlış parolada hata yerine sahte içerik; doğru parolada gerçek içerik. Seçenek yoksa hata.
+#[test]
+fn honey_answers_a_wrong_password() {
+    let d = Dir::new("honey");
+    d.write("a", "gercek");
+    d.ok(&["encrypt", "-i", "a", "-o", "e"]);
+    let wrong = |args: &[&str]| d.cmd(args).env("KAOTIK_PASSWORD", format!("{PW}-yanlis")).output().unwrap();
+    assert!(!wrong(&["decrypt", "-i", "e", "-o", "-"]).status.success());
+    let decoy = wrong(&["decrypt", "--honey", "-i", "e", "-o", "-"]);
+    assert!(decoy.status.success() && decoy.stdout.len() > 100);
+    assert!(wrong(&["decrypt", "--honey", "-i", "e", "-o", "b"]).status.success());
+    assert_eq!(std::fs::read(d.path("b")).unwrap(), decoy.stdout, "the same password always gets the same answer");
+    d.ok(&["decrypt", "--honey", "-i", "e", "-o", "c"]);
+    assert_eq!(d.read("c"), "gercek");
+}
+
+/// Seçilen kip ve KDF gücü gerçekten uygulanır: `--strong-kdf` sessizce olağan ayara düşemez.
+#[test]
+fn the_chosen_mode_and_kdf_are_used() {
+    let d = Dir::new("mode-used");
+    d.write("a", "x");
+    d.ok(&["encrypt", "--mode", "AES", "-i", "a", "-o", "e"]);
+    assert!(std::fs::read(d.path("e")).unwrap().starts_with(b"KAOS\x08\0\x03"), "AES v8");
+    d.ok(&["decrypt", "--mode", "aes", "-i", "e", "-o", "b"]);
+    assert_eq!(d.read("b"), "x");
+    d.ok(&["encrypt", "--strong-kdf", "-i", "a", "-o", "strong"]);
+    d.fails(&["decrypt", "-i", "strong", "-o", "c"], "Decryption failed");
+    d.ok(&["decrypt", "--strong-kdf", "-i", "strong", "-o", "c"]);
+    assert_eq!(d.read("c"), "x");
+}
+
+/// `fingerprint` iki açık anahtar türünü de tanır; `card` yalnızca tohumsuz (v1) anahtarda uyarır.
+#[test]
+fn fingerprints_and_card_notes_fit_the_key() {
+    let d = Dir::new("fingerprint");
+    let fixture = |f: &str| format!("{}/tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR"));
+    for (f, want) in [("test.sigpub", "29D4-60C9-DC5A-6C27"), ("test.pub", "E642-F025-F841-BC9C")] {
+        let o = d.run(&["fingerprint", &fixture(f)]);
+        let all = [o.stdout, o.stderr].concat();
+        assert!(o.status.success() && String::from_utf8_lossy(&all).contains(want), "{f}");
+    }
+    for (f, old) in [("test.key", true), ("test4.key", false)] {
+        let o = d.run(&["card", "--key", &fixture(f), "-o", &format!("{f}.pub")]);
+        assert!(o.status.success(), "{f}");
+        assert_eq!(String::from_utf8_lossy(&o.stderr).contains("old (v1) key"), old, "{f}");
+    }
+}

@@ -1580,6 +1580,9 @@ fn write_atomic<T>(out: &str, f: impl FnOnce(&mut io::BufWriter<File>) -> kaotik
     Ok(r)
 }
 
+/// `--mutating` durum dosyasının yeri: çalışma dizini.
+const STATE_DIR: &str = "";
+
 /// Kyber-768 şifreleme; gizli anahtar yalnızca **yeni** bir dosyaya yazılır (var olan anahtarın
 /// üzerine yazmak, onunla şifrelenmiş eski dosyaları açılamaz yapardı).
 fn encrypt_kyber_new_key<R: Read, W: Write>(reader: R, writer: W, password: &str, path: &str) -> kaotik::Result<()> {
@@ -1587,11 +1590,6 @@ fn encrypt_kyber_new_key<R: Read, W: Write>(reader: R, writer: W, password: &str
     let mut key = Zeroizing::new(Vec::new());
     encrypt_kyber(reader, writer, password, &mut *key)?;
     Ok(write_new_private(path, &key)?)
-}
-
-/// `--mutating` durum dosyasının yeri: çalışma dizini.
-fn state_dir() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn make_repair(input: &str, pct: u8, output: Option<String>) -> kaotik::Result<()> {
@@ -1710,8 +1708,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let pwd = get_password(PASSWORD_ENV, password)?;
             // Güç kontrolü ham parola üzerinde: bağlam soneki (|CTX:...) gücü yapay olarak şişirir.
             kaotik::validate_password(&pwd)?;
-            let state_dir = state_dir();
-            let seed = if mutating { cli_ext::read_mutation_seed(&state_dir) } else { None };
+            let seed = if mutating { cli_ext::read_mutation_seed(STATE_DIR.as_ref()) } else { None };
             let pwd = cli_ext::derive_context_password(&pwd, gps.as_deref(), time_slot.as_deref(), seed.as_ref());
             let encrypt = |w: &mut dyn Write| encrypt_mode(&mode, (strong_kdf, opts), key_out.as_deref(), &pwd, reader, w);
 
@@ -1743,7 +1740,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
                 mutating.then(|| cli_ext::file_hash(&blob[..])).transpose()?
             };
             if let Some(h) = hash {
-                cli_ext::record_mutation(&state_dir, &h)?;
+                cli_ext::record_mutation(STATE_DIR.as_ref(), &h)?;
             }
             Ok(())
         }
@@ -1774,7 +1771,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             }
             let seed = if mutating {
                 let hash = if input == "-" { cli_ext::file_hash(&blob[..])? } else { cli_ext::file_hash(File::open(&input)?)? };
-                cli_ext::mutation_seed_for(&state_dir(), &hash)
+                cli_ext::mutation_seed_for(STATE_DIR.as_ref(), &hash)
             } else {
                 None
             };

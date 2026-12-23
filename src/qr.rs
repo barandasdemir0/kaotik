@@ -366,6 +366,9 @@ mod tests {
             let best = (0..8).min_by_key(|&m| want[m as usize]).unwrap();
             assert!(Qr::encode(&data).unwrap().modules == with(best).modules, "v{}", v + 1);
         }
+        // Koyu oranı %50'den uzak kareler: tümü koyu, tümü açık, dörtte üçü koyu sütunlar.
+        let draw = |f: fn(usize) -> bool| Qr { size: 21, modules: (0..441).map(|i| f(i % 21)).collect(), function: vec![] };
+        assert_eq!([|_| true, |_| false, |x| x % 4 != 3].map(|f| draw(f).penalty()), [2098, 2098, 1049]);
     }
 
     /// Terminal çizimi geri okununca kare aynen, çevresinde 4 modül açık kenarla çıkar.
