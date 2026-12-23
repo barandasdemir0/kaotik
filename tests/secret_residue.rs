@@ -95,6 +95,25 @@ fn the_scanner_sees_an_unwiped_block() {
 
 const N: usize = 200_000;
 
+/// İş parçacığı kanalı ve katman listesi yığında kurulup öbeğe taşınır: dolgu boşlukları çağıranın
+/// yığın artığını (okuduğu düz metni) taşımamalı.
+#[test]
+fn moved_structs_do_not_carry_stack_leftovers() {
+    #[inline(never)]
+    fn dirty() {
+        std::hint::black_box(&mut [*MARK; 4096]);
+    }
+    let _t = turn();
+    let mut data = vec![0; 100_000];
+    no_residue("layers", &[MARK], || {
+        dirty();
+        kaotik::chaotic::apply_chaotic_xor_layers(&mut data, b"secret", b"salt").unwrap();
+        dirty();
+        kaotik::chaotic::reverse_chaotic_xor_layers(&mut data, b"secret", b"salt").unwrap();
+    });
+    assert!(data.iter().all(|b| *b == 0));
+}
+
 #[test]
 fn password_files_leave_nothing() {
     let _t = turn();

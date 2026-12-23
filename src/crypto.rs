@@ -137,19 +137,22 @@ pub fn secure_zero(buf: &mut [u8]) {
 /// [`clean_stack`]'in sıfırladığı derinlik: ölçülen en derin artığın (~21 KiB) üç katı.
 const STACK_WIPE: usize = 64 * 1024;
 
-/// `f`'yi çalıştırır, sonra kullandığı yığın bölgesini sıfırlar. Bir anahtar değer olarak
+/// `f`'yi çalıştırır; kullandığı yığın bölgesini önce ve sonra sıfırlar. Bir anahtar değer olarak
 /// döndürüldükçe ya da yazmaçlar taştıkça derleyici yığında kopyalar bırakır; `Zeroizing` yalnızca
 /// son sahibini siler, bu kopyaları göremez (libsodium'daki karşılığı `sodium_stackzero`).
+/// Önceden silinmesi öbek içindir: yığında kurulup öbeğe taşınan bir yapı (std kanalı, `Vec` öğesi)
+/// dolgu boşluklarında çağıranın artığını da taşır ve onu orada kimse silmez.
 pub(crate) fn clean_stack<T>(f: impl FnOnce() -> T) -> T {
     #[inline(never)]
     fn run<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
-    /// `run`'ın çerçevesinin yerine oturur.
+    /// `run` ile aynı yerden çağrılır: çerçeveleri üst üste oturur.
     #[inline(never)]
     fn wipe() {
         std::hint::black_box(&mut [0u8; STACK_WIPE]);
     }
+    wipe();
     let r = run(f);
     wipe();
     r

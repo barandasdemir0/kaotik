@@ -724,6 +724,10 @@ pub fn apply_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> 
 
 /// `parallel = false`: tek iş parçacığında (dışarıda zaten parça başına paralellik varken).
 pub(crate) fn apply_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
+    clean_stack(|| apply_all(data, secret, salt, parallel))
+}
+
+fn apply_all(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
     let mut cur = produce_layer(secret, salt, 1, n, None, true, parallel)?;
@@ -814,8 +818,7 @@ pub(crate) fn apply_layers_group<const K: usize>(datas: [&mut [u8]; K], secret: 
     Ok(())
 }
 
-/// Bir katmanı geri alır. Son geri alınan katman düz metni verir: yığın artığı burada silinir, yoksa
-/// sonraki kaydın iş parçacığı kanalı onu (yapı dolgusu olarak) öbeğe taşır.
+/// Bir katmanı geri alır. Son geri alınan katman düz metni verir: yığın artığı burada silinir.
 fn reverse_layer(data: &mut [u8], l: &mut Layer, salt: &[u8], parallel: bool) -> Result<()> {
     clean_stack(|| {
         let inv = Zeroizing::new(inv_sbox(&l.sbox));
@@ -865,11 +868,11 @@ pub(crate) fn reverse_layers_group<const K: usize>(
 const REVERSE_FY_BUDGET: usize = 512 * 1024 * 1024;
 
 pub fn reverse_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
-    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, true)
+    reverse_layers(data, secret, salt, true)
 }
 
 pub(crate) fn reverse_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
-    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, parallel)
+    clean_stack(|| reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, parallel))
 }
 
 fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usize, parallel: bool) -> Result<()> {
