@@ -27,6 +27,8 @@ fn have(tool: &str) -> bool {
 
 fn start() -> Option<Tpm> {
     if !have("swtpm") || !have("tpm2_createprimary") {
+        // CI'de (KAOTIK_REQUIRE_TPM=1) kurulum bozulursa test sessizce geçmesin.
+        assert!(std::env::var("KAOTIK_REQUIRE_TPM").as_deref() != Ok("1"), "swtpm / tpm2-tools yok");
         eprintln!("swtpm / tpm2-tools yok: TPM testi atlandı");
         return None;
     }

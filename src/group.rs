@@ -127,8 +127,9 @@ impl GroupReceiver {
         if d.len() < 5 || d[0] != VERSION {
             return Err(bad());
         }
+        // 32 bit hedeflerde (wasm32) toplam taşmasın: uzunluk girdinin kendisinden büyük olamaz.
         let gl = u32::from_be_bytes(d[1..5].try_into().expect("4")) as usize;
-        if d.len() != 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN {
+        if gl > d.len() || d.len() != 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN {
             return Err(bad());
         }
         let mut p = 5;
@@ -167,6 +168,9 @@ impl GroupReceiver {
             return Err(err());
         }
         let gl = u32::from_be_bytes(raw[1..5].try_into().expect("4")) as usize;
+        if gl > raw.len() {
+            return Err(err());
+        }
         let base = 5 + gl + CHAIN_ID_LEN + 4 + 32 + SIGN_PUBLIC_LEN;
         if raw.len() < base || !(raw.len() - base).is_multiple_of(36) || (raw.len() - base) / 36 > MAX_CACHED {
             return Err(err());

@@ -5,6 +5,8 @@
 //! 2. **İşletim sistemi anahtar zinciri** (`--features keyring`): macOS/iOS Keychain,
 //!    Windows Credential Manager, Linux kernel keyutils. Anahtar diskte düz durmaz;
 //!    donanım destekli depolama (Secure Enclave / TPM) işletim sistemi tarafından kullanılır.
+//!    **Linux keyutils bellektedir: yeniden başlatmada silinir.** Orada cihaz anahtarının
+//!    parolalı yedeği (`lock`) şarttır.
 //!
 //! Öneri: rastgele bir "cihaz anahtarı" üret (`hybrid::generate_key`), onu işletim sistemi
 //! anahtar zincirine koy; uygulama verilerini (ratchet oturumları, kimlik anahtarları) bu
@@ -162,22 +164,47 @@ pub mod os {
             .map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
+    /// Kayıt var mı? Yalnızca "kayıt yok" yanıtı `false` verir; erişim hatası hata olarak döner
+    /// (eski kaydın üstüne yazılmasın diye).
+    pub fn exists(service: &str, account: &str) -> Result<bool> {
+        match entry(service, account)?.get_secret() {
+            Ok(mut s) => {
+                zeroize::Zeroize::zeroize(&mut s);
+                Ok(true)
+            }
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(Error::Crypto(format!("keyring: {e}"))),
+        }
+    }
+
     pub fn delete(service: &str, account: &str) -> Result<()> {
         entry(service, account)?.delete_credential().map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
-    /// Kayıtlı cihaz anahtarını döndürür; yoksa yenisini üretip saklar.
+    /// Kayıtlı cihaz anahtarını döndürür; **yalnızca kayıt yoksa** yenisini üretip saklar. Başka
+    /// her hata (anahtar zincirine erişilemiyor, kilitli) ya da yanlış uzunluk hata olarak döner:
+    /// eski anahtarın üstüne yazmak onunla mühürlü bütün verileri kaybettirirdi.
     pub fn device_key(service: &str, account: &str) -> Result<Zeroizing<[u8; 32]>> {
-        if let Ok(k) = load(service, account) {
-            if k.len() == 32 {
-                let mut out = Zeroizing::new([0u8; 32]);
-                out.copy_from_slice(&k);
-                return Ok(out);
+        let e = entry(service, account)?;
+        let to_key = |k: &[u8]| -> Result<Zeroizing<[u8; 32]>> {
+            let mut out = Zeroizing::new([0u8; 32]);
+            if k.len() != 32 {
+                return Err(Error::Crypto("keyring: the stored device key has the wrong length".into()));
             }
+            out.copy_from_slice(k);
+            Ok(out)
+        };
+        match e.get_secret() {
+            Ok(k) => to_key(&Zeroizing::new(k)),
+            Err(keyring::Error::NoEntry) => {
+                let k = crate::hybrid::generate_key()?;
+                e.set_secret(&k[..]).map_err(|e| Error::Crypto(format!("keyring: {e}")))?;
+                // Geri okuyup karşılaştır: aynı anda üreten başka bir süreç kazandıysa onunkini kullan.
+                let back = to_key(&load(service, account)?)?;
+                Ok(back)
+            }
+            Err(err) => Err(Error::Crypto(format!("keyring: {err}"))),
         }
-        let k = crate::hybrid::generate_key()?;
-        store(service, account, &k[..])?;
-        Ok(k)
     }
 }
 

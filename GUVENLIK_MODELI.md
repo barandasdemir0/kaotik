@@ -65,8 +65,12 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
   yayınlanır. Oturum açılışında `kem_encapsulate` ile ortak sır → `derive_subkey` ile yön bazlı anahtarlar
   → her mesaj `seal(key, msg, aad = sohbet_id||gönderen||sıra_no)`. Kimlik doğrulama için `sign/verify`.
   Daha iyisi: `ratchet::Session` — her mesaj ayrı anahtar, her turda yeni KEM anahtarı.
-  Oturum durumu `export(cihaz_anahtarı)` ile şifreli saklanır; cihaz anahtarı `keystore::os::device_key`.
+  Oturum durumu `export(cihaz_anahtarı)` ile şifreli saklanır; cihaz anahtarı `keystore::os::device_key`
+  (Linux keyutils yeniden başlatmada silinir: cihaz anahtarının `keystore::lock` ile parolalı yedeğini alın).
   Kullanıcılar birbirinin kimlik anahtarını bir kez yüz yüze/QR ile doğrulamalıdır (MITM'e karşı tek gerçek önlem).
+  Başlatan taraf sunucudan gelen ön anahtar paketinin sahibini (`PrekeyBundle::identity`, C'de
+  `kaotik_prekey_bundle_identity`, JS'de `prekeyBundleIdentity`) rehberle karşılaştırmalıdır:
+  `initiate` yalnızca paketin kendi içindeki kimlikle imzalandığını denetler.
   Not: KEM tabanlı (şifreli) başlık her mesajda ~3,2 KiB ek yük getirir (kuantum güvenliğinin bedeli).
 - **Grup sohbeti:** Her üye `group::GroupSender` oluşturur, `distribution()` çıktısını her üyeye birebir
   `ratchet::Session` ile gönderir; mesajlar bir kez şifrelenip herkese yayınlanır. Üye çıkınca herkes yeni
@@ -95,7 +99,7 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 - [x] 16. `vendor_hashes.txt` taşınabilir biçimde yeniden üretildi; CI'da `scripts/vendor_hashes.sh --check`.
 - [x] 17. Masaüstü arayüzü (Tauri) kaldırıldı: proje kriptografi çekirdeğine odaklanır; saldırı yüzeyi küçüldü.
 - [x] 18. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
-- [x] 19. Üç matematik ailesi (seal v5: + HQC-256), etiketsiz biçimler (v12, seal v4/v5).
+- [x] 19. Üç matematik ailesi (seal v5/v7: + HQC-256), etiketsiz biçimler (v12, seal v4–v7).
 - [x] 20. ML-KEM / ML-DSA'nın biçimsel olarak doğrulanmış libcrux'a taşınması; çekirdek / çevre ayrımı.
 - [x] 21. Mutasyon testiyle test boşluklarının kapatılması (sürüyor; bkz. ROADMAP.md).
 - [ ] 22. Bağımsız güvenlik denetimi (henüz yapılmadı).
@@ -154,7 +158,7 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 | Katman | Ne kırılırsa kırılsın ayakta kalan |
 |---|---|
 | Kaotik v12 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası); dosya etiketsiz. |
-| `seal` | X25519 + ML-KEM-1024 + HQC-256 (v5): kuantum bilgisayar X25519'u kırsa ML-KEM ve HQC, kafes problemlerinde bir atılım olsa X25519 ve HQC korur. |
+| `seal` | X25519 + ML-KEM-1024 + HQC-256 (v5/v7): kuantum bilgisayar X25519'u kırsa ML-KEM ve HQC, kafes problemlerinde bir atılım olsa X25519 ve HQC korur. |
 | İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
 | Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
 | Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
@@ -226,14 +230,14 @@ gözlemlenen parolayı koruyamaz.
 Parola şartsa: kamerasız ve tek başına bir yerde yazın, klavyeyi kapatın (el hareketi), parolayı
 uzun ve rastgele seçin (`kaotik check-password`) ve onu bir YubiKey ile birleştirin.
 
-### Üç matematik ailesi (seal v5)
+### Üç matematik ailesi (seal v5/v7)
 
-Yeni anahtarların kartı (v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
+Yeni anahtarların kartı (v4; eski v2 anahtarlarınki v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
 **ML-KEM-1024** (modül kafesleri, FIPS 203) ve **HQC-256** (yarı-döngüsel hata düzelten kodlar,
 NIST seçimi, FIPS 207 olarak planlanıyor). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
 gelecekte kafes problemlerini çözen bir kuantum algoritması ya da yapay zekâ destekli bir
 kriptanaliz bulsa bile, birbirinden tamamen farklı **kod tabanlı** problemi de çözmesi gerekir.
-Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
+Maliyet: alıcı başına ~16 KB başlık ve açılışta birkaç ms.
 
 ### Bağlı dosyalar (seal v6/v7)
 
@@ -264,7 +268,8 @@ Testler: ki-kare (bayt dağılımı), Elligator temsilcilerinin ve Kemeleon kodl
 ve 22 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
 Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantısı, dosyanın ne zaman ve
 nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
-anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
+anahtarla deneme bir Argon2 ya da en çok 1024 kapsül çözme denemesi kadar sürer, başka bir şey
+sızdırmaz.
 
 ### Kimlik: ana anahtar ve onaylı kartlar
 Şifreleme kartları kısa ömürlü olabilir; kimlik, çevrimdışı tutulan üçlü imza anahtarıdır (Ed25519 +
@@ -313,6 +318,17 @@ CI'da yakalamaktır.
 - Eski (v2) anahtarlar eski seal biçimlerini (v1–v5) açmaya devam eder: bu anahtarlara kötü niyetli
   bir gönderen hâlâ bağsız dosya yazıp alıcılara farklı içerik gösterebilir. Korunmak için yeni anahtar
   üretin (`keygen`, v3) ve yeni kartı dağıtın; eski sürümler v4 karta şifreleyemez.
+- Etiketli en eski biçimlerde (kaotik v2/v3/v5, AES v2/v3) başlık doğrulanmaz: parolayı bilmeyen
+  biri sürüm ya da biçim baytını değiştirirse dosya hata vermeden yanlış içerikle (dolgusu
+  kaldırılmadan, kısaltılmış ya da kaotik katmanı çözülmeden) açılabilir. Okuyucu yalnızca bu
+  biçimlerin gerçekten yazılmış sürüm numaralarını kabul eder; tam çözüm yoktur. Bu dosyaları
+  `migrate` ile v12'ye taşıyın ve taşımadan önce açılan içeriğin doğru olduğuna bakın.
+- Ratchet ve grup oturumlarının dışa aktarılmış durumu hangi kişiye ait olduğunu taşımaz ve eski
+  bir durumun geri yüklenmesi fark edilmez: depoya yazabilen biri iki kaydın yerini değiştirebilir
+  ya da eski kaydı geri koyabilir (alıcı tarafta eski mesaj yeniden açılır). Kayıtları kişiye
+  bağlı anahtarlarla ayrı ayrı saklayın ve depoyu yazmaya karşı koruyun.
+- Kaotik katmanın karıştırma ve S-kutusu kurulumu anahtara bağlı bellek erişimi yapar (S-kutusunun
+  kendisi sabit zamanlıdır); bu yalnızca en iç, standart dışı katmanı ilgilendirir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.

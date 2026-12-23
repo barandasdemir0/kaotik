@@ -77,13 +77,14 @@ kaotik open -i dosya.kpq -o dosya --key ben.key # YubiKey'e dokunmanız istenebi
 YubiKey'in içindeki anahtar dışarı hiç çıkmaz; `ben.key` çalınsa bile cihaz olmadan açılamaz.
 YubiKey kaybolursa açılamaz: önce `kaotik split` ile paylar halinde yedek alın.
 
-**Üç matematik ailesi:** yeni anahtarların kartı (v3) X25519 + ML-KEM-1024 + HQC-256 taşır;
-bu karta `seal` otomatik olarak v5 yazar. Eski (v2) bir anahtarınız varsa aynı tohumdan v3 kart
-üretip paylaşın: `kaotik card --key ben.key -o ben.pub`. Alıcılardan biri eski kartlıysa dosya v4
-(iki aile) olur. `kaotik info ben.pub` kartın kaç aile taşıdığını gösterir.
+**Üç matematik ailesi:** yeni anahtarların kartı (v4; v2 anahtarlarınki v3) X25519 + ML-KEM-1024 +
+HQC-256 taşır; `seal` bu kartlara üç aileli dosya yazar (v4 karta v7, v3 karta v5). Eski (v2) bir
+anahtarınız varsa aynı tohumdan v3 kart üretip paylaşın: `kaotik card --key ben.key -o ben.pub`.
+Alıcılardan birinin kartı HQC'siz (v1/v2) ise dosya iki aileli olur (v4, bağlıysa v6).
+`kaotik info ben.pub` kartın kaç aile taşıdığını gösterir.
 
 **Bağlı dosyalar:** `keygen`'in yeni anahtarı (v3) kart v4 verir. Alıcılardan biri v4 kartlıysa
-`seal` dosyanın sonuna dosya anahtarının özetini ekler (v6/v7): çok alıcılı dosyada gönderen
+`seal` başlığın sonuna dosya anahtarının özetini ekler (v6/v7): çok alıcılı dosyada gönderen
 alıcılara farklı içerik gösteremez, eşikli dosyada sahte pay kabul edilmez. v3 anahtar yalnızca
 bu bağlı dosyaları açar; eski sürümler v4 karta şifreleyemez. Eski (v2) anahtarlar her şeyi
 açmaya devam eder, ama bu korumayı almak için yeni anahtar üretip yeni kartı dağıtın.
@@ -164,8 +165,9 @@ Yeni şifrelemede parola şu koşulları sağlamalıdır:
    dizileri, tekrarlar ve leetspeak (`P@ssw0rd`) düşük puan alır. Büyük harf / rakam / özel
    karakter zorunlu değildir; uzunluk ve rastgelelik önemlidir.
 
-`kaotik check-password` gücü gösterir. Birkaç rastgele sözcükten oluşan uzun bir parola en iyisidir
-(ör. `mavi-kedi-yagmur-kalem-orman` ~133 bit). Çözerken kural uygulanmaz: eski dosyalar açılır.
+`kaotik check-password` gücü gösterir. Rastgele seçilmiş 6 ya da daha çok sözcük en iyisidir (her
+sözcük ~11–13 bit sayılır: 6 sözcük ~66 bit). Yaygın sözcüklerden kurulan `mavi-kedi-yagmur-kalem-orman`
+ancak sınırdadır (~64 bit); kişisel bilgiler (ad, tarih, telefon) neredeyse hiç güç katmaz. Çözerken kural uygulanmaz: eski dosyalar açılır.
 
 Parolayı komut satırında görünür vermek yerine ortam değişkeni kullanın:
 
@@ -206,14 +208,15 @@ siler; ama değişken onu başlatan kabukta kalır. İkisi birlikte verilirse pr
 1. `--password-file <dosya>` verin (önerilen) veya
 2. `KAOTIK_PASSWORD` ortam değişkeni atayın.
 
-### Hata: Not a ... format file
+### Hata: Invalid magic / Not a Kaotik format file
 
 Çözüm:
 
 1. Doğru modu seçtiğinizi kontrol edin.
-2. Dosya başlığını `verify` ile doğrulayın.
+2. Dosya başlığını `verify` ile doğrulayın (yalnızca etiketli dosyalarda; etiketsiz v12 / seal v4–v7
+   dosyalar rastgele bayttan ayırt edilemez, onları ancak doğru parola ya da anahtar açar).
 
-### Hata: Kyber requires --key-file / --key-out
+### Hata: Kyber requires --key-out / Kyber requires --key-file
 
 Çözüm:
 
@@ -421,9 +424,11 @@ dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
 ```bash
 kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
 ```
-v3–v7 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
-bellekte (diske düz metin yazmadan) v4–v7'ye çevrilir. Yeni alıcılardan biri v4 kartlıysa v4/v5 dosya
-bağlı biçime (v6/v7) geçer.
+v3–v7 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); gönderen imzası korunur, ama
+açan taraf dosyanın imzalayan dışında birince yeniden şifrelendiği uyarısını görür (imza eski alıcı
+listesine bağlıdır). v1/v2 dosyalar bellekte (diske düz metin yazmadan) v4–v7'ye çevrilir. Yeni
+alıcılardan biri v4 kartlıysa v4/v5 dosya bağlı biçime (v6/v7) geçer. Eşikli dosyalar tek alıcıyla
+yeniden anahtarlanamaz: yeterli anahtarla açıp yeniden `seal` edin.
 
 ### Klasör şifreleme
 ```bash
@@ -454,7 +459,8 @@ kaotik keygen -o ali --tpm --protect --tpm-pcr 7               # + Secure Boot d
 kaotik paper-backup --key ali.key # TPM bozulur/sıfırlanırsa tek kurtuluş: kâğıt yedek
 ```
 Anahtar dosyası kopyalansa bile başka makinede açılamaz. `--protect` ile açarken PIN de gerekir
-(`--password-file` ya da `KAOTIK_PASSWORD`): PIN Argon2id'den geçer, yanlış denemeleri TPM sayar ve
+(`--password-file` ya da `KAOTIK_PASSWORD`; parola kuralları PIN için de geçerlidir: en az 16
+karakter, ~64 bit): PIN Argon2id'den geçer, yanlış denemeleri TPM sayar ve
 belli sayıdan sonra kilitlenir; bilgisayarı çalan da anahtarı açamaz. `--tpm-pcr` anahtarı seçilen
 PCR'lerin şimdiki değerlerine bağlar: önyükleme zinciri (BIOS, önyükleyici, Secure Boot ayarı)
 değişince anahtar açılmaz ve kâğıt yedekten geri yüklenir. `kaotik info ali.key` hangisinin
@@ -463,19 +469,19 @@ anahtarlarını içeride tutar (X25519/ML-KEM'i değil); macOS'ta `--keyring` (A
 
 ### Bilgi ve öz test
 ```bash
-kaotik info dosya.kpq     # biçim, sürüm, alıcı sayısı — hiçbir şey çözmeden
+kaotik info dosya.kpq     # etiketli dosyada biçim ve sürüm; etiketsizde yalnızca "tanınabilir etiket yok"
 kaotik selftest           # bilinen-cevap testleri (zaten her açılışta otomatik çalışır)
 ```
 
 ## 12. Etiketsiz biçimler, eşikli açma, onarım, zaman kilidi
 
 ### Dosyalar artık hiçbir etiket taşımıyor
-Yeni parolalı dosyalar (`encrypt`, kaotik v12) ve anahtarlı dosyalar (`seal`, v4 ve v5) **ilk bayttan son
+Yeni parolalı dosyalar (`encrypt`, kaotik v12) ve anahtarlı dosyalar (`seal`, v4–v7) **ilk bayttan son
 bayta kadar rastgele veriden ayırt edilemez**: sihirli sözcük, sürüm, alıcı sayısı, uzunluk alanı
 yoktur. Sürüm yalnızca şifrenin içine (anahtar türetme etiketleri ve doğrulanan ek veri) bağlıdır.
 - Anahtarlı dosyada geçici X25519 anahtarı **Elligator 2** ile, ML-KEM-1024 şifreli metni
   **Kemeleon** kodlamasıyla rastgele görünen baytlara çevrilir (ikisi de geri çevrilip standart
-  çözme yapılır). v5'teki HQC-256 şifreli metni zaten rastgele görünür; dolgu bitleri de rastgele
+  çözme yapılır). v5 ve v7'deki HQC-256 şifreli metni zaten rastgele görünür; dolgu bitleri de rastgele
   doldurulur.
 - Görünen tek şey **boyuttur** (PADMÉ ile yuvarlanmış). `.kao` / `.kpq` uzantısı da bir ipucudur:
   istediğiniz adı verebilirsiniz, açarken uzantıya bakılmaz.
@@ -501,18 +507,28 @@ kaotik repair-check -i arsiv.kpq                                   # kaç parça
 kaotik repair-fix -i arsiv.kpq -o arsiv-onarilmis.kpq
 ```
 Reed–Solomon (GF(2⁸), Cauchy) parçaları dosyaya serpiştirilir: art arda bozulan bir bölge de
-onarılır. `--percent 5` yaklaşık %5 ek yer tutar ve dosyanın en fazla ~%5'i kadar bozulmayı
-düzeltir. Onarılan dosyanın tamamı SHA-256 ile doğrulanır. Not: `.krep` dosyası **etiketlidir**
-(şifreli verinin sağlamasını taşır, içeriği değil); gizlilik gerekiyorsa onu ayrı bir yerde tutun.
+onarılır. `--percent 5` büyük dosyalarda yaklaşık %5 ek yer tutar (küçük dosyalarda en az bir
+eşlik parçası ve iki başlık kopyası olduğundan oran çok daha yüksektir: 10 KB'ta ~%44) ve dosyanın
+en fazla ~%5'i kadar bozulmayı düzeltir. Onarılan dosyanın tamamı `.krep`'teki SHA-256 ile
+doğrulanır. `repair-check` dosya bozuksa sıfırdan farklı kodla çıkar. Yerinde onarımda (`-o`
+verilmezse) özgün dosya `<dosya>.damaged` olarak saklanır.
+
+Notlar: `.krep` dosyası **etiketlidir** ve kimliği doğrulanmaz: şifreli verinin sağlamasını taşır,
+içeriği değil; onu değiştirebilen biri sağlam dosyayı `repair-fix` ile bozdurabilir (bu yüzden
+yerinde onarım özgünü saklar). Onarım verisi oluşturulurken bütün eşlik bellekte tutulur
+(yüzde × dosya boyu; 10 GB dosyada %5 ≈ 500 MB). Onarım verisi dosyanın doğrusal birleşimidir: yalnızca şifreli
+dosyalar için kullanın (düz gizli anahtar ve paylar için reddedilir). Gizlilik gerekiyorsa
+`.krep`'i ayrı bir yerde tutun.
 
 ### Zaman kilidi
 ```bash
 kaotik timelock-lock -i mektup.txt -o mektup.ktl --duration 24h
-kaotik timelock-open -i mektup.ktl -o mektup.txt     # kesilirse aynı komut kaldığı yerden sürer
+kaotik timelock-open -i mektup.ktl -o mektup.txt     # kesilirse aynı komut kaldığı yerden sürer (en çok son 30 s yitirilir)
 ```
 Dosya, sırayla yapılması gereken T kare alma işleminden sonra açılır (RSW bulmacası). Paralel
-çalıştırmak hızlandırmaz. Süre **bu bilgisayarın** hızıyla ölçülür; daha hızlı bir işlemci birkaç
-kat, özel VDF donanımı (ASIC) 50–100 kata kadar daha erken açabilir. Bu bir "en az bu kadar hesap"
+çalıştırmak hızlandırmaz. Süre kaotik'in **bu bilgisayardaki** hızıyla ölçülür: aynı işlemcide
+eniyilenmiş büyük sayı yazılımı (GMP, OpenSSL) ~2–3 kat, daha hızlı bir işlemci birkaç kat daha,
+özel VDF donanımı (ASIC) çok daha erken açabilir. Bu bir "en az bu kadar hesap"
 garantisidir, saat değildir. Kilitleyen kişi anahtarı bildiği için dosyayı anında açabilecek bir kopyayı kendisi
 tutmamalıdır. `.ktl` dosyası etiketlidir (açmak için N ve T gerekir).
 Bulmaca 2048 bitlik RSA'ya dayanır: kuantum bilgisayara karşı koruma sağlamaz.
@@ -544,12 +560,12 @@ Kelimeler telefonda sesli okumak içindir; aynı BIP-39 listesi, 4 bitlik sağla
 ### Boyutu da gizlemek: `--size-class`
 ```bash
 kaotik encrypt -i not.txt -o not.kao --size-class pow2     # 64 KiB, 128 KiB, 256 KiB, …
-kaotik seal -i rapor.pdf -o r.kpq --to ali.pub --size-class 16M   # her dosya tam 16 MiB (sığmazsa hata)
+kaotik seal -i rapor.pdf -o r.kpq --to ali.pub --size-class 16M   # her dosya 16 MiB + sabit ek yük (sığmazsa hata)
 ```
 Varsayılan PADMÉ boyutu ~%12 içinde yuvarlar. `pow2` daha kabadır: 70 KB'lık bir dosya ile 120 KB'lık
 bir dosya aynı görünür. Sabit boyut en güçlüsüdür: o sınıftaki her dosya aynı uzunluktadır. Bedeli
-disk alanıdır. `seal` dosyasında her alıcı ayrıca başlık ekler: v5'te (üç aile, v3 kartlar) alıcı
-başına 16 411 bayt, v4'te (iki aile) 1974 bayt. Alıcı sayısı farklı dosyalar farklı boyda olur;
+disk alanıdır. `seal` dosyasında her alıcı ayrıca başlık ekler: v5/v7'de (üç aile, v3/v4 kartlar) alıcı
+başına 16 411 bayt, v4/v6'da (iki aile) 1974 bayt; v6/v7'de dosya başına ayrıca 32 bayt (bağlama özeti). Alıcı sayısı farklı dosyalar farklı boyda olur;
 bunu da gizlemek istiyorsanız alıcı sayısını sabit tutun.
 
 ### Ana anahtar → günlük anahtarlar (onaylı kartlar)

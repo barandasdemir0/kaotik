@@ -65,7 +65,7 @@ fn main() {
     });
     assert_eq!(pt, data);
 
-    // Kaotik (8 kaotik katman + AES-GCM, bellekte)
+    // Kaotik v12 (8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM, akışlı)
     let kn = n.min(64 * 1024 * 1024);
     run(&format!("kaotik encrypt {} MiB", kn >> 20), kn, || {
         ct.clear();

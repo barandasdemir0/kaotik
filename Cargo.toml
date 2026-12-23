@@ -25,9 +25,15 @@ path = "tests/cli_tpm.rs"
 required-features = ["extras"]
 
 [[test]]
+name = "cli_tpm_policy"
+path = "tests/cli_tpm_policy.rs"
+required-features = ["extras"]
+
+[[test]]
 name = "cli_yubikey"
 path = "tests/cli_yubikey.rs"
 required-features = ["extras"]
+
 [[test]]
 name = "cli_pipe"
 path = "tests/cli_pipe.rs"

@@ -15,9 +15,10 @@ birden kırılırsa" senaryosu için ek derinliktir.
 
 ## Bir katman
 
-Her katman `k` (0–7) için:
+Her katman `k` (1–8; özette 32 bit küçük sonlu tamsayı) için:
 
-1. **Parametreler** (`derive_extended_params`): `SHA-256(k_kaos || k || tuz || önceki_katmanın_dizi_özeti)`
+1. **Parametreler** (`derive_extended_params`): `SHA-256(k_kaos || u32le(k) || tuz || önceki_katmanın_dizi_özeti)`
+   (ilk katmanda önceki özet yoktur, eklenmez)
    tabanından 12 adet 64 bitlik parametre. Her biri π'nin onaltılık basamaklarıyla (“kolumda bir şey
    yok” sabitleri) XOR'lanır; gizlilik sabitlerden değil, anahtardan gelir.
 2. **Dizi** (`ChaosGen`): altı tam sayı tabanlı durum geçişinin çapraz bağlanmış birleşimi:

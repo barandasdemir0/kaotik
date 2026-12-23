@@ -1,4 +1,4 @@
-//! CLI ek katmanları (chaff, stego, dead-man, polymorphic, entropy-poison, quantum-canary).
+//! CLI ek katmanları (chaff: CHFF1/2/3, stego, dead-man, polymorphic, entropy-poison, quantum-canary).
 //!
 //! **Güvenlik notu (v2 biçimleri):** v1 biçimleri dosyaya parolanın *hızlı* SHA-256 özetinden
 //! türetilmiş etiket/anahtar yazıyordu. Bu, dosyayı ele geçirenin parola tahminlerini Argon2id
@@ -120,12 +120,20 @@ pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
 /// (geçmiş tutulmadan önce yazılmış dosya) güncel durum tohumu kullanılır.
 pub fn mutation_seed_for<R: Read>(base_dir: &Path, ciphertext: R) -> Result<Option<[u8; 32]>, String> {
     let digest = sha256_reader(ciphertext)?;
-    let history = match read_state_file(&base_dir.join(MUTATION_HISTORY_FILE), MAX_HISTORY) {
-        Ok(h) => h,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    // Geçmiş kayıt kayıt akışla okunur: boyu sınırsız büyüyebilir, belleğe alınmaz.
+    let f = match open_state_read(&base_dir.join(MUTATION_HISTORY_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(read_mutation_seed(base_dir)),
         Err(e) => return Err(e.to_string()),
     };
-    for rec in history.as_chunks::<64>().0 {
+    let mut r = std::io::BufReader::new(f);
+    let mut rec = [0u8; 64];
+    loop {
+        match r.read_exact(&mut rec) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
         if rec[..32] == digest {
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&rec[32..]);
@@ -144,11 +152,24 @@ pub fn record_mutation<R: Read>(base_dir: &Path, ciphertext: R, seed: Option<&[u
     if let Some(s) = seed {
         rec[32..].copy_from_slice(s);
     }
-    let mut f = open_state_file(private_opts().create(true).append(true), &base_dir.join(MUTATION_HISTORY_FILE))?;
+    // Unix'te O_APPEND (eşzamanlı eklemeler birbirini ezmez). Windows'ta yalnızca-ekleme tutamacı
+    // `set_len` yapamaz: orada yazma kipinde açılıp sona gidilir.
+    let mut o = private_opts();
+    o.create(true);
+    if cfg!(windows) {
+        o.write(true);
+    } else {
+        o.append(true);
+    }
+    let mut f = open_state_file(&o, &base_dir.join(MUTATION_HISTORY_FILE))?;
     // Yarım kalmış bir önceki kayıt (disk doldu, süreç öldü) hizayı kaydırmasın: sıfırla tamamlanır.
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len % 64 != 0 {
         f.set_len(len.next_multiple_of(64)).map_err(|e| e.to_string())?;
+    }
+    if cfg!(windows) {
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
     }
     f.write_all(&rec).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     Ok(digest)
@@ -159,12 +180,9 @@ pub fn update_mutation_seed(base_dir: &Path, digest: &[u8; 32]) -> Result<(), St
     f.write_all(digest).map_err(|e| e.to_string())
 }
 
-/// Geçmiş dosyasının üst sınırı (1 M kayıt).
-const MAX_HISTORY: u64 = 64 << 20;
-
-/// Durum/geçmiş dosyasını okur: sembolik bağ izlenmez, FIFO beklenmez, yalnızca normal dosya ve en
-/// çok `max` bayt (çalışma dizinine bırakılmış `/dev/zero` bağı belleği tüketemesin).
-fn read_state_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+/// Durum/geçmiş dosyasını okumak için açar: sembolik bağ izlenmez, FIFO beklenmez, yalnızca normal
+/// dosya (çalışma dizinine bırakılmış `/dev/zero` bağı belleği tüketemesin).
+fn open_state_read(path: &Path) -> std::io::Result<fs::File> {
     let mut o = fs::OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
@@ -176,6 +194,12 @@ fn read_state_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other(format!("{} is not a regular file", path.display())));
     }
+    Ok(f)
+}
+
+/// Durum dosyasını en çok `max` bayt okur.
+fn read_state_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let f = open_state_read(path)?;
     let mut data = Vec::new();
     f.take(max + 1).read_to_end(&mut data)?;
     if data.len() as u64 > max {
@@ -489,7 +513,8 @@ fn permuted_positions(len: usize, password: &str) -> Vec<usize> {
     let mut seed = derive_seed(password, &salt);
     let mut p: Vec<usize> = (0..len).collect();
     for i in (1..len).rev() {
-        let j = (splitmix64(&mut seed) as usize) % (i + 1);
+        // Mod u64'te alınır: 32 ve 64 bit sistemler aynı permütasyonu üretir (64 bitte sonuç değişmez).
+        let j = (splitmix64(&mut seed) % (i as u64 + 1)) as usize;
         p.swap(i, j);
     }
     p
@@ -500,7 +525,8 @@ fn keyed_positions(len: usize, seed: u64) -> Vec<usize> {
     let mut seed = seed;
     let mut p: Vec<usize> = (0..len).collect();
     for i in (1..len).rev() {
-        let j = (splitmix64(&mut seed) as usize) % (i + 1);
+        // Mod u64'te alınır: 32 ve 64 bit sistemler aynı permütasyonu üretir (64 bitte sonuç değişmez).
+        let j = (splitmix64(&mut seed) % (i as u64 + 1)) as usize;
         p.swap(i, j);
     }
     p

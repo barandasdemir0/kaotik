@@ -76,6 +76,10 @@ jobs:
         if: ${{ !matrix.cross }}
         shell: bash
         run: dist/kaotik-*${{ matrix.exe }} selftest
+      - name: Old files still open (byte compatibility)
+        if: ${{ runner.os != 'Windows' && !matrix.cross }}
+        shell: bash
+        run: scripts/compat_check.sh "dist/kaotik-${REL}-${{ matrix.name }}"
       - uses: actions/upload-artifact@v6
         with:
           name: kaotik-${{ matrix.name }}

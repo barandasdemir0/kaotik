@@ -3,7 +3,8 @@
 //! Tasarım ilkesi: **iki bağımsız matematik problemine birden** dayanmak. Saldırganın
 //! hem eliptik eğriyi (X25519 / Ed25519) **hem de** kafes problemini (ML-KEM-1024 /
 //! ML-DSA-87, NIST FIPS 203/204, en yüksek güvenlik kategorisi 5) kırması gerekir.
-//! Biri ileride kırılsa bile diğeri korumaya devam eder.
+//! Biri ileride kırılsa bile diğeri korumaya devam eder. Dosya şifrelemede (seal v5/v7) üçüncü,
+//! kod tabanlı bir aile de eklenir: HQC-256.
 //!
 //! | İşlev | Algoritma |
 //! |-------|-----------|
@@ -161,7 +162,7 @@ pub struct HybridKemSecretKey {
     committed: bool,
 }
 
-/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3 kartlarda vardır;
+/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3/v4 kartlarda vardır;
 /// kimlik ve parmak izi ([`to_bytes`](Self::to_bytes)) onu kapsamaz.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridKemPublicKey {
@@ -202,7 +203,7 @@ impl HybridKemSecretKey {
         Ok(Self { x25519: *x, mlkem_seed: *s, hqc_seed: None, hqc_dk: Default::default(), committed: false })
     }
 
-    /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). İki bileşenin
+    /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). Üç bileşenin
     /// tohumu HKDF-SHA512 ile bağımsız türetilir.
     pub fn from_master_seed(seed: &[u8; 32]) -> Self {
         let hk = hkdf::Hkdf::<sha2::Sha512>::new(Some(b"kaotik-kem-seed-v1"), seed);
@@ -226,7 +227,7 @@ impl HybridKemSecretKey {
         }
     }
 
-    /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2 anahtarlar)?
+    /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2/v3 anahtarlar)?
     pub fn has_hqc(&self) -> bool {
         self.hqc_seed.is_some()
     }
@@ -319,7 +320,7 @@ impl HybridKemSecretKey {
     /// İki aşamalı açma için: hibrit sır `ss_h` ([`decapsulate_stealth`](Self::decapsulate_stealth)
     /// ile `ct_h`'den) zaten biliniyorsa HQC kısmını ekleyip üç aileli sırrı verir.
     pub fn decapsulate_hqc3(&self, ss_h: &[u8; 32], ct_h: &[u8], ct_q: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
-        let dk = self.hqc_dk().ok_or_else(|| Error::Format("This file needs the key's HQC part (v2 key from its seed)".into()))?;
+        let dk = self.hqc_dk().ok_or_else(|| Error::Format("This file needs the key's HQC part (a v2/v3 key made from a seed)".into()))?;
         if ct_q.len() != HQC_CT_LEN {
             return Err(crypto_err());
         }
@@ -398,7 +399,7 @@ impl HybridKemPublicKey {
         Ok((ct, ss_h, ss))
     }
 
-    /// HQC bileşeni var mı (v3 kart)?
+    /// HQC bileşeni var mı (v3/v4 kart)?
     pub fn has_hqc(&self) -> bool {
         self.hqc.is_some()
     }
@@ -414,7 +415,7 @@ impl HybridKemPublicKey {
         self
     }
 
-    /// HQC-256 açık anahtarı (v3 kart).
+    /// HQC-256 açık anahtarı (v3/v4 kart).
     pub fn hqc_bytes(&self) -> Option<&[u8]> {
         self.hqc.as_deref()
     }

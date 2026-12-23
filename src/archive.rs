@@ -131,7 +131,18 @@ impl DirReader {
                 self.buf.extend_from_slice(&e.mtime.to_be_bytes());
                 if !e.is_dir {
                     self.buf.extend_from_slice(&e.size.to_be_bytes());
-                    self.file = Some((File::open(&e.abs)?, e.size, e.rel));
+                    // Tarama ile açma arasında dosya sembolik bağla değiştirilmiş olabilir: bağ
+                    // izlenmez, açılan şeyin hâlâ aynı boyda normal dosya olduğu doğrulanır.
+                    let mut o = std::fs::OpenOptions::new();
+                    o.read(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    let f = o.open(&e.abs)?;
+                    let md = f.metadata()?;
+                    if !md.is_file() || md.len() != e.size {
+                        return Err(io::Error::other(format!("File changed while reading: {}", e.rel)));
+                    }
+                    self.file = Some((f, e.size, e.rel));
                 }
             }
         }
@@ -150,6 +161,11 @@ impl Read for DirReader {
             }
             if let Some((f, left, rel)) = &mut self.file {
                 if *left == 0 {
+                    // Dosya okunurken büyüdüyse sessizce kesilmesin.
+                    let mut extra = [0u8; 1];
+                    if f.read(&mut extra)? != 0 {
+                        return Err(io::Error::other(format!("File changed while reading: {rel}")));
+                    }
                     self.file = None;
                     continue;
                 }
@@ -171,6 +187,20 @@ impl Read for DirReader {
 }
 
 /// Arşivdeki yolu güvenli bir göreli yola çevirir; tehlikeli her biçimde `None`.
+/// Windows'un ayrılmış aygıt adı mı (`NUL`, `CON`, `COM1.txt`, `lpt²` …)? Bu adlar her klasörde
+/// aygıtı gösterir: yazılan veri dosyaya değil aygıta gider.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split(['.', ':']).next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let port = |pre: &str| {
+        stem.strip_prefix(pre)
+            .is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT")
+}
+
+/// Arşivdeki göreli yol güvenli mi: mutlak yol, `..`, ayırıcı, denetim karakteri ve (Windows'ta)
+/// aygıt adı reddedilir. Aygıt adları yalnızca Windows'ta reddedilir: başka sistemlerde sıradan
+/// dosya adıdır ve oralarda yazılmış arşivler açılmaya devam eder.
 pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
     if p.is_empty() || p.len() > MAX_PATH {
         return None;
@@ -182,7 +212,8 @@ pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
             || c == ".."
             || c.len() > MAX_COMPONENT
             || c.contains(['\\', ':', '\0'])
-            || c.chars().any(|ch| ch.is_control());
+            || c.chars().any(|ch| ch.is_control())
+            || (cfg!(windows) && is_windows_device_name(c));
         if bad {
             return None;
         }
@@ -192,11 +223,14 @@ pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
 }
 
 /// Arşivi `dest` klasörüne açar (`dest` var olmamalı). Dönen değer: (klasör, dosya) sayısı.
-/// Hata olursa yarım açılmış `dest` silinir.
+/// Hata olursa yarım açılmış `dest` silinir. `dest` önce oluşturulur (varsa hata): yalnızca bu
+/// çağrının oluşturduğu klasör silinir, aynı ada yarışan başka bir işinki değil.
 pub fn extract<R: Read>(r: R, dest: &Path) -> Result<(u64, u64)> {
-    let existed = dest.exists();
+    // İzinler açma sürerken de dar tutulur: kökün izni arşivde yoktur ve dosyaların kendi izinleri
+    // ancak tamamlanınca verilir; tek dosya çıktısı gibi başkalarına kapalı başlar.
+    private_dir(dest)?;
     let res = extract_inner(r, dest);
-    if res.is_err() && !existed {
+    if res.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
     res
@@ -211,9 +245,6 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         m if m == MAGIC_V1 => false,
         _ => return Err(bad("header")),
     };
-    // İzinler açma sürerken de dar tutulur: kökün izni arşivde yoktur ve dosyaların kendi izinleri
-    // ancak tamamlanınca verilir; tek dosya çıktısı gibi başkalarına kapalı başlar.
-    private_dir(dest)?;
     // Klasör zamanları en sonda, içten dışa ayarlanır (içine dosya yazmak zamanı değiştirir).
     let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let (mut dirs, mut files) = (0u64, 0u64);
@@ -357,6 +388,13 @@ mod tests {
     #[test]
     fn path_limits_and_time_conversion() {
         assert!(safe_rel_path("").is_none());
+        for n in ["CON", "nul", "Com1.txt", "LPT²", "aux .log", "CONIN$"] {
+            assert!(is_windows_device_name(n), "{n}");
+            assert_eq!(safe_rel_path(&format!("d/{n}")).is_none(), cfg!(windows), "{n}");
+        }
+        for n in ["CONSOLE", "COM10", "nul_", "a.con", "LPT"] {
+            assert!(!is_windows_device_name(n), "{n}");
+        }
         let comp = "a".repeat(MAX_COMPONENT);
         assert!(safe_rel_path(&comp).is_some());
         assert!(safe_rel_path(&format!("{comp}a")).is_none());

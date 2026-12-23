@@ -18,7 +18,7 @@
 //!   anahtarı hakkında bilgi vermez. Gizlilik için **üç katmanın üçü de** kırılmalıdır.
 //! * Parola tahmini her yoldan Argon2id'den geçer. Eski v5'te kaotik katman parolayla doğrudan
 //!   (hızlı SHA-256) anahtarlanıyordu: AES kırılsaydı parola kaotik katman üzerinden saniyede
-//!   milyarlarca denemeyle aranabilirdi. v9'da kaotik katman 256 bit rastgele görünen anahtar alır.
+//!   milyarlarca denemeyle aranabilirdi. v9'dan beri kaotik katman 256 bit rastgele görünen anahtar alır.
 //! * İki AEAD de başlığın tamamını (sürüm, salt, KDF, nonce'lar) AAD olarak doğrular.
 //! * Dosya bütünlüğü iki bağımsız etiketle korunur (Poly1305 ve GHASH).
 use crate::chaotic;
@@ -926,7 +926,7 @@ mod bound_tests {
         // İki kayıtlı (ilki tam boy) gerçek v11 dosyası.
         let mut big = Vec::new();
         let opts = crate::frame::FrameOptions::default();
-        crate::encrypt_kaotik_labeled(std::io::Cursor::new(vec![1u8; KCHUNK + 10]), &mut big, "verify-test-pw-123!", opts)
+        crate::encrypt_kaotik_labeled(std::io::Cursor::new(vec![1u8; KCHUNK + 10]), &mut big, "vT7#qL2x!Rm9zK4w", opts)
             .unwrap();
         assert!(crate::verify_file(&big[..]).is_ok());
         assert!(crate::verify_file(&big[..big.len() - 1]).is_err(), "truncated");

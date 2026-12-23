@@ -209,9 +209,14 @@ pub fn read_encrypted_secret_key<R: Read + ?Sized>(
         return Ok((3, salt, kdf[0], nonce, encrypted));
     }
     // Eski format: first byte tuzun ilk byte'ı; 31 tuz, 12 nonce, kalan ct
+    read_encrypted_secret_key_v2(&mut first.as_slice().chain(r))
+}
+
+/// v2 gizli anahtar dosyası (sürüm baytı yok): salt(32) + nonce(12) + ct. İlk bayt 3 olan bir v2
+/// dosyayı [`read_encrypted_secret_key`] v3 sanar; çağıran bu durumda bunu da dener.
+pub fn read_encrypted_secret_key_v2<R: Read + ?Sized>(r: &mut R) -> Result<EncryptedSecretKeyPayload> {
     let mut salt = [0u8; SALT_LEN];
-    salt[0] = first[0];
-    r.read_exact(&mut salt[1..])?;
+    r.read_exact(&mut salt)?;
     let mut nonce = [0u8; NONCE_LEN];
     r.read_exact(&mut nonce)?;
     let mut encrypted = Vec::new();

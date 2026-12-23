@@ -69,7 +69,7 @@ Fark varsa script uyarır ve çıkış kodu 1 olur; `OK: ...` yazarsa vendor de�
 
 ## Adım 5: Rust derleyicisini arşivle
 
-- `rustc --version` ile sürümü görün (örn. 1.xx.0).
+- `rustc --version` ile sürümü görün (en az 1.89 gerekir; örn. 1.xx.0).
 - [static.rust-lang.org/dist/](https://static.rust-lang.org/dist/) üzerinden ilgili offline installer’ı indirip USB/arşive kopyalayın, örn.:
   - Windows: `rust-1.xx.0-x86_64-pc-windows-msvc.msi`
   - Linux: `rust-1.xx.0-x86_64-unknown-linux-gnu.tar.gz`

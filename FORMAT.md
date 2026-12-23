@@ -4,7 +4,8 @@ Bu belge, Kaotik'in **yazdığı** biçimleri başka bir dilde yeniden yazılabi
 anlatır. Kaynak kod (`src/`) bağlayıcıdır; bu belge ile kod çelişirse kod doğrudur ve belge
 düzeltilmelidir. Kaotik v2/v3 (PBKDF2), v5/v9/v10/v11, AES v3/v4 ve seal v1/v2 komut satırından
 yazılmaz, yalnızca okunur. AES v8 (`--mode aes`), seal v3 (`--labeled`), eski Kyber modu, anahtar, pay
-ve imza dosyaları (KKEY, KPQS, KSPW, KSGS, KSGP, KSIG, KSHR, KREV, KTPM, KYBK) ile CLI'ın isteğe bağlı
+ve imza dosyalarının çoğu (KKEY, KPQS v1/v2, KSPW, KSGS, KSGP, KSIG, KSHR, KREV, KYBK; KPQS v3, kartlar
+ve KTPM §6 / §6b'dedir) ile CLI'ın isteğe bağlı
 katmanlarının (DMS1/DMS2 dead-man zarfı, kuantum kanaryası, polimorfik sarma, entropi zehirleme,
 chaff, stego) bayt düzeni burada anlatılmaz; ilgili modüllerin (`src/cli_ext.rs` dâhil) başındaki
 belgelerdedir.
@@ -19,7 +20,7 @@ belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve
 4. [İnkâr edilebilir dosya](#4-inkâr-edilebilir-dosya)
 5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4), [seal v5 (üç aile)](#5b-anahtarlı-dosya-seal-v5-üç-matematik-ailesi)
    ve [seal v6/v7 (dosya anahtarına bağlı)](#5c-anahtarlı-dosya-seal-v6--v7-dosya-anahtarına-bağlı)
-6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika)
+6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm)
 7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
 8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
 9. [Zaman kilidi (.ktl)](#9-zaman-kilidi-ktl)
@@ -94,7 +95,9 @@ SHA-512("kaotik-frames-sig-v1" || u64 BE |meta| || meta || u64 BE |bağlam| || b
 - inkâr edilebilir dosyanın yarıları: ortak hedef (bkz. §4).
 
 PAD çerçevesinin yük uzunluğu `hedef − toplam`'dır; böylece çerçeve akışının toplam boyu tam
-hedef olur.
+hedef olur. Dosyanın kendisi bunun üstüne dış katmanın sabit ek yükünü taşır (ör. v12 başlığı ve
+kayıt etiketleri, seal'da alıcı kapsülleri); `pow2` ile çıktı tam ikinin kuvveti değil, ikinin
+kuvveti artı sabit bir miktardır. Aynı sınıftaki dosyalar yine aynı boydadır.
 
 ## 3. Parolalı dosya: kaotik v12
 
@@ -125,8 +128,9 @@ kayıt  = c3 || t2                       (|kayıt| = |parça| + 32)
 AAD'nin ilk 40 baytı eski v10/v11 başlığının biçimidir; dosyaya yazılmaz, yalnızca sürümü (12) ve
 tuzu doğrulamaya bağlar.
 
-**KAOTİK_KATMANLAR** 8 katmandır. Her katman, `SHA-256(k_kaos || katman_no || kaos_tuz ||
-önceki_katmanın_dizi_özeti)`'nden türetilen 12 parametreli tamsayı kaotik üretecin dizisinden
+**KAOTİK_KATMANLAR** 8 katmandır (`katman_no` = 1…8, 4 bayt küçük sonlu). Her katman,
+`SHA-256(k_kaos || katman_no || kaos_tuz || önceki_katmanın_dizi_özeti)` (ilk katmanda önceki özet
+eklenmez) değerinden türetilen 12 parametreli tamsayı kaotik üretecin dizisinden
 (veri baytı başına bir 64 bitlik sayı) şunları kullanır: HKDF ile anahtar akışı (XOR),
 Fisher–Yates yer değiştirmesi ve sabit zamanlı S-kutusu. Kesin tanım `src/chaotic.rs`'dedir;
 uygulamanın doğruluğu oradaki altın vektörlerle (`GOLDEN`) sınanır (§10). Bu katman yalnızca ek
@@ -215,7 +219,8 @@ kayıt  = XChaCha20-Poly1305(DEK, nonce, AAD, parça) || etiket
 
 ## 5b. Anahtarlı dosya: seal v5 (üç matematik ailesi)
 
-Tüm alıcıların kartı v3 ise (HQC-256 açık anahtarı taşır) `seal` v5 yazar; aksi hâlde v4.
+Tüm alıcıların kartı HQC-256 açık anahtarı taşıyorsa (kart v3/v4) `seal` v5 yazar, değilse v4; en az
+bir kart v4 ise bunların bağlı karşılığı v7 / v6 yazılır (§5c).
 v5 de etiketsizdir ve rastgele bayttan ayırt edilemez. Saldırganın **eliptik eğri** (X25519),
 **kafes** (ML-KEM-1024) ve **hata düzelten kod** (HQC-256; NIST seçimi, FIPS 207 olarak planlanıyor) problemlerinin üçünü birden
 kırması gerekir.
@@ -275,6 +280,7 @@ temeli); v1 (tohumsuz) anahtarların HQC bileşeni yoktur.
 ## 5c. Anahtarlı dosya: seal v6 / v7 (dosya anahtarına bağlı)
 
 Alıcılardan en az birinin kartı v4 ise `seal` v6 (kartlardan biri HQC'siz) ya da v7 yazar.
+Gövde tek olduğundan HQC'siz tek bir alıcı, HQC'li alıcılar dahil herkesi iki aileye (v6) indirir.
 
 ```
 v6 = stanza_1 || … || stanza_n || özet(32) || akış
@@ -307,7 +313,7 @@ v2 ile aynı tohum ve anahtarlar, yalnızca bağlı dosyalar (§5c). Kâğıt ye
 **Kart v4**: kart v3 ile aynı düzen ve uzunluk, sürüm baytı `4` (v3 gizli anahtarın kartı). Parmak izi
 aynı kuralla; sürüm baytı da kapsandığından v3 ve v4 kartın parmak izleri farklıdır.
 
-**Kart v3** (`kaotik card`, `keygen`, `paper-restore` çıktısı):
+**Kart v3** (v2 anahtardan `kaotik card` / `paper-restore` çıktısı; `keygen` v3 anahtar ve kart v4 yazar):
 `"KPQP" || 3 || son_kullanma_günü(u32 BE) || iptal_özeti(32) || pk_x(32) || pk_m(1568) || pk_q(7237)`
 (8878 bayt). `pk_q` = HQC-256 açık anahtarı; son baytının üst 3 biti sıfır olmalıdır. Parmak izi
 v2 ile aynı kuralla (kartın tamamı) hesaplanır; bu yüzden aynı anahtarın v2 ve v3 kartlarının
@@ -333,6 +339,30 @@ imza       = KSIG dosya imzası (`src/signfile.rs` başındaki belge):
 Dosya imzası (`sign`), `"kaotik-card-cert-v1"` ile başlayan içeriği imzalamayı, doğrulama (`verify-sig`)
 da kabul etmeyi reddeder: bir dosya imzası sertifika, sertifika imzası da dosya imzası olarak
 kullanılamaz.
+
+**Tohumdan anahtarlar** (v2/v3 gizli anahtar, kâğıt yedek): `HKDF-SHA512(salt = "kaotik-kem-seed-v1",
+IKM = tohum)`'dan `Expand(info = "x25519", 32)` X25519 gizli sayısı, `Expand(info = "ml-kem-1024", 64)`
+ML-KEM-1024 tohumu (d || z), `Expand(info = "hqc-256", 32)` HQC-256 tohumu. İptal sırrı:
+`HKDF-SHA512(salt = "kaotik-revocation-v1", IKM = tohum).Expand(info = "revocation secret", 32)`.
+
+**Kâğıt yedek** (`paper-backup`): BIP-39 İngilizce listesi ve kodlaması (veri bitleri + SHA-256'nın
+ilk `bit/32` biti sağlama, 11 bitlik kelimeler). 27 kelime: `tohum(32) || son_kullanma(u32 BE)` (v3
+anahtarda son kullanmanın üst biti `0x80000000`). 33 kelime: pay = `eşik(1) || x(1) || takım(2) ||
+y(40)`; paylanan değer `tohum || son_kullanma || SHA-256("kaotik-paper-share-v1" || tohum ||
+son_kullanma)[..4]` (Shamir, GF(2⁸), `src/shamir.rs`).
+
+## 6b. TPM'e mühürlü gizli anahtar (KTPM)
+
+`keygen --tpm` çıktısı:
+- v1: `"KTPM" || 1 || u32 BE |pub| || pub || u32 BE |priv| || priv`; TPM'deki mühürlü veri gizli
+  anahtar dosyasının kendisidir.
+- v2 (`--protect` ve/veya `--tpm-pcr`): `"KTPM" || 2 || bayrak(1: bit 0 PIN, bit 1 PCR) ||
+  pcr_maskesi(u32 BE; bit i = PCR i, SHA-256 bankası) || tuz(32) || m, t, p(3 × u32 BE) ||
+  u32 BE |pub| || pub || u32 BE |priv| || priv || gövde`. TPM'de 32 rastgele bayt `T` mühürlüdür.
+  PIN varsa `a = Argon2id(PIN, tuz, m, t, p)`; TPM yetkisi `derive(a, "kaotik-tpm-auth-v1", "")`'nın
+  ilk 16 baytının küçük harfli onaltılık yazımı (32 karakter; `derive`: §5b); politika PCR'de `PolicyPCR`
+  (+ PIN'de `PolicyPassword`). `gövde = XChaCha20-Poly1305(derive(T || a, "kaotik-tpm-file-key-v1", ""),
+  AAD = gövdeden önceki tüm baytlar, gizli anahtar dosyası)` (`hybrid::seal` biçimi).
 
 ## 7. Klasör arşivi (KDIR v2)
 
@@ -386,17 +416,6 @@ akış    = §5'teki akış; AAD sonu "kaotik seal v4" yerine "kaotik timelock v
 | ML-KEM sıkıştırması (FIPS 203), tüm girdiler | `src/stealth.rs` → `compression_matches_fips203_exhaustively` |
 | Kaotik katmanlar: uzunluk → SHA-256(çıktı) | `src/chaotic.rs` → `GOLDEN` |
 | QR: ISO 18004 Ek I RS örneği | `src/qr.rs` → `rs_matches_known_vector` |
-
-**TPM'e mühürlü gizli anahtar** (`keygen --tpm`):
-- v1: `"KTPM" || 1 || u32 BE |pub| || pub || u32 BE |priv| || priv`; TPM'deki mühürlü veri gizli
-  anahtar dosyasının kendisidir.
-- v2 (`--protect` ve/veya `--tpm-pcr`): `"KTPM" || 2 || bayrak(1: bit 0 PIN, bit 1 PCR) ||
-  pcr_maskesi(u32 BE; bit i = PCR i, SHA-256 bankası) || tuz(32) || m, t, p(3 × u32 BE) ||
-  u32 BE |pub| || pub || u32 BE |priv| || priv || gövde`. TPM'de 32 rastgele bayt `T` mühürlüdür.
-  PIN varsa `a = Argon2id(PIN, tuz, m, t, p)`; TPM yetkisi `derive(a, "kaotik-tpm-auth-v1", "")`'nın
-  ilk 16 baytının küçük harfli onaltılık yazımı (32 karakter); politika PCR'de `PolicyPCR`
-  (+ PIN'de `PolicyPassword`). `gövde = XChaCha20-Poly1305(derive(T || a, "kaotik-tpm-file-key-v1", ""),
-  AAD = gövdeden önceki tüm baytlar, gizli anahtar dosyası)` (`hybrid::seal` biçimi).
 
 **Bilinen etiketler** (etiketsiz dosyanın ilk 4 baytı bunlardan biri olamaz):
 `KAOS KAOT KCRT KDIR KKEY KPQF KPQP KPQS KPRT KREP KREV KSGP KSGS KSHR KSIG KSPW KSTR KTLK KTPM KYBK DMS1 DMS2`.

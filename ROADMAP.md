@@ -7,11 +7,11 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ### Kriptografi
 - [x] Parolasız anahtarlı şifreleme (`seal` / `open`): X25519 + ML-KEM-1024, ardından **üç aile**
-      (+ HQC-256, seal v5, kart v3).
+      (+ HQC-256, seal v5/v7, kart v3/v4).
 - [x] Parolalı kaskad (kaotik v9 → v12): Argon2id + HKDF ile üç bağımsız anahtar; kaotik +
       XChaCha20-Poly1305 + AES-256-GCM; 1 MiB'lık parçalar, akışlı, boyut sınırı yok.
 - [x] Üçlü imza: Ed25519 + ML-DSA-87 + SLH-DSA; imzalar dışarı verilmeden önce doğrulanır.
-- [x] Etiketsiz biçimler: parolalı v12, anahtarlı v4/v5 (Elligator 2 + Kemeleon); yalnızca boyut görünür.
+- [x] Etiketsiz biçimler: parolalı v12, anahtarlı v4–v7 (Elligator 2 + Kemeleon); yalnızca boyut görünür.
 - [x] ML-KEM ve ML-DSA'nın biçimsel olarak doğrulanmış **libcrux** uygulamasına taşınması;
       RustCrypto uygulamasıyla farklı uygulama karşılaştırması.
 - [x] Güçlü Argon2id profili (2 GiB, `--strong-kdf`), kalıp farkındalıklı parola gücü ölçümü.
@@ -37,7 +37,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
       `archive`, `cert`, `paper`, `shamir`, `lib` tarandı ve boşluklar testle kapatıldı.
 - [x] Eski biçimlerin sabit dosyalarla uyumluluk testi; bayt düzeyinde biçim belgesi ve onu
       koddan bağımsız sınayan test (`tests/format_spec.rs`).
-- [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, clippy, `cargo audit`, Kani, fuzz,
+- [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, en düşük Rust sürümü (msrv), clippy, `cargo audit`, Kani, fuzz,
       zamanlama, wasm, tekrarlanabilir derleme, vendor bütünlüğü, sürüm kuru koşusu.
 - [x] Çevrimdışı derleme (vendor + sağlama listesi), imzalı ve tekrarlanabilir sürüm iş akışı.
 

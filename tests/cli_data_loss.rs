@@ -156,6 +156,22 @@ fn kyber_key_file_is_never_overwritten() {
     assert_eq!(std::fs::read(d.join("a2")).unwrap(), b"x");
 }
 
+/// Dosyanın eski sürümüne ait `.krep` yerinde uygulanmaz: yeni içerik silinmez, `.damaged` oluşmaz.
+#[test]
+fn stale_repair_data_is_not_applied_in_place() {
+    let t = Tmp::new("stalekrep");
+    let d = &t.0;
+    let f = d.join("v.bin");
+    let old: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&f, &old).unwrap();
+    ok(d, &["repair-create", "-i", "v.bin"]);
+    let new: Vec<u8> = old.iter().map(|b| b ^ 0x5a).collect();
+    std::fs::write(&f, &new).unwrap();
+    fails(d, &["repair-fix", "-i", "v.bin"], "older version");
+    assert!(std::fs::read(&f).unwrap() == new, "new content untouched");
+    assert!(!d.join("v.bin.damaged").exists());
+}
+
 #[test]
 fn ignored_options_are_refused_before_any_output() {
     let t = Tmp::new("opts");

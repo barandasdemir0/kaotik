@@ -6,7 +6,8 @@
 //!
 //! Dönüş kodları: `KAOTIK_OK` (0), `KAOTIK_ERR_ARG` (1), `KAOTIK_ERR_CRYPTO` (2), `KAOTIK_ERR_PANIC` (3).
 //! Doğrulama fonksiyonları (`kaotik_verify`, `kaotik_slh_verify`, `kaotik_verify_password`) 1 = geçerli,
-//! 0 = geçersiz (panik dahil) döndürür; `kaotik_verify_file` ise dönüş kodu verir (0 = geçerli).
+//! 0 = geçersiz (panik dahil) döndürür; `kaotik_verify_file` ise dönüş kodu verir (0 = yapı
+//! geçerli; içerik doğrulanmaz, bunu yalnızca çözme yapar).
 #![cfg(feature = "ffi")]
 // Safety (tüm `unsafe extern "C"` fonksiyonlar için): işaretçiler NULL olabilir (len=0 ise) ya da
 // `len` bayt okunabilir belleği göstermelidir; `KaotikBuf*` çıktılar yazılabilir olmalıdır.
@@ -97,6 +98,12 @@ unsafe fn reset(out: *mut KaotikBuf) -> bool {
     true
 }
 
+/// İki çıktılı işlevler: aynı `KaotikBuf` iki kez verilirse ilk çıktı (çoğu zaman gizli anahtar)
+/// sıfırlanmadan kaybolurdu: `KAOTIK_ERR_ARG`.
+unsafe fn reset2(a: *mut KaotikBuf, b: *mut KaotikBuf) -> bool {
+    a != b && reset(a) && reset(b)
+}
+
 /// `KaotikBuf` içeriğini sıfırlar ve serbest bırakır. NULL veya boş tampon güvenlidir.
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_buf_free(buf: *mut KaotikBuf) {
@@ -125,8 +132,9 @@ pub unsafe extern "C" fn kaotik_generate_key(out: *mut KaotikBuf) -> i32 {
     })
 }
 
-unsafe fn key32(p: *const u8, len: usize) -> Option<[u8; 32]> {
-    input(p, len)?.try_into().ok().filter(|_| len == 32)
+/// Anahtar kopyası her dönüş yolunda (erken `ERR_ARG` dahil) sıfırlanır.
+unsafe fn key32(p: *const u8, len: usize) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    input(p, len)?.try_into().ok().filter(|_| len == 32).map(zeroize::Zeroizing::new)
 }
 
 /// XChaCha20-Poly1305 ile şifreler (anahtar tam 32 bayt).
@@ -141,9 +149,8 @@ pub unsafe extern "C" fn kaotik_seal(
         if !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let mut k = arg!(key32(key, key_len));
+        let k = arg!(key32(key, key_len));
         let r = hybrid::seal(&k, arg!(input(msg, msg_len)), arg!(input(aad, aad_len)));
-        crate::crypto::secure_zero(&mut k);
         emit(out, crypto!(r));
         KAOTIK_OK
     })
@@ -160,9 +167,8 @@ pub unsafe extern "C" fn kaotik_open(
         if !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let mut k = arg!(key32(key, key_len));
+        let k = arg!(key32(key, key_len));
         let r = hybrid::open(&k, arg!(input(sealed, sealed_len)), arg!(input(aad, aad_len)));
-        crate::crypto::secure_zero(&mut k);
         emit(out, crypto!(r).to_vec());
         KAOTIK_OK
     })
@@ -257,7 +263,7 @@ pub unsafe extern "C" fn kaotik_verify_password(
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_kem_keypair(secret_out: *mut KaotikBuf, public_out: *mut KaotikBuf) -> i32 {
     guard(|| {
-        if !reset(secret_out) || !reset(public_out) {
+        if !reset2(secret_out, public_out) {
             return KAOTIK_ERR_ARG;
         }
         let sk = crypto!(HybridKemSecretKey::generate());
@@ -274,7 +280,7 @@ pub unsafe extern "C" fn kaotik_kem_encapsulate(
     shared_out: *mut KaotikBuf,
 ) -> i32 {
     guard(|| {
-        if !reset(ciphertext_out) || !reset(shared_out) {
+        if !reset2(ciphertext_out, shared_out) {
             return KAOTIK_ERR_ARG;
         }
         let pk = crypto!(HybridKemPublicKey::from_bytes(arg!(input(public_key, public_len))));
@@ -342,7 +348,7 @@ pub unsafe extern "C" fn kaotik_open_from(
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_sign_keypair(secret_out: *mut KaotikBuf, public_out: *mut KaotikBuf) -> i32 {
     guard(|| {
-        if !reset(secret_out) || !reset(public_out) {
+        if !reset2(secret_out, public_out) {
             return KAOTIK_ERR_ARG;
         }
         let sk = crypto!(HybridSigningKey::generate());
@@ -403,7 +409,7 @@ pub unsafe extern "C" fn kaotik_verify(
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_slh_keypair(secret_out: *mut KaotikBuf, public_out: *mut KaotikBuf) -> i32 {
     guard(|| {
-        if !reset(secret_out) || !reset(public_out) {
+        if !reset2(secret_out, public_out) {
             return KAOTIK_ERR_ARG;
         }
         let sk = crypto!(crate::hashsig::SlhSigningKey::generate());
@@ -471,7 +477,7 @@ pub unsafe extern "C" fn kaotik_prekey_bundle(
     prekey_secret_out: *mut KaotikBuf,
 ) -> i32 {
     guard(|| {
-        if !reset(bundle_out) || !reset(prekey_secret_out) {
+        if !reset2(bundle_out, prekey_secret_out) {
             return KAOTIK_ERR_ARG;
         }
         let id = crypto!(HybridSigningKey::from_bytes(arg!(input(identity_secret, identity_len))));
@@ -482,6 +488,29 @@ pub unsafe extern "C" fn kaotik_prekey_bundle(
     })
 }
 
+/// Paketin sahibinin hibrit doğrulama anahtarı (`kaotik_sign_keypair`'in `public_out` biçimi).
+/// `kaotik_session_initiate` paketin **kendi içindeki** kimlikle imzalandığını denetler, kime ait
+/// olduğunu değil: başlatmadan önce bunu kişi rehberindeki anahtarla karşılaştırın; yoksa paketi
+/// veren sunucu araya girebilir.
+#[no_mangle]
+pub unsafe extern "C" fn kaotik_prekey_bundle_identity(
+    bundle: *const u8, bundle_len: usize,
+    identity_out: *mut KaotikBuf,
+) -> i32 {
+    guard(|| {
+        if !reset(identity_out) {
+            return KAOTIK_ERR_ARG;
+        }
+        let b = crypto!(PrekeyBundle::from_bytes(arg!(input(bundle, bundle_len))));
+        if !b.verify() {
+            return KAOTIK_ERR_CRYPTO;
+        }
+        emit(identity_out, b.identity.to_bytes());
+        KAOTIK_OK
+    })
+}
+
+/// Paketin sahibini önce `kaotik_prekey_bundle_identity` ile rehberle karşılaştırın.
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_session_initiate(
     identity_secret: *const u8, identity_len: usize,
@@ -576,7 +605,7 @@ pub unsafe extern "C" fn kaotik_session_export(
         if session.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*session).0.export(&k)));
         KAOTIK_OK
     })
@@ -593,7 +622,7 @@ pub unsafe extern "C" fn kaotik_session_import(
             return KAOTIK_ERR_ARG;
         }
         *session_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         put_session(session_out, crypto!(Session::import(&k, arg!(input(blob, blob_len)))));
         KAOTIK_OK
     })
@@ -664,7 +693,7 @@ pub unsafe extern "C" fn kaotik_group_sender_export(
         if sender.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*sender).0.export(&k)));
         KAOTIK_OK
     })
@@ -681,7 +710,7 @@ pub unsafe extern "C" fn kaotik_group_sender_import(
             return KAOTIK_ERR_ARG;
         }
         *sender_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         let g = crypto!(crate::group::GroupSender::import(&k, arg!(input(blob, blob_len))));
         *sender_out = Box::into_raw(Box::new(KaotikGroupSender(g)));
         KAOTIK_OK
@@ -737,7 +766,7 @@ pub unsafe extern "C" fn kaotik_group_receiver_export(
         if receiver.is_null() || !reset(out) {
             return KAOTIK_ERR_ARG;
         }
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         emit(out, crypto!((*receiver).0.export(&k)));
         KAOTIK_OK
     })
@@ -754,7 +783,7 @@ pub unsafe extern "C" fn kaotik_group_receiver_import(
             return KAOTIK_ERR_ARG;
         }
         *receiver_out = ptr::null_mut();
-        let k = zeroize::Zeroizing::new(arg!(key32(storage_key, key_len)));
+        let k = arg!(key32(storage_key, key_len));
         let r = crypto!(crate::group::GroupReceiver::import(&k, arg!(input(blob, blob_len))));
         *receiver_out = Box::into_raw(Box::new(KaotikGroupReceiver(r)));
         KAOTIK_OK
@@ -834,6 +863,13 @@ mod tests {
             kaotik_sign_keypair(&mut b_id, &mut b_pub);
             let (mut bundle, mut pre) = (empty(), empty());
             assert_eq!(kaotik_prekey_bundle(b_id.ptr, b_id.len, &mut bundle, &mut pre), KAOTIK_OK);
+            let mut owner = empty();
+            assert_eq!(kaotik_prekey_bundle_identity(bundle.ptr, bundle.len, &mut owner), KAOTIK_OK);
+            assert_eq!(bytes(&owner), bytes(&b_pub));
+            kaotik_buf_free(&mut owner);
+            let mut forged = bytes(&bundle).to_vec();
+            *forged.last_mut().unwrap() ^= 1;
+            assert_eq!(kaotik_prekey_bundle_identity(forged.as_ptr(), forged.len(), &mut owner), KAOTIK_ERR_CRYPTO);
             let (mut a, mut b): (*mut KaotikSession, *mut KaotikSession) = (ptr::null_mut(), ptr::null_mut());
             let (mut init, mut who) = (empty(), empty());
             assert_eq!(kaotik_session_initiate(a_id.ptr, a_id.len, bundle.ptr, bundle.len, &mut a, &mut init), KAOTIK_OK);

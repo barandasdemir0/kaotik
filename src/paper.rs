@@ -3,15 +3,17 @@
 //! Kodlama BIP-39 ile aynıdır: veri bitleri + SHA-256'nın ilk `bit/32` biti sağlama → 11'er bitlik
 //! kelimeler. Her kelimenin ilk 4 harfi tektir: yazım hatasında 4 harf yeter, sağlama yanlış
 //! kelimeyi yakalar. Uzunluk türü belirler (Bitcoin cüzdan kelimeleriyle karışmaz):
-//! - **27 kelime**: tam anahtar (32 bayt ana tohum + 4 bayt son kullanma günü).
+//! - **27 kelime**: tam anahtar (32 bayt ana tohum + 4 bayt son kullanma günü; üst bit 0x80000000
+//!   v3 anahtarı işaretler).
 //! - **33 kelime**: Shamir payı (SLIP-39 fikri): eşik(1) || x(1) || takım(2) || pay(40); paylanan
 //!   değer = tohum || son kullanma || 4 baytlık sağlama, böylece yanlış birleştirme fark edilir.
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-const LIST: &str = include_str!("wordlist_en.txt");
-/// Gizli anahtarın kâğıda yazılan kısmı: tohum(32) || son_kullanma_günü(u32 BE).
+/// BIP-39 İngilizce listesi; parola tahmincisi de sözlük olarak kullanır.
+pub(crate) const LIST: &str = include_str!("wordlist_en.txt");
+/// Gizli anahtarın kâğıda yazılan kısmı: tohum(32) || son_kullanma_günü(u32 BE; üst bit = v3 anahtar).
 pub const PAYLOAD_LEN: usize = 36;
 const SHARE_HDR: usize = 4;
 const SHARE_SECRET: usize = PAYLOAD_LEN + 4;
@@ -57,18 +59,19 @@ pub fn encode(data: &[u8]) -> Result<Vec<&'static str>> {
 /// ilk 4 harf (en az 4) olarak verilebilir; büyük/küçük harf önemsiz.
 pub fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>> {
     let list = words();
-    let mut idx = Vec::new();
+    // Sözcük sıra numaraları ve küçük harfe çevrilmiş sözcükler anahtarın kendisidir: sıfırlanır.
+    let mut idx = Zeroizing::new(Vec::new());
     for w in text.split_whitespace() {
         // "1." gibi numaraları atla (yazdırılan listeden kopyalama kolaylığı).
         if w.trim_end_matches(['.', ')', ':']).chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let w = w.to_ascii_lowercase();
-        let found = list.iter().position(|x| *x == w).or_else(|| {
-            let m: Vec<_> = (0..list.len()).filter(|&i| w.len() >= 4 && list[i].starts_with(&w)).collect();
+        let w = Zeroizing::new(w.to_ascii_lowercase());
+        let found = list.iter().position(|x| *x == w.as_str()).or_else(|| {
+            let m: Vec<_> = (0..list.len()).filter(|&i| w.len() >= 4 && list[i].starts_with(w.as_str())).collect();
             (m.len() == 1).then(|| m[0])
         });
-        idx.push(found.ok_or_else(|| Error::Format(format!("Unknown word: {w}")))?);
+        idx.push(found.ok_or_else(|| Error::Format(format!("Unknown word: {}", w.as_str())))?);
     }
     let total = idx.len() * 11;
     // total = ENT + ENT/32 → ENT = total * 32 / 33
@@ -77,7 +80,7 @@ pub fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>> {
     }
     let ent = total * 32 / 33;
     let mut bits = Zeroizing::new(Vec::with_capacity(total));
-    for i in idx {
+    for &i in idx.iter() {
         for s in (0..11).rev() {
             bits.push(((i >> s) & 1) as u8);
         }
@@ -101,8 +104,10 @@ fn share_check(payload: &[u8]) -> [u8; 4] {
 
 /// Yükü `n` kâğıt payına böler; herhangi `k` tanesi yeter. Her pay ayrı bir kelime satırıdır.
 pub fn split(payload: &[u8; PAYLOAD_LEN], k: u8, n: u8) -> Result<Vec<String>> {
-    let mut secret = Zeroizing::new(payload.to_vec());
-    secret.extend_from_slice(&share_check(payload));
+    let check = share_check(payload);
+    let mut secret = Zeroizing::new(Vec::with_capacity(PAYLOAD_LEN + check.len()));
+    secret.extend_from_slice(payload);
+    secret.extend_from_slice(&check);
     let mut set = [0u8; 2];
     crate::crypto::random_bytes(&mut set)?;
     crate::shamir::split(&secret, k, n)?

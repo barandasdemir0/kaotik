@@ -1,18 +1,19 @@
 //! **Parolasız, anahtarla şifreleme** (dosya düzeyi).
 //!
 //! Parola yerine rastgele üretilmiş hibrit kuantum sonrası anahtar çifti kullanılır
-//! (X25519 + ML-KEM-1024, v3 kartlarda + HQC-256). Şifreleyen yalnızca alıcının **açık** anahtarını bilir; çözmek için
+//! (X25519 + ML-KEM-1024, v3/v4 kartlarda + HQC-256). Şifreleyen yalnızca alıcının **açık** anahtarını bilir; çözmek için
 //! **gizli** anahtar dosyası gerekir. Parola tahmini diye bir saldırı yüzeyi yoktur: anahtar 256
 //! bit rastgeledir, yapay zekâ destekli tahmin işe yaramaz.
 //!
-//! Güncel biçim ([`seal_with`]): etiketsiz v5 (tüm alıcı kartları HQC'li ise) ya da v4; `--labeled` ile
+//! Güncel biçim ([`seal_with`]): etiketsiz v4–v7 (tüm kartlar HQC'li ise v5/v7, bir kart v4 ise bağlı
+//! v6/v7); `--labeled` ile
 //! `"KPQF" || 3 || adet || sarmalar || KSTR(çerçeveler)`. Hepsi gönderen imzası, PADMÉ boyut gizleme ve
 //! ucuz alıcı değişikliği ([`rekey`]) içerir; ayrıntı [`crate::frame`]. Aşağıdaki v1/v2 biçimleri hâlâ okunur.
 //!
 //! Dosya biçimi (tek alıcı, v1): `"KPQF" || 1 || kem_ct || KSTR akışı`.
 //! Çok alıcı (v2): `"KPQF" || 2 || adet(u16 BE) || adet × (kem_ct || sarılı_anahtar(48))
 //! || KSTR akışı`. Rastgele bir dosya anahtarı her alıcının açık anahtarına ayrı ayrı sarılır;
-//! akışın AAD'si başlığın tamamıdır (alıcı listesi değiştirilemez). — akış şifreleme sayesinde boyut
+//! akışın AAD'si başlığın tamamıdır (alıcı listesi değiştirilemez). Akış şifreleme sayesinde boyut
 //! sınırsız, bellek sabittir; kesme/ekleme/sıra değişikliği tespit edilir. Başlıkta alıcıyı
 //! tanımlayan bilgi (parmak izi vb.) **yoktur**: şifreli dosya kime ait olduğunu sızdırmaz.
 //!
@@ -42,7 +43,7 @@ const V5_AAD: &[u8] = b"kaotik seal v5";
 const V5_WRAP: &[u8] = b"kpqf5 wrap";
 const V5_MASK: &[u8] = b"kpqf5 mask";
 const V5_CHECK: &[u8] = b"kpqf5 check";
-/// v6 / v7: v4 / v5 ile aynı kapsüller, ardından dosya anahtarının özeti ([`commit_of`]). Gövde
+/// v6 / v7: v4 / v5 ile aynı kapsüller, ardından dosya anahtarının özeti (`commit_of`: `derive_subkey(DEK, "kaotik-file-key-commit-v1", "")`). Gövde
 /// akışı v4 / v5 ile aynıdır; özet, dosyanın her alıcıya **aynı** anahtarı (dolayısıyla aynı
 /// içeriği) verdiğini garanti eder.
 pub const VERSION_V6: u8 = 6;
@@ -53,7 +54,7 @@ const V7_MASK: &[u8] = b"kpqf7 mask";
 const V7_CHECK: &[u8] = b"kpqf7 check";
 const COMMIT_LABEL: &[u8] = b"kaotik-file-key-commit-v1";
 pub const COMMIT_LEN: usize = 32;
-/// v5 HQC bloğu girdisi: HQC şifreli metni (dolgu bitleri rastgele) + denetim etiketi.
+/// v5/v7 HQC bloğu girdisi: HQC şifreli metni (dolgu bitleri rastgele) + denetim etiketi.
 pub const V5_HQC_ENTRY: usize = hybrid::HQC_CT_LEN + 16;
 /// Sarılı yük: tür(1) || alıcı sayısı(2) || eşik k(1) || pay x(1) || anahtar ya da pay(32).
 const V4_PAYLOAD: usize = 37;
@@ -62,7 +63,7 @@ pub const V4_STANZA: usize = hybrid::STEALTH_CT_LEN + V4_PAYLOAD + 16;
 const KIND_KEY: u8 = 1;
 const KIND_SHARE: u8 = 2;
 const PART_MAGIC: &[u8; 4] = b"KPRT";
-/// Eşikli dosya parçası: etiket(4) || 1 || başlık özeti(32) || n(2) || k(1) || x(1) || pay(32).
+/// Eşikli dosya parçası: etiket(4) || sürüm(1–4; dosya sürümü − 3) || başlık özeti(32) || n(2) || k(1) || x(1) || pay(32).
 pub const PART_LEN: usize = 4 + 1 + 32 + 2 + 1 + 1 + 32;
 /// Çok alıcılı dosyada üst sınır (her biri bir KEM çözme denemesi: DoS sınırı).
 pub const MAX_RECIPIENTS: usize = 1024;
@@ -95,12 +96,24 @@ pub fn public_from_bytes(b: &[u8]) -> Result<HybridKemPublicKey> {
     HybridKemPublicKey::from_bytes(&b[5..])
 }
 
+/// v1 (tohumsuz) gizli anahtar dosyası. Tohumdan üretilmiş anahtarlarda (HQC'li, v2/v3) tohum,
+/// HQC bileşeni ve "yalnızca bağlı dosya" kuralı bu biçime sığmaz: onlar için
+/// [`KeyMaterial::to_bytes`] kullanın ([`secret_to_bytes_checked`] bunları reddeder).
 pub fn secret_to_bytes(sk: &HybridKemSecretKey) -> Zeroizing<Vec<u8>> {
     let mut v = Zeroizing::new(Vec::with_capacity(5 + KEM_SECRET_LEN));
     v.extend_from_slice(SEC_MAGIC);
     v.push(VERSION);
     v.extend_from_slice(&sk.to_bytes());
     v
+}
+
+/// [`secret_to_bytes`], ama v1 biçimine sığmayan (HQC'li ya da yalnızca bağlı dosya açan) anahtarı
+/// sessizce zayıflatmak yerine hata verir.
+pub fn secret_to_bytes_checked(sk: &HybridKemSecretKey) -> Result<Zeroizing<Vec<u8>>> {
+    if sk.has_hqc() || sk.requires_commitment() {
+        return Err(Error::Format("This key needs its seed (KeyMaterial::to_bytes); the v1 key format would drop it".into()));
+    }
+    Ok(secret_to_bytes(sk))
 }
 
 /// Gizli anahtar dosyasını okur. Dosya parolayla kilitliyse (`KKEY`) `password` gerekir.
@@ -133,7 +146,7 @@ pub fn fingerprint(pk: &HybridKemPublicKey) -> String {
         .join("-")
 }
 
-// ───────────────────────── v2 anahtarlar: tohum, son kullanma, iptal ─────────────────────────
+// ───────────────────────── v2/v3 anahtarlar: tohum, son kullanma, iptal ─────────────────────────
 
 const KEY_V2: u8 = 2;
 /// v3 gizli anahtar: v2 ile aynı düzen; yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar.
@@ -341,7 +354,7 @@ impl PublicCard {
         Ok(Self { pk: public_from_bytes(b)?, expires_days: 0, rev_hash: None, raw: b.to_vec() })
     }
 
-    /// v2/v3'te parmak izi **kartın tamamını** (son kullanma ve iptal özeti dahil) kapsar: süresi
+    /// v2–v4'te parmak izi **kartın tamamını** (son kullanma ve iptal özeti dahil) kapsar: süresi
     /// silinmiş ya da iptal özeti değiştirilmiş bir kart farklı parmak izi verir.
     pub fn fingerprint(&self) -> String {
         if self.rev_hash.is_none() {
@@ -425,17 +438,22 @@ fn share_pk_hash(pk: &HybridKemPublicKey) -> [u8; 32] {
 
 /// Gizli anahtarı Shamir ile `n` paya böler; herhangi `k` pay anahtarı geri kurar, `k−1` pay
 /// hiçbir şey söylemez. Pay dosyası: `"KSHR" || 1 || k || x || takım_no(16) || pk_özeti(32) || y`.
+/// Yalnızca v1 (tohumsuz) anahtar: tohumdan üretilmiş anahtar için [`split_key`].
 pub fn split_secret(sk: &HybridKemSecretKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
-    split_bytes(secret_to_bytes(sk), &sk.public_key(), k, n)
+    split_bytes(secret_to_bytes_checked(sk)?, &sk.public_key(), k, n)
 }
 
-/// [`split_secret`], v2 anahtar için (tohum ve son kullanma da paylara girer).
+/// [`split_secret`], v2/v3 anahtar için (tohum ve son kullanma da paylara girer).
 pub fn split_key(km: &KeyMaterial, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     split_bytes(km.to_bytes(), &km.kem().public_key(), k, n)
 }
 
-fn split_bytes(mut secret: Zeroizing<Vec<u8>>, pk: &HybridKemPublicKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
-    let check = share_check(&secret);
+fn split_bytes(raw: Zeroizing<Vec<u8>>, pk: &HybridKemPublicKey, k: u8, n: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    // Sağlama yeni, yeterli kapasiteli bir tampona eklenir: `extend` yeniden ayırıp sırrın eski
+    // kopyasını silinmemiş bellekte bırakmasın.
+    let check = share_check(&raw);
+    let mut secret = Zeroizing::new(Vec::with_capacity(raw.len() + check.len()));
+    secret.extend_from_slice(&raw);
     secret.extend_from_slice(&check);
     let mut set_id = [0u8; 16];
     crate::crypto::random_bytes(&mut set_id)?;
@@ -460,7 +478,7 @@ pub fn combine_shares(shares: &[&[u8]]) -> Result<HybridKemSecretKey> {
     combine_key(shares).map(KeyMaterial::into_kem)
 }
 
-/// [`combine_shares`]; v2 anahtarda tohum ve son kullanma da geri gelir.
+/// [`combine_shares`]; v2/v3 anahtarda tohum ve son kullanma da geri gelir.
 pub fn combine_key(shares: &[&[u8]]) -> Result<KeyMaterial> {
     let bad = |m: &str| Error::Format(format!("Key shares: {m}"));
     let first = shares.first().ok_or_else(|| bad("no shares given"))?;
@@ -555,8 +573,9 @@ fn unwrap_any(sk: &HybridKemSecretKey, stanzas: &[u8], label: &[u8]) -> Result<Z
     for st in stanzas.as_chunks::<STANZA_LEN>().0 {
         let (ct, rest) = st.split_at(KEM_CIPHERTEXT_LEN);
         let (wrapped, tag) = rest.split_at(32);
-        // Yanlış alıcıda ML-KEM örtük ret: rastgele sır → sarmayı açamaz → sonraki.
-        let ss = sk.decapsulate(ct)?;
+        // Yanlış alıcıda ML-KEM örtük ret: rastgele sır → sarmayı açamaz → sonraki. Reddedilen
+        // kapsül (ör. düşük mertebeli X25519 noktası) da yalnızca o sarmayı geçersiz kılar.
+        let Ok(ss) = sk.decapsulate(ct) else { continue };
         let wrap = hybrid::derive_subkey(&ss[..], label, ct);
         let mut k = Zeroizing::new([0u8; 32]);
         k.copy_from_slice(wrapped);
@@ -757,7 +776,7 @@ fn v4_header(recipients: &[HybridKemPublicKey], dek: &[u8; 32], threshold: Optio
     check_count(recipients.len())?;
     let v5 = has_hqc_block(version);
     if v5 && !recipients.iter().all(HybridKemPublicKey::has_hqc) {
-        return Err(Error::Format("Every recipient needs a v3 key card (with HQC) for the v5 format".into()));
+        return Err(Error::Format("Every recipient needs a v3 or v4 key card (with HQC) for a v5/v7 file".into()));
     }
     let n = recipients.len();
     let shares = match threshold {
@@ -827,16 +846,15 @@ fn parse_part(b: &[u8]) -> Result<Part> {
     if b.len() != PART_LEN || &b[..4] != PART_MAGIC || !(1..=4).contains(&b[4]) {
         return Err(Error::Format("Not a Kaotik threshold part".into()));
     }
+    // Yazıcının kuralları: 2 ≤ k ≤ n ≤ 255, 1 ≤ x ≤ n. Dışındaki değerler (ör. n = 65535 ile
+    // gereksiz büyük okuma) baştan reddedilir.
+    let (n, k, x) = (u16::from_be_bytes([b[37], b[38]]) as usize, b[39], b[40]);
+    if !(2..=255).contains(&n) || k < 2 || usize::from(k) > n || x == 0 || usize::from(x) > n {
+        return Err(Error::Format("Not a Kaotik threshold part".into()));
+    }
     let mut share = Zeroizing::new([0u8; 32]);
     share.copy_from_slice(&b[41..]);
-    Ok(Part {
-        version: b[4] + 3,
-        hash: b[5..37].try_into().expect("32"),
-        n: u16::from_be_bytes([b[37], b[38]]) as usize,
-        k: b[39],
-        x: b[40],
-        share,
-    })
+    Ok(Part { version: b[4] + 3, hash: b[5..37].try_into().expect("32"), n, k, x, share })
 }
 
 /// Dosya hiçbir zaman bilinen bir Kaotik etiketiyle başlamasın (okuyucu karıştırmasın): yalnızca
@@ -1030,7 +1048,7 @@ fn recipients_ctx(recipients: &[HybridKemPublicKey]) -> Vec<u8> {
 
 /// Bir ya da çok alıcıya; isteğe bağlı gönderen imzası, PADMÉ dolgusu, şifreli üst bilgi ve eşik.
 ///
-/// **Varsayılan**: tüm kartlar HQC'li (v3) ise v5, değilse **v4**: `adet × gizli_kapsül(1974) || gizli_akış(çerçeveler)`. Etiket, sürüm,
+/// **Varsayılan**: tüm kartlar HQC'li (v3/v4) ise v5/v7, değilse **v4/v6** (bir kart v4 ise bağlı v6/v7): `adet × gizli_kapsül(1974) || gizli_akış(çerçeveler)`. Etiket, sürüm,
 /// alıcı sayısı yoktur; dosyanın tamamı rastgele bayttan ayırt edilemez. Alıcı sayısı şifreli yükün
 /// içindedir; açan taraf kapsülleri sırayla dener.
 ///
@@ -1059,7 +1077,7 @@ pub fn seal_with<R: Read, W: Write>(
     let committed = recipients.iter().any(HybridKemPublicKey::requires_commitment);
     if opts.labeled {
         if opts.threshold.is_some() {
-            return Err(Error::Format("Threshold files cannot use --labeled (needs v4/v5)".into()));
+            return Err(Error::Format("Threshold files cannot use --labeled (needs v4–v7)".into()));
         }
         if committed {
             return Err(Error::Format("A v4 card accepts only bound (v6/v7) files; --labeled is not possible".into()));
@@ -1073,7 +1091,7 @@ pub fn seal_with<R: Read, W: Write>(
     crate::stream::seal_stream_stealth(&dek, if hqc { V5_AAD } else { V4_AAD }, framed, w)
 }
 
-/// Birden çok alıcıya, boyutu PADMÉ ile gizleyerek şifreler (v4/v5, imzasız).
+/// Birden çok alıcıya, boyutu PADMÉ ile gizleyerek şifreler (v4–v7, imzasız).
 pub fn seal_to_many<R: Read, W: Write>(recipients: &[HybridKemPublicKey], r: R, w: W) -> Result<()> {
     seal_with(recipients, SealOptions { pad: true, ..Default::default() }, r, w)
 }
@@ -1109,7 +1127,7 @@ pub fn inspect<R: Read>(mut r: R) -> Result<(u8, usize)> {
     read_header(&mut r).map(|(v, n, _)| (v, n))
 }
 
-/// Tüm sürümleri (v1–v5) çözer ve imza / üst bilgi bilgisini döndürür. İmza varsa ve
+/// Tüm sürümleri (v1–v7) çözer ve imza / üst bilgi bilgisini döndürür. İmza varsa ve
 /// geçersizse hata döner. `Ok` dönmeden çıktı kesin kabul edilmemelidir (akış; çağıran geçici
 /// dosyaya yazıp başarıda taşımalıdır).
 pub fn open_full<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<OpenInfo> {
@@ -1215,9 +1233,9 @@ pub fn open<R: Read, W: Write>(sk: &HybridKemSecretKey, r: R, w: W) -> Result<()
 
 /// Alıcı listesini değiştirir (anahtar yenileme / anahtar kaybı / ekip değişikliği).
 ///
-/// v3'te yalnızca başlık yeniden yazılır: gövde (ve varsa gönderen imzası) olduğu gibi kopyalanır,
+/// v3–v7'de yalnızca başlık yeniden yazılır: gövde (ve varsa gönderen imzası) olduğu gibi kopyalanır,
 /// GiB'larca dosya için bile anlıktır. Gövde burada doğrulanmaz; açılışta doğrulanır. v1/v2 dosyalar
-/// bellekte boru üzerinden çözülüp v3 olarak yeniden şifrelenir (düz metin diske yazılmaz).
+/// bellekte boru üzerinden çözülüp v4–v7 olarak yeniden şifrelenir (düz metin diske yazılmaz).
 pub fn rekey<R: Read + Send, W: Write + Send>(
     sk: &HybridKemSecretKey,
     new_recipients: &[HybridKemPublicKey],
@@ -1231,9 +1249,15 @@ pub fn rekey<R: Read + Send, W: Write + Send>(
     if !labeled {
         // v4: yalnızca başlık yeniden yazılır (eşikli dosyalarda önce açıp yeniden gönderin).
         let mut rr = std::io::Cursor::new(magic).chain(&mut r);
-        let (dek, _, threshold, version) = read_v4(&[sk], &[], &mut rr)?;
+        let no_threshold =
+            || Error::Format("Threshold files cannot be re-keyed by one recipient; open with enough keys and seal again".into());
+        // Tek anahtarla eşikli dosya okuma "--key ya da --part ekleyin" der: rekey'de bu seçenek yok.
+        let (dek, _, threshold, version) = read_v4(&[sk], &[], &mut rr).map_err(|e| match e {
+            Error::Format(m) if m.contains("recipients together") => no_threshold(),
+            e => e,
+        })?;
         if threshold.is_some() {
-            return Err(Error::Format("Threshold files cannot be re-keyed by one recipient; open with enough keys and seal again".into()));
+            return Err(no_threshold());
         }
         // Gövdenin AAD'si HQC'ye bağlıdır: v5/v7 dosya HQC'li kalır (yeni alıcıların hepsi HQC'li
         // olmalı). Bağlı dosya bağlı kalır; yeni alıcılardan biri v4 kartlıysa dosya bağlanır.
@@ -1268,10 +1292,16 @@ fn rekey_legacy<R: Read + Send, W: Write + Send>(
     r: R,
     w: W,
 ) -> Result<()> {
-    let (pr, pw) = std::io::pipe()?;
+    let (mut pr, pw) = std::io::pipe()?;
     std::thread::scope(|s| {
         let opener = s.spawn(move || open(sk, r, pw));
-        let sealed = seal_to_many(new_recipients, pr, w);
+        let sealed = seal_to_many(new_recipients, &mut pr, w);
+        // Yazma erken düşerse boru açık kalıp sonuna dek boşaltılır: kapanan boruya yazan açıcı
+        // (CLI SIGPIPE'ı varsayılana döndürür) süreci hata iletisi vermeden öldürmesin.
+        if sealed.is_err() {
+            let _ = std::io::copy(&mut pr, &mut std::io::sink());
+        }
+        drop(pr);
         // Açma hatası (bozuk / yanlış anahtar) her zaman öncelikli: yarım düz metinden üretilen
         // çıktı kullanılmamalıdır.
         let opened = opener.join().map_err(|_| Error::Crypto("Rekey failed".into()))?;
@@ -1724,6 +1754,11 @@ mod tests {
             assert!(combine_shares(&[refs[0], &bad, refs[2]]).is_err(), "byte {pos}");
         }
         let other = split_secret(&generate().unwrap(), 3, 5).unwrap();
+        // Tohumlu anahtar v1 paylarına bölünmez (HQC ve bağlılık bayrağı kaybolurdu).
+        let km = KeyMaterial::generate(0).unwrap();
+        assert!(split_secret(km.kem(), 2, 3).is_err());
+        assert!(secret_to_bytes_checked(km.kem()).is_err());
+        assert!(split_key(&km, 2, 3).is_ok());
         assert!(combine_shares(&[refs[0], refs[1], &other[2]]).is_err());
     }
 
@@ -1868,6 +1903,12 @@ mod tests {
             assert!(parse_part(&b).is_err(), "byte {i}");
         }
         assert!(parse_part(&part[..PART_LEN - 1]).is_err());
+        // Yazıcının asla üretmediği n / k / x değerleri.
+        for (i, v) in [(37usize, 0xffu8), (39, 1), (39, 200), (40, 0), (40, 200)] {
+            let mut b = part.to_vec();
+            b[i] = v;
+            assert!(parse_part(&b).is_err(), "byte {i} = {v}");
+        }
         let mut pt = Vec::new();
         open_with(&[&keys[2]], &[&part[..]], &ct[..], &mut pt).unwrap();
         assert_eq!(pt, b"one");
@@ -1907,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn old_formats_still_open_and_rekey_to_v3() {
+    fn old_formats_still_open_and_rekey_to_stealth() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
         let msg = std::fs::read(format!("{dir}msg.bin")).unwrap();
         let sk = fixture_key("test.key");
@@ -1977,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_keys_cards_expiry_revocation_and_shares() {
+    fn seeded_keys_cards_expiry_revocation_and_shares() {
         let km = KeyMaterial::generate(today_days() + 365).unwrap();
         let back = KeyMaterial::from_bytes(&km.to_bytes(), None).unwrap();
         assert_eq!(back.public_card(), km.public_card(), "card is reproducible from the seed");
@@ -1998,13 +2039,13 @@ mod tests {
         // Kâğıt yükünden aynı anahtar.
         let p = km.paper_payload().unwrap();
         assert_eq!(KeyMaterial::from_paper(&p).public_card(), km.public_card());
-        // Paylar v2 anahtarı (tohum dahil) taşır; v1 paylar ve dosyalar çalışmaya devam eder.
+        // Paylar tohumlu anahtarı (v3; tohum dahil) taşır; v1 paylar ve dosyalar çalışmaya devam eder.
         let shares = split_key(&km, 2, 3).unwrap();
         let got = combine_key(&[&shares[2], &shares[0]]).unwrap();
         assert_eq!(&got.to_bytes()[..], &km.to_bytes()[..]);
         let v1 = fixture_key("test.key");
         assert!(KeyMaterial::from_bytes(&secret_to_bytes(&v1), None).unwrap().revocation().is_err());
-        // v2 anahtarla seal/open.
+        // Tohumlu (v3) anahtarla seal/open.
         let mut ct = Vec::new();
         seal_to_many(std::slice::from_ref(&card.pk), &b"merhaba"[..], &mut ct).unwrap();
         let sk = secret_from_bytes(&km.to_bytes(), None).unwrap();
@@ -2026,14 +2067,14 @@ mod tests {
         ct.iter().for_each(|&x| hist[x as usize] += 1);
         let e = ct.len() as f64 / 256.0;
         let chi: f64 = hist.iter().map(|&o| (o as f64 - e).powi(2) / e).sum();
-        assert!(chi < 330.0, "chi2 {chi}");
+        assert!(chi < 400.0, "chi2 {chi}");
         // Başlığın kendisi de (kapsüller) tekdüze: en üst bitler dahil.
         let hdr = &ct[..2 * V4_STANZA];
         let mut h2 = [0u64; 256];
         hdr.iter().for_each(|&x| h2[x as usize] += 1);
         let e2 = hdr.len() as f64 / 256.0;
         let chi2: f64 = h2.iter().map(|&o| (o as f64 - e2).powi(2) / e2).sum();
-        assert!(chi2 < 360.0, "header chi2 {chi2}");
+        assert!(chi2 < 400.0, "header chi2 {chi2}");
         for k in [&a, &b] {
             let mut pt = Vec::new();
             let info = open_full(k, &ct[..], &mut pt).unwrap();

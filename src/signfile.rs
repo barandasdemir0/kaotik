@@ -117,7 +117,7 @@ impl SigningKey {
     /// Önceden hesaplanmış (alan ayırıcılı) 64 baytlık özetin imzası.
     ///
     /// **Hata enjeksiyonuna karşı** (voltaj/saat oynatma, Rowhammer, lazer): belirlenimci imzalarda
-    /// (Ed25519, ML-DSA) hesap sırasında tek bir bit hatası, hatalı imzanın yayımlanmasıyla gizli
+    /// (Ed25519; ML-DSA burada rastgeleleştirilmiştir ama aynı denetimden geçer) hesap sırasında tek bir bit hatası, hatalı imzanın yayımlanmasıyla gizli
     /// anahtarı sızdırabilir. Bu yüzden imza dışarı verilmeden önce kendi açık anahtarımızla
     /// doğrulanır; tutmazsa imza atılır ve hata döner.
     pub(crate) fn sign_digest(&self, d: &[u8; 64]) -> Result<Vec<u8>> {

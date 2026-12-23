@@ -1,11 +1,21 @@
 /* Kaotik C ABI — build: cargo build --release --features ffi
  * Link: libkaotik.{so,dylib,a} / kaotik.dll
+ * Static linking on Linux: add -Wl,-z,noexecstack (the bundled ML-KEM assembly does not mark the
+ * stack non-executable, so without it the linked program gets an executable stack).
  *
  * Memory: every output is a KaotikBuf allocated by the library.
- * Always release it with kaotik_buf_free() (contents are zeroed first).
+ * Always release it with kaotik_buf_free() (contents are zeroed first). A call overwrites its
+ * output KaotikBuf without freeing it: free a buffer before passing it again. Functions with two
+ * outputs reject the same KaotikBuf for both (return 1).
+ * Input lengths must not exceed PTRDIFF_MAX. A session or group handle must not be used from two
+ * threads at the same time (different handles are independent).
+ * Password files: the kaotik CLI extends the password with a context suffix before key
+ * derivation (FORMAT.md section 1), so CLI files and kaotik_encrypt_aes
+ * output do not open each other unless the caller applies the same transform.
  * Return codes: 0 OK, 1 bad argument, 2 crypto/auth failure, 3 internal panic.
  * kaotik_verify / kaotik_slh_verify / kaotik_verify_password return 1 = valid, 0 = invalid.
- * kaotik_verify_file is different: it returns a return code (0 = valid file structure).
+ * kaotik_verify_file is different: it returns a return code (0 = valid file structure; the content
+ * is not authenticated, only decryption does that).
  */
 #ifndef KAOTIK_H
 #define KAOTIK_H
@@ -74,6 +84,9 @@ int32_t kaotik_slh_verify(const uint8_t *public_key, size_t public_len, const ui
 typedef struct KaotikSession KaotikSession;
 int32_t kaotik_prekey_bundle(const uint8_t *identity_secret, size_t identity_len,
                              KaotikBuf *bundle_out, KaotikBuf *prekey_secret_out);
+/* The bundle's owner (its hybrid verifying key). initiate checks only that the bundle is signed by
+ * the identity inside it: compare this with your contact's key first, or the server can swap it. */
+int32_t kaotik_prekey_bundle_identity(const uint8_t *bundle, size_t bundle_len, KaotikBuf *identity_out);
 int32_t kaotik_session_initiate(const uint8_t *identity_secret, size_t identity_len,
                                 const uint8_t *bundle, size_t bundle_len,
                                 KaotikSession **session_out, KaotikBuf *init_out);

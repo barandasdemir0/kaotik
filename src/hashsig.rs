@@ -1,6 +1,6 @@
 //! Yalnızca hash fonksiyonlarına dayanan imza: **SLH-DSA-SHAKE-256s** (NIST FIPS 205, kategori 5).
 //!
-//! Güvenliği sadece SHAKE256'nın tek yönlülüğüne dayanır; kafes veya eliptik eğri varsayımı yoktur.
+//! Güvenliği yalnızca hash fonksiyonunun (SHAKE256) özelliklerine (tek yönlülük, ikinci ön-görüntü direnci) dayanır; kafes veya eliptik eğri varsayımı yoktur.
 //! Bu yüzden on yıllar ölçeğinde en muhafazakâr seçenektir. Bedeli: imza ~29 KiB ve imzalama yavaştır.
 //! Önerilen kullanım: uzun ömürlü **kök kimlik** anahtarı (cihaz/kimlik anahtarlarını imzalamak,
 //! yazılım sürümleri, arşiv belgeleri) — her sohbet mesajı için değil.
