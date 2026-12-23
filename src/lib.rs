@@ -1555,18 +1555,21 @@ mod tests {
     }
 
     /// Tampon yalnızca kalan süre kadar uyur: 100 ms süren işlem ~20 ms bekler, 300 ms
-    /// süren hiç beklemez.
+    /// süren hiç beklemez. Meşgul makinede her uyku uzayabilir: üst sınıra denemelerin en kısası bakar.
     #[test]
     fn min_decrypt_duration_sleeps_only_the_remainder() {
         for (work, max) in [(100, 200), (300, 380)] {
-            let t = Instant::now();
-            let slow = || {
-                std::thread::sleep(Duration::from_millis(work));
-                Ok(())
+            let run = || {
+                let t = Instant::now();
+                let slow = || {
+                    std::thread::sleep(Duration::from_millis(work));
+                    Ok(())
+                };
+                with_min_duration(slow).unwrap();
+                assert!(t.elapsed() >= MIN_DECRYPT_DURATION);
+                t.elapsed()
             };
-            with_min_duration(slow).unwrap();
-            assert!(t.elapsed() >= MIN_DECRYPT_DURATION);
-            assert!(t.elapsed() < Duration::from_millis(max), "{work}: {:?}", t.elapsed());
+            assert!((0..50).any(|_| run() < Duration::from_millis(max)), "{work}");
         }
     }
 

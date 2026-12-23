@@ -8,7 +8,11 @@ mod residue;
 use kaotik::hybrid::{HybridKemSecretKey, HybridSigningKey};
 use residue::{plain, Check, MARK, PASSWORD};
 use std::io::Cursor;
+use std::os::unix::fs::FileExt;
 use zeroize::Zeroizing;
+
+/// En küçük sayfa boyu; daha büyük sayfalar bunun katıdır.
+const PAGE: usize = 4096;
 
 /// Aranan sırlar maskeli tutulur: testin kendi kopyaları aramaya takılmasın.
 const MASK: u64 = 0x5ac3_96f1_0e7b_d248;
@@ -30,6 +34,7 @@ fn secret(name: &'static str, b: &[u8]) -> Secret {
 /// Yazılabilir bölgelerde bulunan artıklar: `ad+konum @ bölge`.
 fn search(secrets: &[Secret]) -> Vec<String> {
     let mut found = Vec::new();
+    let mem = std::fs::File::open("/proc/self/mem").unwrap();
     for line in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {
         let mut f = line.split_whitespace();
         let (range, perms) = (f.next().unwrap(), f.next().unwrap());
@@ -38,9 +43,17 @@ fn search(secrets: &[Secret]) -> Vec<String> {
         }
         let (a, b) = range.split_once('-').unwrap();
         let (a, b) = (usize::from_str_radix(a, 16).unwrap(), usize::from_str_radix(b, 16).unwrap());
+        // Haritada `rw` görünen sayfa yine de yasak olabilir (koruma sayfası): önce çekirdeğe sorulur,
+        // okunamayan sayfa sıfır sayılır.
+        let mut readable = false;
         // Hizalı, tekil okumalar: arama kendi yığınını da okur; blok kopyalama çakışırdı.
-        // SAFETY: bölge eşli ve okunabilir; başka iş parçacığı çalışmıyor.
-        let load = |at: usize| unsafe { (at as *const u64).read_volatile() };
+        let mut load = |at: usize| {
+            if at.is_multiple_of(PAGE) {
+                readable = mem.read_at(&mut [0], at as u64).is_ok_and(|n| n == 1);
+            }
+            // SAFETY: sayfa eşli ve okunabilir; başka iş parçacığı çalışmıyor.
+            if readable { unsafe { (at as *const u64).read_volatile() } } else { 0 }
+        };
         let (mut x, mut y) = (load(a), load(a + 8));
         for at in (a + 16..b).step_by(8) {
             let z = load(at);
@@ -70,6 +83,7 @@ fn search(secrets: &[Secret]) -> Vec<String> {
 #[test]
 fn nothing_secret_stays_in_the_process() {
     search_finds_a_leftover();
+    guard_pages_are_skipped();
     nothing_is_left_in_the_whole_process();
     #[cfg(feature = "extras")]
     past_chat_keys_are_gone();
@@ -94,6 +108,27 @@ fn search_finds_a_leftover() {
     let kept = std::hint::black_box(Box::new(key));
     assert!(!search(&secrets).is_empty());
     drop(kept);
+}
+
+/// Yeni glibc yığın koruma sayfasını `MADV_GUARD_INSTALL` ile koyar: bölge haritada tek parça ve
+/// `rw` görünür ama o sayfaya dokunmak çöktürür. Arama sayfayı atlar, ardını yine tarar.
+fn guard_pages_are_skipped() {
+    // SAFETY: yeni, başka kimsenin kullanmadığı üç sayfa; `key` üçüncü sayfanın içindedir.
+    unsafe {
+        let (rw, anon) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+        let p = libc::mmap(std::ptr::null_mut(), 3 * PAGE, rw, anon, -1, 0);
+        assert!(p != libc::MAP_FAILED);
+        // Eski çekirdek (< 6.13) isteği tanımaz; o zaman üç sayfa da olağan kalır.
+        libc::madvise(p.byte_add(PAGE), PAGE, 102);
+        // Anahtar doğrudan sayfaya yazılır: tek kopyası oradadır.
+        let key = std::slice::from_raw_parts_mut(p.byte_add(2 * PAGE).cast::<u8>(), 16);
+        (0..).zip(key.iter_mut()).for_each(|(i, b)| *b = i * 13 + 3);
+        let secrets = [secret("key", key)];
+        assert!(!search(&secrets).is_empty());
+        key.fill(0);
+        assert!(search(&secrets).is_empty());
+        libc::munmap(p, 3 * PAGE);
+    }
 }
 
 fn nothing_is_left_in_the_whole_process() {
