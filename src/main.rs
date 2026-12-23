@@ -1830,7 +1830,9 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let plain = match result {
                 Ok(Some(v)) => v,
                 Ok(None) => return Ok(()),
-                Err(_) if honey => Zeroizing::new(cli_ext::generate_honey_decoy(&blob, &pwd, &mode)),
+                Err(_) if honey => {
+                    Zeroizing::new(cli_ext::generate_honey_decoy(&blob, &pwd, &mode).map_err(kaotik::Error::Crypto)?)
+                }
                 Err(e) => return Err(e),
             };
             if output == "-" {

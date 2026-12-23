@@ -437,6 +437,7 @@ fn honey_answers_a_wrong_password() {
     assert!(!wrong(&["decrypt", "-i", "e", "-o", "-"]).status.success());
     let decoy = wrong(&["decrypt", "--honey", "-i", "e", "-o", "-"]);
     assert!(decoy.status.success() && decoy.stdout.len() > 100);
+    assert!(!String::from_utf8_lossy(&decoy.stdout).to_lowercase().contains("decoy"));
     assert!(wrong(&["decrypt", "--honey", "-i", "e", "-o", "b"]).status.success());
     assert_eq!(std::fs::read(d.path("b")).unwrap(), decoy.stdout, "the same password always gets the same answer");
     d.ok(&["decrypt", "--honey", "-i", "e", "-o", "c"]);

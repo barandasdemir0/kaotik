@@ -231,7 +231,8 @@ başlıkta yazılıdır. Asıl güvenlik §2'deki modlardan gelir.
 
 ### 8.1 Honey decrypt (tuzak çıktı)
 
-Yanlış parola verildiğinde hata yerine sahte ama anlamlı görünen bir çıktı üretilir:
+Yanlış parola verildiğinde (ya da dosya bozuksa) hata yerine sahte ama anlamlı görünen bir çıktı
+üretilir. Kriptografik koruma değildir: metnin kalıbı açık kaynaktadır, bu aracı bilen biri onu tanır.
 
 ```bash
 kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "mavi-kedi-yagmur-kalem-orman" --honey

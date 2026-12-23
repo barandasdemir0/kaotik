@@ -151,17 +151,19 @@ pub fn file_hash<R: std::io::Read>(mut r: R) -> std::io::Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
-pub fn generate_honey_decoy(ciphertext: &[u8], password: &str, mode: &str) -> Vec<u8> {
-    let seed = sha256(&[password.as_bytes(), mode.as_bytes(), ciphertext]);
+/// Çözülemeyen dosyanın yerine yazılan sahte metin: aynı dosya ve parola hep aynı metni verir. Parola
+/// Argon2id'den geçer: dosya bozuksa doğru parola da buraya düşer, yazılan metin onu hızlı denemeye yaramamalı.
+pub fn generate_honey_decoy(ciphertext: &[u8], password: &str, mode: &str) -> Result<Vec<u8>, String> {
+    let seed = wrap_key(password, &sha256(&[mode.as_bytes(), ciphertext]), b"honey")?;
     let mut body = String::new();
-    body.push_str("=== SYSTEM MEMO (DECOY) ===\n");
+    body.push_str("=== SYSTEM MEMO ===\n");
     body.push_str("classification: internal\n");
     body.push_str("status: operational\n");
     body.push_str("notes:\n");
     for i in 0..8 {
         body.push_str(&format!("- node-{} token: {:02x}{:02x}{:02x}{:02x}\n", i + 1, seed[i], seed[8 + i], seed[16 + i], seed[24 + i]));
     }
-    body.into_bytes()
+    Ok(body.into_bytes())
 }
 
 pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<Vec<u8>, String> {
@@ -686,9 +688,13 @@ mod tests {
     #[test]
     fn salts_are_random_and_decoys_look_like_memos() {
         assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
-        let decoy = |ct: &[u8], pw| String::from_utf8(generate_honey_decoy(ct, pw, "kaotik")).unwrap();
+        let decoy = |ct: &[u8], pw| String::from_utf8(generate_honey_decoy(ct, pw, "kaotik").unwrap()).unwrap();
         let d = decoy(b"ct", PW);
-        assert!(d.starts_with("=== SYSTEM MEMO (DECOY) ===\n") && d.lines().count() == 12, "{d}");
+        assert!(d.starts_with("=== SYSTEM MEMO ===\n") && d.lines().count() == 12, "{d}");
+        // Metin sahte olduğunu söylemez ve parolanın hızlı bir özetini taşımaz.
+        assert!(!d.to_lowercase().contains("decoy"), "{d}");
+        let key = wrap_key(PW, &sha256(&[b"kaotik", b"ct"]), b"honey").unwrap();
+        assert!(d.contains(&format!("node-1 token: {:02x}{:02x}{:02x}{:02x}\n", key[0], key[8], key[16], key[24])), "{d}");
         // Aynı deneme hep aynı metni verir; başka parola ya da dosya başka metin.
         assert_eq!(d, decoy(b"ct", PW));
         assert!(d != decoy(b"ct", BAD) && d != decoy(b"cu", PW));
