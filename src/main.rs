@@ -727,9 +727,9 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
-/// Kalan süre (saniye): `done` adım `elapsed` saniye sürdüyse `left` adım ne kadar sürer.
-fn seconds_left(elapsed: f64, done: u64, left: u64) -> u64 {
-    (elapsed * left as f64 / done as f64) as u64
+/// Kalan süre (saniye): `start`'tan `done`'a `elapsed` saniyede gelindiyse `total`'a ne kadar var.
+fn seconds_left(elapsed: f64, start: u64, done: u64, total: u64) -> u64 {
+    (elapsed * (total - done) as f64 / (done - start) as f64) as u64
 }
 
 /// "500", "64K", "50M", "2G" → bayt.
@@ -2354,7 +2354,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let mut last_save = std::time::Instant::now();
             loop {
                 let finished = solver.step(200_000);
-                let left = seconds_left(start.elapsed().as_secs_f64(), solver.done() - start_done, t - solver.done());
+                let left = seconds_left(start.elapsed().as_secs_f64(), start_done, solver.done(), t);
                 eprint!(
                     "\r{:5.1}%  {}/{t}  ~{} left   ",
                     100.0 * solver.done() as f64 / t as f64,
@@ -2459,11 +2459,11 @@ mod tests {
 
     #[test]
     fn remaining_time_is_proportional() {
-        assert_eq!(seconds_left(10.0, 200, 600), 30);
-        assert_eq!(seconds_left(10.0, 600, 200), 3);
-        assert_eq!(seconds_left(10.0, 600, 0), 0);
+        assert_eq!(seconds_left(10.0, 0, 200, 800), 30);
+        assert_eq!(seconds_left(10.0, 100, 700, 900), 3);
+        assert_eq!(seconds_left(10.0, 100, 700, 700), 0);
         // Kayıt zaten son adımdaysa bu çalışmada adım atılmaz.
-        assert_eq!(seconds_left(0.0, 0, 0), 0);
+        assert_eq!(seconds_left(0.0, 700, 700, 700), 0);
     }
 
     #[test]

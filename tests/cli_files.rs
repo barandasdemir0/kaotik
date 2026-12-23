@@ -507,6 +507,15 @@ fn input_and_output_can_be_pipes_separately() {
     let e = std::fs::File::open(d.path("e")).unwrap();
     assert!(d.cmd(&["decrypt", "-i", "-", "-o", "b"]).stdin(e).status().unwrap().success());
     assert_eq!(d.read("b"), "boru");
+    // `verify` etiketli dosyayı iki yoldan da denetler; kesik dosyayı ikisinde de reddeder.
+    d.ok(&["encrypt", "--mode", "aes", "-i", "a", "-o", "whole"]);
+    let whole = std::fs::read(d.path("whole")).unwrap();
+    std::fs::write(d.path("cut"), &whole[..whole.len() - 20]).unwrap();
+    for (f, good) in [("whole", true), ("cut", false)] {
+        assert_eq!(d.run(&["verify", "-i", f]).status.success(), good, "{f}");
+        let pipe = std::fs::File::open(d.path(f)).unwrap();
+        assert_eq!(d.cmd(&["verify", "-i", "-"]).stdin(pipe).status().unwrap().success(), good, "{f}");
+    }
 }
 
 /// `seal` boyutu gizler; yalnızca `--no-pad` gizlemez.
