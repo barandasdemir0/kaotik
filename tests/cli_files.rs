@@ -140,6 +140,9 @@ fn migrate_keeps_folders() {
     d.ok(&["migrate", "--to", "kaotik", "-i", "a.enc", "-o", "b.enc"]);
     d.ok(&["decrypt", "-i", "b.enc", "-o", "out"]);
     assert_eq!(d.read("out/a.txt"), "selam");
+    // `plausible-open` da klasörü açar: her v12 dosyasını okur.
+    d.ok(&["plausible-open", "-i", "b.enc", "-o", "out2"]);
+    assert_eq!(d.read("out2/a.txt"), "selam");
     // Tek dosyalar iki hedefe de taşınır.
     d.write("f", "dosya");
     d.ok(&["encrypt", "-i", "f", "-o", "f.enc"]);
@@ -305,8 +308,20 @@ fn info_names_every_file_kind() {
     }
     std::fs::copy(d.path("test4.revoke.cert"), d.path("test4.revoke")).unwrap();
     d.ok(&["sign", "--key", "test.sigkey", "-i", "msg.bin", "-o", "msg.sig"]);
-    for (name, label) in [("yubi", "KYBK"), ("tpm", "KTPM"), ("aes9", "KAOS\x08\0\x03yarim")] {
+    for (name, label) in [
+        ("yubi", "KYBK"),
+        ("tpm", "KTPM"),
+        ("aes9", "KAOS\x08\0\x03yarim"),
+        ("v9", "KAOS\x09\0\x01"),
+        ("kyber", "KAOS\x03\0\x02"),
+        ("short-kaos", "KAOS\x03\0"),
+        ("short-share", "KSHR\x01\x02"),
+    ] {
         d.write(name, label);
+    }
+    for (name, day) in [("past.pub", 20_000), ("future.pub", 60_000)] {
+        let card = kaotik::keyfile::KeyMaterial::from_seed(&[7; 32], day).public_card();
+        std::fs::write(d.path(name), card).unwrap();
     }
     let unlabeled = "no recognizable label";
     let table: &[(&str, &[&str])] = &[
@@ -315,6 +330,12 @@ fn info_names_every_file_kind() {
         ("msg.v11.kao", &["kaotik v11 (format version 11), 43084 bytes", "size hiding", "valid (not decrypted)"]),
         ("msg.v8.aes", &["AES-256-GCM stream (format version 8), 4175 bytes", "valid (not decrypted)"]),
         ("aes9", &["format version 8", "INVALID"]),
+        ("v9", &["kaotik v9 (format version 9), 7 bytes", "read-only", "INVALID"]),
+        ("kyber", &["Kyber (legacy mode) (format version 3)", "--key-out"]),
+        ("short-kaos", &[unlabeled, "(6 bytes)"]),
+        ("short-share", &[unlabeled, "(6 bytes)"]),
+        ("past.pub", &["expires: 2024-10-04 (EXPIRED)"]),
+        ("future.pub", &["expires: 2134-04-11\n"]),
         ("msg.v1.kpq", &["(seal) v1, 1 recipient(s), 5748 bytes", "older format", "not identified"]),
         ("msg.v2.kpq", &["(seal) v2, 3 recipient(s)", "older format"]),
         ("msg.v3.kpq", &["(seal) v3, 2 recipient(s)", "inside the encryption", "not identified"]),
@@ -452,4 +473,149 @@ fn fingerprints_and_card_notes_fit_the_key() {
         assert!(o.status.success(), "{f}");
         assert_eq!(String::from_utf8_lossy(&o.stderr).contains("old (v1) key"), old, "{f}");
     }
+}
+
+/// Eski AES ve Kyber dosyaları da taşınır; `--to kaotik` boyutu `encrypt` gibi gizler.
+#[test]
+fn migrate_reads_every_old_mode() {
+    let d = Dir::new("migrate-modes");
+    let text = "eski kip ".repeat(12_345);
+    d.write("a", &text);
+    d.ok(&["encrypt", "-i", "a", "-o", "kaotik.enc"]);
+    d.ok(&["encrypt", "--mode", "aes", "-i", "a", "-o", "aes.enc"]);
+    d.ok(&["encrypt", "--mode", "kyber", "--key-out", "k", "-i", "a", "-o", "kyber.enc"]);
+    d.fails(&["migrate", "--to", "kaotik", "-i", "kyber.enc", "-o", "x"], "need --key-file");
+    assert!(!exists(d.path("x")));
+    let len = |f: &str| std::fs::metadata(d.path(f)).unwrap().len();
+    for from in ["kaotik", "aes", "kyber"] {
+        let key: &[&str] = if from == "kyber" { &["--key-file", "k"] } else { &[] };
+        d.ok(&[&["migrate", "--to", "kaotik", "-i", &format!("{from}.enc"), "-o", "new"][..], key].concat());
+        assert_eq!(len("new"), len("kaotik.enc"), "{from}");
+        d.ok(&["decrypt", "-i", "new", "-o", "b"]);
+        assert!(d.read("b") == text, "{from}");
+    }
+}
+
+/// Girdi ve çıktı birbirinden bağımsız olarak boru olabilir.
+#[test]
+fn input_and_output_can_be_pipes_separately() {
+    let d = Dir::new("one-pipe");
+    d.write("a", "boru");
+    d.ok(&["encrypt", "-i", "a", "-o", "e"]);
+    let o = d.run(&["decrypt", "-i", "e", "-o", "-"]);
+    assert!(o.status.success() && o.stdout == b"boru" && !exists(d.path("-")));
+    let e = std::fs::File::open(d.path("e")).unwrap();
+    assert!(d.cmd(&["decrypt", "-i", "-", "-o", "b"]).stdin(e).status().unwrap().success());
+    assert_eq!(d.read("b"), "boru");
+}
+
+/// `seal` boyutu gizler; yalnızca `--no-pad` gizlemez.
+#[test]
+fn seal_pads_unless_told_not_to() {
+    let d = Dir::new("pad");
+    d.ok(&["keygen", "-o", "k"]);
+    d.write("a", &"x".repeat(100_000));
+    d.write("b", &"x".repeat(100_001));
+    let len = |args: &[&str]| {
+        d.ok(&[&["seal", "--to", "k.pub", "-o", "e"][..], args].concat());
+        std::fs::metadata(d.path("e")).unwrap().len()
+    };
+    assert_eq!(len(&["-i", "a"]), len(&["-i", "b"]));
+    assert_eq!(len(&["--no-pad", "-i", "a"]) + 1, len(&["--no-pad", "-i", "b"]));
+}
+
+/// Eşikli dosya düz payla da şifreli payla da açılır; bozuk pay adıyla bildirilir.
+#[test]
+fn threshold_parts_work_plain_and_encrypted() {
+    let d = Dir::new("parts");
+    d.write("a", "esik");
+    d.ok(&["keygen", "-o", "k"]);
+    d.ok(&["keygen", "-o", "m"]);
+    d.ok(&["seal", "--threshold", "2", "--to", "k.pub", "--to", "m.pub", "-i", "a", "-o", "e"]);
+    d.ok(&["share-open", "--key", "m.key", "-i", "e", "-o", "plain"]);
+    d.ok(&["share-open", "--key", "m.key", "--to", "k.pub", "-i", "e", "-o", "locked"]);
+    for part in ["plain", "locked"] {
+        let out = format!("{part}.out");
+        d.ok(&["open", "--key", "k.key", "--part", part, "-i", "e", "-o", &out]);
+        assert_eq!(d.read(&out), "esik");
+    }
+    let whole = std::fs::read(d.path("plain")).unwrap();
+    std::fs::write(d.path("cut"), &whole[..whole.len() - 1]).unwrap();
+    d.fails(&["open", "--key", "k.key", "--part", "cut", "-i", "e", "-o", "x"], "cut: not a part");
+    assert!(!exists(d.path("x")));
+}
+
+/// Basılan kelimeler olduğu gibi geri okunur; "Share N:" başlığı yalnızca bölünmüş yedekte vardır.
+#[test]
+fn printed_paper_backups_restore() {
+    let d = Dir::new("paper");
+    d.ok(&["keygen", "-o", "k"]);
+    let restore = |words: &str, out: &str| {
+        // Baskıdaki sıra numaraları kâğıtta kalır: yalnızca kelimeler yazılır.
+        let typed = words.lines().map(|l| match l.starts_with("Share") {
+            true => format!("{l}\n"),
+            false => l.split_whitespace().filter(|w| !w.ends_with('.')).collect::<Vec<_>>().join(" ") + "\n",
+        });
+        d.write("typed", &typed.collect::<String>());
+        let stdin = std::fs::File::open(d.path("typed")).unwrap();
+        assert!(d.cmd(&["paper-restore", "-o", out]).stdin(stdin).status().unwrap().success(), "{out}");
+        assert!(std::fs::read(d.path(&format!("{out}.key"))).unwrap() == std::fs::read(d.path("k.key")).unwrap(), "{out}");
+    };
+    let print = |args: &[&str]| {
+        let o = d.run(&[&["paper-backup", "--key", "k.key"][..], args].concat());
+        assert!(o.status.success());
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let whole = print(&[]);
+    assert!(!whole.contains("Share"));
+    restore(&whole, "whole");
+    let split = print(&["--split", "2/3"]);
+    let third = split.find("Share 3:").unwrap();
+    assert!(split.starts_with("Share 1:") && split.contains("\nShare 2:"));
+    restore(&split[..third], "split");
+}
+
+/// `repair-check` onarılabilir hasarda başarı, onarılamayanda hata döndürür.
+#[test]
+fn repair_check_tells_if_the_damage_can_be_fixed() {
+    let d = Dir::new("damage");
+    let data = "0123456789abcdef".repeat(20_000);
+    d.write("a", &data);
+    d.ok(&["repair-create", "--percent", "5", "-i", "a"]);
+    let check = || {
+        let o = d.run(&["repair-check", "-i", "a"]);
+        (o.status.success(), String::from_utf8([o.stdout, o.stderr].concat()).unwrap())
+    };
+    let (ok, out) = check();
+    assert!(ok && out.contains("is intact"), "{out}");
+    d.write("a", &data.replacen('5', "!", 1));
+    let (ok, out) = check();
+    assert!(ok && out.contains("DAMAGED") && out.contains("Repairable"), "{out}");
+    d.ok(&["repair-fix", "-i", "a"]);
+    assert!(d.read("a") == data);
+    d.write("a", &data.replace('5', "!"));
+    let (ok, out) = check();
+    assert!(!ok && out.contains("Not repairable"), "{out}");
+}
+
+/// Zaman kilidi kayıttan sürer ve kaydı sonunda siler; kısa hesap hiç kayıt yazmaz.
+#[test]
+fn timelock_resumes_from_its_checkpoint() {
+    let d = Dir::new("timelock");
+    let steps = 200_500;
+    let mut file = Vec::new();
+    kaotik::timelock::lock(steps, &b"sabir"[..], &mut file).unwrap();
+    std::fs::write(d.path("a"), &file).unwrap();
+    // Olmayan klasör: kayıt yazılmaya kalkılsaydı hata verirdi.
+    d.ok(&["timelock-open", "--checkpoint", "yok/kayit", "-i", "a", "-o", "b"]);
+    assert_eq!(d.read("b"), "sabir");
+    let (t, n) = kaotik::timelock::read_header(&mut &file[..]).unwrap();
+    let mut solver = kaotik::timelock::Solver::new(&n, t);
+    solver.step(steps - 10);
+    std::fs::write(d.path("a.progress"), solver.checkpoint()).unwrap();
+    let o = d.run(&["timelock-open", "-i", "a", "-o", "c"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && err.contains("a.progress: 200490/200500"), "{err}");
+    assert_eq!(d.read("c"), "sabir");
+    assert!(!exists(d.path("a.progress")));
 }

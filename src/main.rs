@@ -727,6 +727,11 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
+/// Kalan süre (saniye): `done` adım `elapsed` saniye sürdüyse `left` adım ne kadar sürer.
+fn seconds_left(elapsed: f64, done: u64, left: u64) -> u64 {
+    (elapsed * left as f64 / done as f64) as u64
+}
+
 /// "500", "64K", "50M", "2G" → bayt.
 fn parse_size(s: &str) -> kaotik::Result<u64> {
     parse_scaled(&s.to_ascii_uppercase(), &[('K', 1 << 10), ('M', 1 << 20), ('G', 1 << 30)])
@@ -2349,20 +2354,19 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let mut last_save = std::time::Instant::now();
             loop {
                 let finished = solver.step(200_000);
-                let el = start.elapsed().as_secs_f64().max(1e-9);
-                let rate = (solver.done() - start_done) as f64 / el;
-                let left = if rate > 0.0 { (t - solver.done()) as f64 / rate } else { 0.0 };
+                let left = seconds_left(start.elapsed().as_secs_f64(), solver.done() - start_done, t - solver.done());
                 eprint!(
                     "\r{:5.1}%  {}/{t}  ~{} left   ",
                     100.0 * solver.done() as f64 / t as f64,
                     solver.done(),
-                    human_duration(left as u64)
+                    human_duration(left)
                 );
                 if finished {
                     break;
                 }
                 if last_save.elapsed().as_secs() >= 30 {
-                    std::fs::write(&cp_path, solver.checkpoint())?;
+                    // Yarım kalan yazma, günlerce süren hesabın önceki kaydını bozmamalı.
+                    write_atomic(&cp_path, |w| Ok(w.write_all(&solver.checkpoint())?))?;
                     last_save = std::time::Instant::now();
                 }
             }
@@ -2451,6 +2455,15 @@ mod tests {
         for s in ["", "K", "1T", "-1K", "1KB", "17179869184G"] {
             assert!(parse_size(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn remaining_time_is_proportional() {
+        assert_eq!(seconds_left(10.0, 200, 600), 30);
+        assert_eq!(seconds_left(10.0, 600, 200), 3);
+        assert_eq!(seconds_left(10.0, 600, 0), 0);
+        // Kayıt zaten son adımdaysa bu çalışmada adım atılmaz.
+        assert_eq!(seconds_left(0.0, 0, 0), 0);
     }
 
     #[test]
