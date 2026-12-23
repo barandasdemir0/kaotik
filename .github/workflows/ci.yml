@@ -54,6 +54,15 @@ jobs:
       - run: cargo clippy --offline --lib --tests --no-default-features -- -D warnings
       - run: cargo test --release --offline --no-default-features
 
+  # Cargo.toml'daki rust-version (bağımlılıkların en yükseği: hqc-kem 1.89) gerçekten derleniyor mu.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo check --offline --features ffi --all-targets
+      - run: cargo check --offline --no-default-features --lib --tests
+
   lint:
     runs-on: ubuntu-latest
     steps:

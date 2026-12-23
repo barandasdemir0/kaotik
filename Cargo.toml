@@ -2,6 +2,8 @@
 name = "kaotik"
 version = "0.1.0"
 edition = "2021"
+# En düşük Rust sürümü: bağımlılıklardan hqc-kem 1.89 ister (CI `msrv` işi sınar).
+rust-version = "1.89"
 repository = "https://github.com/barandasdemir0/kaotik"
 description = "Post-quantum file encryption library and CLI: X25519 + ML-KEM-1024 + HQC-256, Ed25519 + ML-DSA-87 + SLH-DSA"
 license = "MIT"

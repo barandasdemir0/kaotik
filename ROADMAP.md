@@ -19,9 +19,12 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Sabit zamanlı kaotik S-kutusu (SIMD: SSSE3/AVX2/NEON), sabit zamanlı Shamir.
 
 ### Anahtar yönetimi ve özellikler
-- [x] Shamir payları, YubiKey, TPM 2.0, OS anahtar zinciri, parola kilidi, 27 kelimelik kâğıt yedek.
+- [x] Shamir payları, YubiKey, TPM 2.0 (PIN ve PCR politikası), OS anahtar zinciri, parola kilidi,
+      27 kelimelik kâğıt yedek.
 - [x] Son kullanma, iptal sertifikası, `rekey`, ana anahtarla onaylı kartlar (`certify`, `--trust`).
 - [x] Birden çok alıcı, eşikli açma, gönderen imzası, klasör şifreleme, inkâr edilebilir dosya.
+- [x] Dosya anahtarına bağlı seal (v6/v7): alıcılara farklı içerik gösterilemez; yeni (v3) anahtarlar
+      bağsız biçimi reddeder (sürüm düşürmeye karşı).
 - [x] Reed–Solomon onarım verisi, RSW zaman kilidi, boyut sınıfları, parmak izi (12 kelime / QR).
 - [x] Kütüphane: hibrit API, akış şifreleme, kuantum sonrası Double Ratchet (başlık şifreli),
       grup sohbeti, anahtar saklama, parola hash'i; C, Python ve WebAssembly bağlamaları.

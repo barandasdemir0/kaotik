@@ -82,6 +82,12 @@ bu karta `seal` otomatik olarak v5 yazar. Eski (v2) bir anahtarınız varsa ayn�
 üretip paylaşın: `kaotik card --key ben.key -o ben.pub`. Alıcılardan biri eski kartlıysa dosya v4
 (iki aile) olur. `kaotik info ben.pub` kartın kaç aile taşıdığını gösterir.
 
+**Bağlı dosyalar:** `keygen`'in yeni anahtarı (v3) kart v4 verir. Alıcılardan biri v4 kartlıysa
+`seal` dosyanın sonuna dosya anahtarının özetini ekler (v6/v7): çok alıcılı dosyada gönderen
+alıcılara farklı içerik gösteremez, eşikli dosyada sahte pay kabul edilmez. v3 anahtar yalnızca
+bu bağlı dosyaları açar; eski sürümler v4 karta şifreleyemez. Eski (v2) anahtarlar her şeyi
+açmaya devam eder, ama bu korumayı almak için yeni anahtar üretip yeni kartı dağıtın.
+
 **Parola yazmak gözlemlenebilir** (kamera, klavye sesi, yapay zekâyla el hareketi analizi).
 Parolasız akış (`keygen` + `seal`/`open`) bu riski tamamen kaldırır. Ayrıntı: GUVENLIK_MODELI.md, "Gözetleme saldırıları".
 
@@ -415,8 +421,9 @@ dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
 ```bash
 kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
 ```
-v3, v4 ve v5 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
-bellekte (diske düz metin yazmadan) v4/v5'e çevrilir.
+v3–v7 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
+bellekte (diske düz metin yazmadan) v4–v7'ye çevrilir. Yeni alıcılardan biri v4 kartlıysa v4/v5 dosya
+bağlı biçime (v6/v7) geçer.
 
 ### Klasör şifreleme
 ```bash
@@ -442,9 +449,16 @@ da iptal özeti değiştirilmiş sahte kart farklı parmak izi verir.
 ### TPM 2.0 (anahtar bu bilgisayara kilitli)
 ```bash
 kaotik keygen -o ali --tpm        # tpm2-tools gerekir (Linux; Windows'ta tpm2-tools kurulumu)
+kaotik keygen -o ali --tpm --protect --password-file pin.txt   # + PIN (TPM deneme kilidi)
+kaotik keygen -o ali --tpm --protect --tpm-pcr 7               # + Secure Boot durumuna bağlı
 kaotik paper-backup --key ali.key # TPM bozulur/sıfırlanırsa tek kurtuluş: kâğıt yedek
 ```
-Anahtar dosyası kopyalansa bile başka makinede açılamaz. Apple Secure Enclave yalnızca P-256
+Anahtar dosyası kopyalansa bile başka makinede açılamaz. `--protect` ile açarken PIN de gerekir
+(`--password-file` ya da `KAOTIK_PASSWORD`): PIN Argon2id'den geçer, yanlış denemeleri TPM sayar ve
+belli sayıdan sonra kilitlenir; bilgisayarı çalan da anahtarı açamaz. `--tpm-pcr` anahtarı seçilen
+PCR'lerin şimdiki değerlerine bağlar: önyükleme zinciri (BIOS, önyükleyici, Secure Boot ayarı)
+değişince anahtar açılmaz ve kâğıt yedekten geri yüklenir. `kaotik info ali.key` hangisinin
+etkin olduğunu gösterir. Apple Secure Enclave yalnızca P-256
 anahtarlarını içeride tutar (X25519/ML-KEM'i değil); macOS'ta `--keyring` (Anahtar Zinciri) kullanın.
 
 ### Bilgi ve öz test

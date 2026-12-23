@@ -19,7 +19,7 @@ belleği güvenli sıfırlamada, işletim sistemi çağrılarında ve C arayüz�
 Her durumda bir saldırganın **birbirinden bağımsız problemlerin hepsini birden** çözmesi gerekir:
 biri (örneğin kuantum bilgisayarla X25519) kırılsa bile diğerleri korur.
 
-- **Etiketsiz dosyalar:** yeni `encrypt` (v12) ve `seal` (v4/v5) çıktılarında sihirli sözcük, sürüm
+- **Etiketsiz dosyalar:** yeni `encrypt` (v12) ve `seal` (v4–v7) çıktılarında sihirli sözcük, sürüm
   ya da alıcı sayısı yoktur; ilk bayttan son bayta rastgele veriden ayırt edilemez (Elligator 2 +
   Kemeleon). Dışarıdan yalnızca boyut görünür, o da yuvarlanır (PADMÉ ya da `--size-class`).
 - **Boyut sınırı yok:** büyük dosyalar sabit bellekle, tüm çekirdeklerde akış hâlinde işlenir.
@@ -84,7 +84,7 @@ Tüm komutlar ve seçenekler: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) ve `k
 dosyada iz bırakmaz, bu yüzden çözerken de `--strong-kdf` verilmelidir.
 
 `kaotik verify -i dosya` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v9–v11) yapısını
-parola olmadan denetler. Etiketsiz dosyalar (`encrypt` v12, `seal` v4/v5) tasarım gereği tanınamaz;
+parola olmadan denetler. Etiketsiz dosyalar (`encrypt` v12, `seal` v4–v7) tasarım gereği tanınamaz;
 onlar yalnızca doğru parola ya da anahtarla açılarak doğrulanır.
 
 ## Öne çıkanlar

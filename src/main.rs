@@ -513,7 +513,9 @@ enum Commands {
         new_signer: bool,
     },
     /// Parolasız şifreleme için anahtar çifti üretir: X25519 + ML-KEM-1024 + HQC-256 (üç matematik ailesi, kuantum sonrası).
-    /// `<ad>.pub` paylaşılır; `<ad>.key` gizli tutulur (0600 izinle yazılır).
+    /// `<ad>.pub` paylaşılır; `<ad>.key` gizli tutulur (0600 izinle yazılır). Yeni anahtar (v3, kart v4)
+    /// yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar: gönderen alıcılara farklı içerik
+    /// gösteremez. Eski Kaotik sürümleri v4 karta şifreleyemez.
     Keygen {
         /// Dosya adı öneki: <ad>.key ve <ad>.pub yazılır.
         #[arg(short, long)]
@@ -538,9 +540,14 @@ enum Commands {
         #[arg(long)]
         yubikey: Option<u8>,
         /// Gizli anahtarı bu makinenin TPM 2.0 yongasına mühürle (tpm2-tools gerekir). Dosya başka
-        /// makinede açılamaz; önce `paper-backup` ile kâğıt yedek alın.
+        /// makinede açılamaz; önce `paper-backup` ile kâğıt yedek alın. --protect ile PIN de gerekir
+        /// (--password-file ya da KAOTIK_PASSWORD; yanlış PIN'ler TPM'in deneme kilidine sayılır).
         #[arg(long)]
         tpm: bool,
+        /// --tpm ile: anahtar yalnızca bu PCR'ler (SHA-256) şimdiki değerlerindeyken açılır, örn. 7
+        /// (Secure Boot) ya da 0,2,4,7. Önyükleme zinciri değişirse kâğıt yedekten geri yüklenir.
+        #[arg(long, requires = "tpm")]
+        tpm_pcr: Option<String>,
         /// Son kullanma: YYYY-MM-DD, <n>d, <n>y (örn. 2y) ya da never. Süresi dolan karta şifreleme
         /// reddedilir (eski dosyalar açılmaya devam eder). Varsayılan: süresiz.
         #[arg(long)]
@@ -648,8 +655,9 @@ enum Commands {
         parts: Vec<String>,
     },
     /// Şifreli dosyanın alıcı listesini değiştirir (anahtar yenileme, kayıp anahtar, ekip değişikliği).
-    /// v3, v4 ve v5 dosyalarda yalnızca başlık yeniden yazılır (gövde ve gönderen imzası korunur);
-    /// v1/v2 dosyalar v4/v5'e çevrilir.
+    /// v3–v7 dosyalarda yalnızca başlık yeniden yazılır (gövde ve gönderen imzası korunur);
+    /// v1/v2 dosyalar v4–v7'ye çevrilir. Yeni alıcılardan biri v4 kartlıysa v4/v5 dosya bağlı
+    /// (v6/v7) biçime geçer.
     Rekey {
         #[arg(short, long)]
         input: String,
@@ -1138,7 +1146,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             say(&format!("key-encrypted (seal) v{v}, {n} recipient(s), {size} bytes"));
             match v {
                 3 => println!("  sender signature, folder flag and real size are inside the encryption (visible to recipients only)"),
-                _ => println!("  older format; `kaotik rekey` converts it to v4/v5"),
+                _ => println!("  older format; `kaotik rekey` converts it to v4–v7"),
             }
             println!("  recipients are not identified in the file (no key IDs)");
         }
@@ -1151,6 +1159,9 @@ fn print_info(path: &str) -> kaotik::Result<()> {
             ));
             if !card.pk.has_hqc() {
                 println!("  older card: files to it use seal v4 (two families); the owner can make a v3 card with `kaotik card`");
+            }
+            if card.pk.requires_commitment() {
+                println!("  files to it are bound to one file key (seal v6/v7): every recipient gets the same content");
             }
             print_cert_status(path, &card_raw);
             println!("  fingerprint: {}", card.fingerprint());
@@ -1167,10 +1178,26 @@ fn print_info(path: &str) -> kaotik::Result<()> {
                 }
             }
         }
-        b"KPQS" => say(&format!("SECRET key v{ver}{} — keep private", if ver == 2 { " (seed; paper backup possible)" } else { "" })),
+        b"KPQS" => say(&format!(
+            "SECRET key v{ver}{} — keep private",
+            match ver {
+                2 => " (seed; paper backup possible)",
+                3 => " (seed; paper backup possible; opens only bound v6/v7 files)",
+                _ => "",
+            }
+        )),
         b"KKEY" => say("SECRET key, password-locked (Argon2id)"),
         b"KYBK" => say("SECRET key, bound to a YubiKey"),
-        b"KTPM" => say("SECRET key, sealed to a TPM 2.0 chip (opens only on that machine)"),
+        b"KTPM" => {
+            say("SECRET key, sealed to a TPM 2.0 chip (opens only on that machine)");
+            let (pin, pcrs) = tpm::describe(&std::fs::read(path)?);
+            if pin {
+                println!("  PIN required (Argon2id; wrong PINs count towards the TPM lockout)");
+            }
+            if let Some(p) = pcrs {
+                println!("  bound to PCR {p} (SHA-256): opens only while the boot chain is unchanged");
+            }
+        }
         b"KSHR" if head.len() > 6 => say(&format!("key share #{} (any {} shares recover the key)", head[6], head[5])),
         b"KSGP" => {
             let vk = kaotik::signfile::VerifyingKey::from_bytes(&std::fs::read(path)?)?;
@@ -1193,7 +1220,7 @@ fn print_info(path: &str) -> kaotik::Result<()> {
         b"KREV" => say("revocation certificate; place it next to the public key as <name>.revoke"),
         _ => say(&format!(
             "no recognizable label ({size} bytes). Either not a Kaotik file, or a stealth Kaotik file \
-             (password v12 / sealed v4 or v5): those are deliberately indistinguishable from random bytes, so only \
+             (password v12 / sealed v4–v7): those are deliberately indistinguishable from random bytes, so only \
              the right password (`decrypt`) or key (`open`) can tell."
         )),
     }
@@ -1203,7 +1230,8 @@ fn print_info(path: &str) -> kaotik::Result<()> {
 /// Gizli anahtar dosyası: düz (KPQS), parolalı (KKEY), YubiKey'e bağlı (KYBK) ya da TPM'e mühürlü (KTPM).
 fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial> {
     if tpm::is_sealed(raw) {
-        return kaotik::keyfile::KeyMaterial::from_bytes(&tpm::unseal(raw)?, None);
+        let pin = if tpm::needs_pin(raw) { env_password().map(Zeroizing::new) } else { None };
+        return kaotik::keyfile::KeyMaterial::from_bytes(&tpm::unseal(raw, pin.as_deref().map(|s| s.as_str()))?, None);
     }
     if yubikey::is_locked(raw) {
         return kaotik::keyfile::KeyMaterial::from_bytes(&yubikey::unlock(raw)?, None);
@@ -1217,6 +1245,17 @@ fn load_key_material(raw: &[u8]) -> kaotik::Result<kaotik::keyfile::KeyMaterial>
 /// TPM sıfırlandıktan sonra işe yaramaz (önce `paper-backup` alın!). Sır yalnızca boru üzerinden
 /// geçer; diske ya da komut satırına yazılmaz. Mühürlü nesne `fixedtpm|fixedparent`'tır (TPM'den
 /// dışarı kopyalanamaz). `TPM2TOOLS_TCTI` ile başka TPM (ör. swtpm) seçilebilir.
+///
+/// v1: `"KTPM" || 1 || u32 |pub| || pub || u32 |priv| || priv`; mühürlü veri anahtarın kendisidir.
+///
+/// v2 (PIN ve/veya PCR): `"KTPM" || 2 || bayrak(1) || pcr_maskesi(u32 BE) || tuz(32) ||
+/// m,t,p(3 × u32 BE) || u32 |pub| || pub || u32 |priv| || priv || gövde`. TPM'de yalnızca 32
+/// baytlık rastgele `T` mühürlüdür. PIN varsa `a = Argon2id(PIN, tuz)`; TPM yetkisi `a`'dan,
+/// dosya anahtarı `T` ile `a`'dan türetilir; `gövde` = anahtarın kendisi, bu anahtarla ve
+/// öncesindeki tüm baytlar AAD olmak üzere şifreli. Yanlış PIN TPM'in deneme kilidine (DA) sayılır;
+/// TPM veri yolunu dinleyen saldırgan da PIN başına Argon2id öder. PCR bayrağında `T` yalnızca
+/// seçilen PCR'ler (SHA-256 bankası) mühürleme anındaki değerlerdeyken açılır: önyükleme zinciri
+/// (ör. Secure Boot, PCR 7) değişirse anahtar açılmaz, kâğıt yedekten geri yüklenir.
 mod tpm {
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -1224,13 +1263,47 @@ mod tpm {
     use zeroize::Zeroizing;
 
     const MAGIC: &[u8; 4] = b"KTPM";
+    const FLAG_PIN: u8 = 1;
+    const FLAG_PCR: u8 = 2;
+    const V2_FIXED: usize = 4 + 1 + 1 + 4 + 32 + 12;
 
     pub fn is_sealed(b: &[u8]) -> bool {
-        b.len() > 13 && &b[..4] == MAGIC && b[4] == 1
+        b.len() > 13 && &b[..4] == MAGIC && (b[4] == 1 || b[4] == 2)
+    }
+
+    /// v2 dosyası PIN istiyor mu?
+    pub fn needs_pin(b: &[u8]) -> bool {
+        b.len() > 5 && b[4] == 2 && b[5] & FLAG_PIN != 0
+    }
+
+    /// Açıklama için: (PIN, PCR listesi).
+    pub fn describe(b: &[u8]) -> (bool, Option<String>) {
+        if b.len() < V2_FIXED || b[4] != 2 {
+            return (false, None);
+        }
+        let mask = u32::from_be_bytes(b[6..10].try_into().expect("4"));
+        (b[5] & FLAG_PIN != 0, (b[5] & FLAG_PCR != 0).then(|| pcr_list(mask)))
     }
 
     fn err(m: String) -> kaotik::Error {
         kaotik::Error::Format(format!("TPM: {m}"))
+    }
+
+    /// "0,7" → maske (SHA-256 bankası, PCR 0–23).
+    pub fn parse_pcrs(s: &str) -> kaotik::Result<u32> {
+        let mut mask = 0u32;
+        for p in s.split(',') {
+            let n: u32 = p.trim().parse().map_err(|_| err(format!("bad PCR number \"{p}\" (use e.g. 0,7)")))?;
+            if n > 23 {
+                return Err(err(format!("PCR {n} does not exist (0-23)")));
+            }
+            mask |= 1 << n;
+        }
+        Ok(mask)
+    }
+
+    fn pcr_list(mask: u32) -> String {
+        (0..24).filter(|i| mask & (1 << i) != 0).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
     }
 
     /// Geçici çalışma dizini (yalnızca TPM bağlam dosyaları; sır içermez). Düşerken silinir.
@@ -1279,10 +1352,11 @@ mod tpm {
         w.0.join(name).to_string_lossy().into_owned()
     }
 
-    /// Kaynak yöneticisi olmayan TPM'lerde (swtpm) geçici nesneler birikmesin; çekirdek RM'li
-    /// sistemlerde (`/dev/tpmrm0`) zararsızdır.
+    /// Kaynak yöneticisi olmayan TPM'lerde (swtpm) geçici nesneler ve oturumlar birikmesin;
+    /// çekirdek RM'li sistemlerde (`/dev/tpmrm0`) zararsızdır.
     fn flush() {
         let _ = run(&["tpm2_flushcontext", "-t"], None);
+        let _ = run(&["tpm2_flushcontext", "-s"], None);
     }
 
     /// Sahip hiyerarşisinde birincil anahtar: aynı şablonla her zaman aynı anahtar türetilir.
@@ -1310,15 +1384,117 @@ mod tpm {
         put(&mut blob, &std::fs::read(&pubf)?);
         put(&mut blob, &std::fs::read(&privf)?);
         // Hemen geri açarak dene: çalışmayan bir anahtar dosyası yazılmasın.
-        if &unseal(&blob)?[..] != secret {
+        if &unseal(&blob, None)?[..] != secret {
             return Err(err("sealed key did not round-trip".into()));
         }
         Ok(blob)
     }
 
-    pub fn unseal(blob: &[u8]) -> kaotik::Result<Zeroizing<Vec<u8>>> {
+    /// TPM yetkisi (ASCII onaltılık, 32 karakter) ve dosya anahtarı için PIN'den türetilen sır.
+    fn pin_secret(pin: &str, salt: &[u8], params: kaotik::keystore::KdfParams) -> kaotik::Result<Zeroizing<[u8; 32]>> {
+        kaotik::keystore::derive_key(pin, salt, params)
+    }
+
+    fn tpm_auth(a: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+        let k = kaotik::hybrid::derive_subkey(&a[..], b"kaotik-tpm-auth-v1", b"");
+        Zeroizing::new(k[..16].iter().flat_map(|b| format!("{b:02x}").into_bytes()).collect())
+    }
+
+    fn file_key(t: &[u8], a: Option<&[u8; 32]>) -> Zeroizing<[u8; 32]> {
+        let mut ikm = Zeroizing::new(t.to_vec());
+        if let Some(a) = a {
+            ikm.extend_from_slice(&a[..]);
+        }
+        kaotik::hybrid::derive_subkey(&ikm, b"kaotik-tpm-file-key-v1", b"")
+    }
+
+    /// PCR (ve PIN) politikası: deneme oturumunda özeti `out`'a yazar ya da gerçek oturumu yetkilendirir.
+    fn policy(session: &str, mask: u32, pin: bool, out: Option<&str>) -> kaotik::Result<()> {
+        let sel = format!("sha256:{}", pcr_list(mask));
+        let mut pcr = vec!["tpm2_policypcr", "-S", session, "-l", &sel, "-Q"];
+        let mut pw = vec!["tpm2_policypassword", "-S", session, "-Q"];
+        if let Some(o) = out {
+            if pin { pw.extend(["-L", o]) } else { pcr.extend(["-L", o]) }
+        }
+        run(&pcr, None)?;
+        if pin {
+            run(&pw, None)?;
+        }
+        Ok(())
+    }
+
+    /// v2: PIN (`pin`) ve/veya PCR maskesi (`pcrs`) ile mühürler.
+    pub fn seal_v2(
+        secret: &[u8],
+        pin: Option<&str>,
+        pcrs: Option<u32>,
+        params: kaotik::keystore::KdfParams,
+    ) -> kaotik::Result<Vec<u8>> {
+        let mut t = Zeroizing::new([0u8; 32]);
+        kaotik::crypto::random_bytes(&mut t[..])?;
+        let mut salt = [0u8; 32];
+        kaotik::crypto::random_bytes(&mut salt)?;
+        let a = pin.map(|pin| pin_secret(pin, &salt, params)).transpose()?;
+        let flags = if a.is_some() { FLAG_PIN } else { 0 } | if pcrs.is_some() { FLAG_PCR } else { 0 };
+        let mask = pcrs.unwrap_or(0);
+        let w = work()?;
+        primary(&w)?;
+        let (pubf, privf, data) = (p(&w, "seal.pub"), p(&w, "seal.priv"), p(&w, "seal.dat"));
+        // `T` (rastgele, PIN'siz değersiz) dosyadan; yetki stdin'den.
+        std::fs::write(&data, &t[..])?;
+        let prim = p(&w, "primary.ctx");
+        let mut args = vec!["tpm2_create", "-C", &prim, "-i", &data, "-u", &pubf, "-r", &privf, "-Q"];
+        let pol = p(&w, "policy.dat");
+        let trial = p(&w, "trial.ctx");
+        let auth = a.as_ref().map(|a| tpm_auth(a));
+        let res = (|| -> kaotik::Result<()> {
+            if pcrs.is_some() {
+                run(&["tpm2_startauthsession", "-S", &trial], None)?;
+                let r = policy(&trial, mask, a.is_some(), Some(&pol));
+                let _ = run(&["tpm2_flushcontext", &trial], None);
+                r?;
+                args.extend(["-L", &pol, "-a", "fixedtpm|fixedparent"]);
+            }
+            if auth.is_some() {
+                args.extend(["-p", "file:-"]);
+            }
+            run(&args, auth.as_deref().map(|v| &v[..]))?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&data);
+        flush();
+        res?;
+        let mut blob = Vec::new();
+        blob.extend_from_slice(MAGIC);
+        blob.push(2);
+        blob.push(flags);
+        blob.extend_from_slice(&mask.to_be_bytes());
+        blob.extend_from_slice(&salt);
+        for v in [params.m_cost_kib, params.t_cost, params.p_cost] {
+            blob.extend_from_slice(&v.to_be_bytes());
+        }
+        put(&mut blob, &std::fs::read(&pubf)?);
+        put(&mut blob, &std::fs::read(&privf)?);
+        let body = kaotik::hybrid::seal(&file_key(&t[..], a.as_deref()), secret, &blob)?;
+        blob.extend_from_slice(&body);
+        if &unseal(&blob, pin)?[..] != secret {
+            return Err(err("sealed key did not round-trip".into()));
+        }
+        Ok(blob)
+    }
+
+    pub fn unseal(blob: &[u8], pin: Option<&str>) -> kaotik::Result<Zeroizing<Vec<u8>>> {
         let bad = || err("not a TPM-sealed key".into());
-        let mut rest = blob.get(5..).ok_or_else(bad)?;
+        let v2 = blob.get(4) == Some(&2);
+        let start = if v2 { V2_FIXED } else { 5 };
+        if blob.len() < start {
+            return Err(bad());
+        }
+        let (flags, mask) = if v2 { (blob[5], u32::from_be_bytes(blob[6..10].try_into().expect("4"))) } else { (0, 0) };
+        if flags & !(FLAG_PIN | FLAG_PCR) != 0 || (flags & FLAG_PCR != 0) != (mask != 0) || mask >> 24 != 0 {
+            return Err(bad());
+        }
+        let mut rest = &blob[start..];
         let mut take = || -> kaotik::Result<Vec<u8>> {
             let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().expect("4")) as usize;
             let f = rest.get(4..4 + n).ok_or_else(bad)?.to_vec();
@@ -1326,6 +1502,20 @@ mod tpm {
             Ok(f)
         };
         let (pub_b, priv_b) = (take()?, take()?);
+        let body_at = blob.len() - rest.len();
+        if !v2 && !rest.is_empty() {
+            return Err(bad());
+        }
+        let a = if flags & FLAG_PIN != 0 {
+            let pin = pin.filter(|p| !p.is_empty()).ok_or_else(|| {
+                kaotik::Error::Password("This TPM key needs its PIN (--password-file or KAOTIK_PASSWORD)".into())
+            })?;
+            let num = |i: usize| u32::from_be_bytes(blob[42 + i * 4..46 + i * 4].try_into().expect("4"));
+            let params = kaotik::keystore::KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
+            Some(pin_secret(pin, &blob[10..42], params)?)
+        } else {
+            None
+        };
         let w = work()?;
         let (pubf, privf, ctx) = (p(&w, "seal.pub"), p(&w, "seal.priv"), p(&w, "seal.ctx"));
         std::fs::write(&pubf, pub_b)?;
@@ -1334,9 +1524,36 @@ mod tpm {
         let loaded = run(&["tpm2_load", "-C", &p(&w, "primary.ctx"), "-u", &pubf, "-r", &privf, "-c", &ctx, "-Q"], None);
         flush();
         loaded.map_err(|_| err("cannot load the sealed key; is this the machine (and TPM) it was made on?".into()))?;
-        let out = run(&["tpm2_unseal", "-c", &ctx], None);
+        let auth = a.as_ref().map(|a| tpm_auth(a));
+        let refused = || {
+            err(match (flags & FLAG_PIN != 0, flags & FLAG_PCR != 0) {
+                (true, true) => "the TPM refused: wrong PIN, PCR values changed (boot/firmware change) or TPM lockout".into(),
+                (true, false) => "the TPM refused the PIN (wrong PIN, or the TPM is in lockout after too many tries)".into(),
+                _ => format!("PCR {} changed since sealing (boot/firmware change); restore from the paper backup", pcr_list(mask)),
+            })
+        };
+        let out = if flags & FLAG_PCR != 0 {
+            let sess = p(&w, "policy.ctx");
+            let r = (|| -> kaotik::Result<Zeroizing<Vec<u8>>> {
+                run(&["tpm2_startauthsession", "--policy-session", "-S", &sess], None)?;
+                policy(&sess, mask, a.is_some(), None)?;
+                let pw = if auth.is_some() { format!("session:{sess}+file:-") } else { format!("session:{sess}") };
+                run(&["tpm2_unseal", "-c", &ctx, "-p", &pw], auth.as_deref().map(|v| &v[..])).map_err(|_| refused())
+            })();
+            let _ = run(&["tpm2_flushcontext", &sess], None);
+            r
+        } else if let Some(auth) = &auth {
+            run(&["tpm2_unseal", "-c", &ctx, "-p", "file:-"], Some(&auth[..])).map_err(|_| refused())
+        } else {
+            run(&["tpm2_unseal", "-c", &ctx], None)
+        };
         flush();
-        out
+        let out = out?;
+        if !v2 {
+            return Ok(out);
+        }
+        let key = file_key(&out[..], a.as_deref());
+        kaotik::hybrid::open(&key, &blob[body_at..], &blob[..body_at]).map_err(|_| err("the key file is corrupted".into()))
     }
 
     #[allow(dead_code)]
@@ -2552,22 +2769,34 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
             eprintln!("Migrated: {from} -> {to} v{new_ver} (Argon2id).");
             Ok(())
         }
-        Commands::Keygen { output, protect, strong_kdf, keyring, split, yubikey, expires, tpm } => {
+        Commands::Keygen { output, protect, strong_kdf, keyring, split, yubikey, expires, tpm, tpm_pcr } => {
             let km = kaotik::keyfile::KeyMaterial::generate(match &expires {
                 Some(e) => parse_expiry(e)?,
                 None => 0,
             })?;
             if tpm {
-                if protect || keyring.is_some() || split.is_some() || yubikey.is_some() {
-                    return Err(kaotik::Error::Format("--tpm cannot be combined with --protect, --keyring, --split or --yubikey".into()));
+                if keyring.is_some() || split.is_some() || yubikey.is_some() {
+                    return Err(kaotik::Error::Format("--tpm cannot be combined with --keyring, --split or --yubikey".into()));
                 }
+                let pcrs = tpm_pcr.as_deref().map(tpm::parse_pcrs).transpose()?;
+                let pin = if protect {
+                    let pw = Zeroizing::new(get_key_password()?);
+                    kaotik::validate_password(&pw)?;
+                    Some(pw)
+                } else {
+                    None
+                };
                 let (key_path, pub_path) = (format!("{output}.key"), format!("{output}.pub"));
                 for p in [&key_path, &pub_path] {
                     if std::path::Path::new(p).exists() {
                         return Err(kaotik::Error::Format(format!("{p} already exists; refusing to overwrite a key")));
                     }
                 }
-                let blob = tpm::seal(&km.to_bytes())?;
+                let blob = if pin.is_none() && pcrs.is_none() {
+                    tpm::seal(&km.to_bytes())?
+                } else {
+                    tpm::seal_v2(&km.to_bytes(), pin.as_deref().map(|s| s.as_str()), pcrs, lock_params(strong_kdf))?
+                };
                 create_new_private(&key_path)?.write_all(&blob)?;
                 eprintln!(
                     "Secret key: {key_path} (sealed to this machine's TPM; useless elsewhere)\n\

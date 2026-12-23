@@ -16,6 +16,9 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `msg.v5.kpq` | `seal` v5 etiketsiz, üç aile (X25519 + ML-KEM-1024 + HQC-256), `test4.v3.pub`'ye, `test.sigkey` ile imzalı | bu sürüm |
 | `msg.v5j.kpq` | `msg.v5.kpq` ile aynı, ama HQC `u` vektörü çevrilmiş (parite(`u`) ≠ parite(`s`); yeni dosyaların yarısı böyledir) | bu sürüm |
 | `msg.chff2` | `chaff-pack` CHFF2 (yük düz metin, eski; yeni sürüm CHFF3 yazar), 8 sahte paket | önceki sürüm |
+| `msg.v6.kpq` | `seal` v6 bağlı (v4 + dosya anahtarı özeti): `test.pub` (v1 kart) ve `test5.pub` (v4 kart), `test.sigkey` ile imzalı | bu sürüm |
+| `msg.v7.kpq` | `seal` v7 bağlı, üç aile: `test5.pub` ve `test4.v3.pub`, `test.sigkey` ile imzalı | bu sürüm |
+| `msg.v5down.kpq` | sürüm düşürme saldırısı: `test5.pub`'nin sürüm baytı 3 yapılıp eski (bağsız) v5 yazılmış; `test5.key` (v3) **reddetmeli** | bu sürüm |
 | `msg.thr.kpq` | `seal` v4 eşikli 2/3: `test`, `test2`, `test4` | bu sürüm |
 | `msg.v1.kpq` | `seal`, tek alıcı (`test.key`) | önceki sürüm |
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |
@@ -24,6 +27,7 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `test4.key/.pub/.words` | v2 (tohumlu) anahtar, v2 kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
 | `test4.strong.key` | test4 gizli anahtarı, güçlü Argon2id profiliyle (2 GiB, `--protect --strong-kdf`) kilitli KKEY | bu sürüm |
 | `test4.v3.pub` | aynı anahtarın v3 kartı (HQC-256 dahil; `kaotik card` / `paper-restore` çıktısı) | bu sürüm |
+| `test5.key/.pub` | v3 anahtar (yalnızca bağlı v6/v7 dosyaları açar) ve v4 kartı | bu sürüm |
 | `test4.revoke.cert` | `test4` için iptal sertifikası (yanına konmaz; `--revoked` ile denenir) | bu sürüm |
 | `test3.share1/2` | 2/3 Shamir payları (3. pay bilerek yok) | bu sürüm |
 | `test.pub.cert` | `test.pub` kartının `test.sigkey` (ana anahtar) ile onayı | bu sürüm |

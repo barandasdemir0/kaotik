@@ -59,6 +59,14 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 3
     Ok(key)
 }
 
+/// Argon2id ile paroladan 32 baytlık anahtar (parametre sınırları [`lock`] ile aynı).
+pub fn derive_key(password: &str, salt: &[u8], params: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+    if password.is_empty() {
+        return Err(Error::Password("Empty password".into()));
+    }
+    derive(password.as_bytes(), salt, params)
+}
+
 /// Gizli veriyi parolayla kilitler.
 pub fn lock(password: &str, secret: &[u8], params: KdfParams) -> Result<Vec<u8>> {
     if password.is_empty() {
@@ -176,6 +184,17 @@ pub mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn derive_key_is_argon2id_of_password_and_salt() {
+        let p = KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let k = derive_key("parola", &[7; 32], p).unwrap();
+        assert_eq!(k, derive(b"parola", &[7; 32], p).unwrap());
+        assert_ne!(k, derive_key("parola", &[8; 32], p).unwrap());
+        assert_ne!(k, derive_key("parolA", &[7; 32], p).unwrap());
+        assert!(![[0u8; 32], [1u8; 32]].contains(&*k));
+        assert!(derive_key("", &[7; 32], p).is_err());
+    }
+
     #[test]
     fn lock_unlock() {
         let p = KdfParams { m_cost_kib: 8 * 1024, t_cost: 1, p_cost: 1 };

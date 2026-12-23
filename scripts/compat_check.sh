@@ -37,6 +37,13 @@ check "seal v5 üç aile signed (test4)" msg.bin "$BIN" open -i "$FX/msg.v5.kpq"
 if "$BIN" open -i "$FX/msg.v5.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/null 2>&1; then echo "FAIL v5: wrong key accepted"; fail=1; else echo "OK   v5: wrong key rejected"; fi
 check "seal v5 üç aile, u çevrilmiş (test4)" msg.bin "$BIN" open -i "$FX/msg.v5j.kpq" -o "$OUT/out" --key "$FX/test4.key" --from "$FX/test.sigpub"
 check "seal v5, güçlü KDF kilitli anahtar (KKEY 2 GiB)" msg.bin "$BIN" open -i "$FX/msg.v5.kpq" -o "$OUT/out" --key "$FX/test4.strong.key"
+for k in test5 test4; do
+  check "seal v7 bağlı, üç aile signed ($k)" msg.bin "$BIN" open -i "$FX/msg.v7.kpq" -o "$OUT/out" --key "$FX/$k.key" --from "$FX/test.sigpub"
+done
+for k in test5 test; do
+  check "seal v6 bağlı signed ($k)" msg.bin "$BIN" open -i "$FX/msg.v6.kpq" -o "$OUT/out" --key "$FX/$k.key" --from "$FX/test.sigpub"
+done
+if "$BIN" open -i "$FX/msg.v5down.kpq" -o "$OUT/out" --key "$FX/test5.key" >/dev/null 2>&1; then echo "FAIL v3 key opened an unbound (downgraded) file"; fail=1; else echo "OK   v3 key refuses unbound (downgraded) file"; fi
 check "seal v4 eşik 2/3"    msg.bin "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test4.key" --also-key "$FX/test.key"
 if "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/null 2>&1; then echo "FAIL threshold: one key accepted"; fail=1; else echo "OK   threshold: one key rejected"; fi
 check "inkâr: görünen"       empty.bin "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"

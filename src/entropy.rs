@@ -25,13 +25,23 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "rdseed")]
 fn rdseed(v: &mut u64) -> bool {
-    core::arch::x86_64::_rdseed64_step(v) == 1
+    // Rust 1.89'da bu iç işlev `unsafe`, sonraki sürümlerde (özellik etkin işlevde) güvenlidir.
+    // SAFETY: `v` geçerli bir `&mut u64`; gereken CPU özelliği bu işlevde etkin.
+    #[allow(unused_unsafe)]
+    unsafe {
+        core::arch::x86_64::_rdseed64_step(v) == 1
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "rdrand")]
 fn rdrand(v: &mut u64) -> bool {
-    core::arch::x86_64::_rdrand64_step(v) == 1
+    // Rust 1.89'da bu iç işlev `unsafe`, sonraki sürümlerde (özellik etkin işlevde) güvenlidir.
+    // SAFETY: `v` geçerli bir `&mut u64`; gereken CPU özelliği bu işlevde etkin.
+    #[allow(unused_unsafe)]
+    unsafe {
+        core::arch::x86_64::_rdrand64_step(v) == 1
+    }
 }
 
 /// CPU donanım üreteci (varsa) → en fazla 32 bayt; yoksa hiçbir şey.

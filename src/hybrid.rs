@@ -157,6 +157,8 @@ pub struct HybridKemSecretKey {
     /// Tohumdan bir kez üretilen HQC çözme anahtarı (kendi `Drop`'unda silinir).
     #[zeroize(skip)]
     hqc_dk: std::sync::OnceLock<Box<hqc_kem::hqc256::DecapsulationKey>>,
+    /// v3 gizli anahtar / v4 kart: yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar.
+    committed: bool,
 }
 
 /// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3 kartlarda vardır;
@@ -166,6 +168,8 @@ pub struct HybridKemPublicKey {
     x25519: [u8; 32],
     mlkem: Vec<u8>,
     hqc: Option<Vec<u8>>,
+    /// v4 kart: bu alıcıya yalnızca dosya anahtarına bağlı (v6/v7) dosya yazılır.
+    committed: bool,
 }
 
 /// FIPS 203 ML-KEM.KeyGen_internal(d, z): 64 baytlık tohum `d || z`. Gizli anahtar düşerken
@@ -195,7 +199,7 @@ impl HybridKemSecretKey {
     pub fn generate() -> Result<Self> {
         let x = random_array::<32>()?;
         let s = random_array::<MLKEM_SEED_LEN>()?;
-        Ok(Self { x25519: *x, mlkem_seed: *s, hqc_seed: None, hqc_dk: Default::default() })
+        Ok(Self { x25519: *x, mlkem_seed: *s, hqc_seed: None, hqc_dk: Default::default(), committed: false })
     }
 
     /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). İki bileşenin
@@ -213,12 +217,29 @@ impl HybridKemSecretKey {
     }
 
     fn empty() -> Self {
-        Self { x25519: [0; 32], mlkem_seed: [0; MLKEM_SEED_LEN], hqc_seed: None, hqc_dk: Default::default() }
+        Self {
+            x25519: [0; 32],
+            mlkem_seed: [0; MLKEM_SEED_LEN],
+            hqc_seed: None,
+            hqc_dk: Default::default(),
+            committed: false,
+        }
     }
 
     /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2 anahtarlar)?
     pub fn has_hqc(&self) -> bool {
         self.hqc_seed.is_some()
+    }
+
+    /// Yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açan anahtar (v3 gizli anahtar).
+    pub fn requires_commitment(&self) -> bool {
+        self.committed
+    }
+
+    /// Anahtarı "yalnızca bağlı dosyalar" kipine alır; açık anahtarı da bunu taşır.
+    pub fn with_commitment(mut self) -> Self {
+        self.committed = true;
+        self
     }
 
     fn hqc_dk(&self) -> Option<&hqc_kem::hqc256::DecapsulationKey> {
@@ -230,7 +251,7 @@ impl HybridKemSecretKey {
         let x_pub = x25519_dalek::x25519(self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
         let ek = mlkem_keypair(&self.mlkem_seed).public_key().as_slice().to_vec();
         let hqc = self.hqc_dk().map(|dk| dk.encapsulation_key().as_ref().to_vec());
-        HybridKemPublicKey { x25519: x_pub, mlkem: ek, hqc }
+        HybridKemPublicKey { x25519: x_pub, mlkem: ek, hqc, committed: self.committed }
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -382,6 +403,17 @@ impl HybridKemPublicKey {
         self.hqc.is_some()
     }
 
+    /// Alıcı yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar mı (v4 kart)?
+    pub fn requires_commitment(&self) -> bool {
+        self.committed
+    }
+
+    /// v4 kart: bu alıcıya yazılan dosyalar dosya anahtarına bağlanır.
+    pub fn with_commitment(mut self) -> Self {
+        self.committed = true;
+        self
+    }
+
     /// HQC-256 açık anahtarı (v3 kart).
     pub fn hqc_bytes(&self) -> Option<&[u8]> {
         self.hqc.as_deref()
@@ -411,7 +443,7 @@ impl HybridKemPublicKey {
         mlkem_ek(&b[32..])?;
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[..32]);
-        Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None })
+        Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None, committed: false })
     }
 
     /// Bu açık anahtara ortak sır kapsüller: `(ciphertext, shared_secret)`.
