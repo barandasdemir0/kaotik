@@ -174,6 +174,30 @@ fn stale_repair_data_is_not_applied_in_place() {
     assert!(!d.join("v.bin.damaged").exists());
 }
 
+/// İki parçalık dosya (4097–8192 bayt): parça sınırına düşen küçük bozulma ya da sonun kesilmesi iki
+/// parçayı da bozar; bu, eski sürümün onarım verisi sanılmaz, yerinde onarılır.
+#[test]
+fn two_shard_file_damaged_in_both_shards_is_repaired_in_place() {
+    let t = Tmp::new("twoshard");
+    let d = &t.0;
+    let f = d.join("k.bin");
+    let good: Vec<u8> = (0..4300u32).map(|i| (i * 7 % 253) as u8).collect();
+    for bad in [
+        [&good[..4090], &[0u8; 12][..], &good[4102..]].concat(), // sınırın iki yanı
+        good[..4050].to_vec(),                                    // ikinci parça tümüyle ve birincinin sonu kesik
+    ] {
+        std::fs::write(&f, &good).unwrap();
+        ok(d, &["repair-create", "-i", "k.bin"]);
+        std::fs::write(&f, &bad).unwrap();
+        ok(d, &["repair-fix", "-i", "k.bin"]);
+        assert!(std::fs::read(&f).unwrap() == good);
+        assert!(std::fs::read(d.join("k.bin.damaged")).unwrap() == bad);
+        for x in ["k.bin.damaged", "k.bin.krep"] {
+            std::fs::remove_file(d.join(x)).unwrap();
+        }
+    }
+}
+
 #[test]
 fn ignored_options_are_refused_before_any_output() {
     let t = Tmp::new("opts");

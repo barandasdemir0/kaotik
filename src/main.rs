@@ -3349,11 +3349,13 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let sc = with.unwrap_or_else(|| format!("{input}.krep"));
             let target = output.unwrap_or_else(|| input.clone());
             // Bütün parçalar onarım verisinden farklıysa `.krep` büyük olasılıkla dosyanın eski bir
-            // sürümüne aittir: yerinde onarım yeni içeriği silerdi. Tek parçalık dosyada tek bir bozuk
-            // bayt da bütün parçayı bozar; orada ayırt edilemez (özgün yine `.damaged` olarak kalır).
+            // sürümüne aittir: yerinde onarım yeni içeriği silerdi. Bir ya da iki parçalık dosyada
+            // tek bir küçük bozulma (parça sınırında ya da sonun kesilmesi) da bütün parçaları bozar;
+            // orada ayırt edilemez (özgün yine `.damaged` olarak kalır). Üç ve daha çok parçada hepsini
+            // bozmak için en az bir parça boyu (4 KiB) bozulma gerekir.
             if same_file(&target, &input) {
                 let rep = kaotik::repair::check(io::BufReader::new(File::open(&input)?), File::open(&sc)?)?;
-                if !rep.intact && rep.shards > 1 && rep.bad_data == rep.shards {
+                if !rep.intact && rep.shards > 2 && rep.bad_data == rep.shards {
                     return Err(kaotik::Error::Format(format!(
                         "Every shard of {input} differs from {sc}: it may be repair data for an older version \
                          of the file. Repair into another file with -o and compare"
