@@ -730,6 +730,27 @@ mod tests {
     }
 
     #[test]
+    fn whole_password_transforms_cost_exactly() {
+        let l26 = 26f64.log2();
+        // Her karakter aynı sayıda yinelenmiş: ilk karakterler + log2(k), harf boyu değişiyorsa +1.
+        bits_eq("qqmmzz", 3.0 * l26 + 1.0);
+        bits_eq("QqMmZz", 3.0 * l26 + 2.0);
+        // İki öbek yetmez: iki ayrı tekrar sayılır.
+        bits_eq("qqqmmm", 2.0 * (l26 + 3f64.log2()));
+        // Ayna: ilk yarı + 1; tek uzunlukta ortadaki karakter de ödenir.
+        bits_eq("qmzrkvtxxtvkrzmq", 8.0 * l26 + 1.0);
+        bits_eq("qmzrkvtxpxtvkrzmq", 9.0 * l26 + 1.0);
+        // Telefon: işletmeci kodu 6 bit + 7 rakam.
+        bits_eq("05327391846", 6.0 + 7.0 * 10f64.log2());
+        // Ayırıcılı sözcükler: her biri en çok WORD_BITS, büyük harfle +1.
+        let words: Vec<char> = "Qmzrkv-xtqwzp-VKRZMQ".chars().collect();
+        assert!((passphrase_bits(&words).unwrap() - (33f64.log2() + 3.0 * WORD_BITS + 2.0)).abs() < 1e-9);
+        // Alfabe: Türkçe harfler tek sınıf; diğer ASCII dışı karakterlerin yalnızca farklı olanları.
+        assert_eq!(alphabet_size(&['a', 'é', 'ß', 'é']), 28.0);
+        assert_eq!(alphabet_size(&['a', 'ç', 'ş']), 38.0);
+    }
+
+    #[test]
     fn every_leet_and_turkish_substitution_is_undone() {
         for (leet, plain) in [
             ("l0ve", "love"),
