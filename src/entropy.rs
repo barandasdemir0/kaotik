@@ -186,6 +186,17 @@ mod tests {
         assert_eq!(run(0), (1749064905798709643, 9856708240513187077, 4606973180665887757));
         let (a, b) = (run(0), run(1));
         assert!(a.0 != b.0 && a.1 != b.1 && (a.0 ^ b.0).count_ones() > 10);
+        // Eşlem sıfıra düşünce (μ < 2 olduğundan bire çıkamaz) x zincirden yeniden kurulur: yeni
+        // değer yalnızca acc'ye bağlıdır, düşüşün tam yerine değil.
+        let reset = |x: f64| {
+            let mut w = Walk::new();
+            (w.x, w.acc) = (x, 0x0123_4567_89ab_cdef);
+            w.walk(3);
+            let t: u64 = w.table.iter().fold(0, |h, &v| h.rotate_left(5) ^ v);
+            (w.acc, t, w.x.to_bits())
+        };
+        assert_eq!(reset(1e-12), (9405693456535020646, 886980133629576129, 4594708697678665762));
+        assert_eq!(reset(1e-12), reset(3e-13));
         let mut out = Vec::new();
         chaotic_jitter(&mut out);
         assert_eq!(out.len(), 64 * 2 + 8 + 16);

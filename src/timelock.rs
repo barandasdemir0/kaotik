@@ -323,13 +323,18 @@ pub fn squarings_per_second(ms: u64) -> Result<u64> {
         done += 1000;
     }
     std::hint::black_box(&x);
-    // İş parçacığının CPU zamanı: çekirdek o sırada meşgulse duvar saati hızı düşük ölçer ve kilit
-    // birkaç kat kısa kalırdı (yük kalkınca erken açılır).
-    let secs = match (cpu0, thread_cpu_secs()) {
-        (Some(a), Some(b)) if b - a > 0.05 => b - a,
-        _ => start.elapsed().as_secs_f64(),
-    };
+    let secs = measured_secs(cpu0, thread_cpu_secs(), start.elapsed().as_secs_f64());
     Ok((done as f64 / secs) as u64)
+}
+
+/// Ölçümün süresi. İş parçacığının CPU zamanı: çekirdek o sırada meşgulse duvar saati hızı düşük
+/// ölçer ve kilit birkaç kat kısa kalırdı (yük kalkınca erken açılır). CPU saati yoksa ya da
+/// güvenilir olamayacak kadar kısa ölçtüyse duvar saati.
+fn measured_secs(cpu0: Option<f64>, cpu1: Option<f64>, wall: f64) -> f64 {
+    match (cpu0, cpu1) {
+        (Some(a), Some(b)) if b - a > 0.05 => b - a,
+        _ => wall,
+    }
 }
 
 /// Bu iş parçacığının harcadığı CPU zamanı (saniye); desteklenmeyen platformda `None`.
@@ -537,6 +542,33 @@ mod tests {
     }
 
     #[test]
+    fn rate_uses_thread_cpu_time_when_it_is_long_enough() {
+        assert_eq!(measured_secs(Some(1.0), Some(1.5), 2.0), 0.5);
+        assert_eq!(measured_secs(Some(1.0), Some(1.04), 2.0), 2.0);
+        assert_eq!(measured_secs(Some(0.0), Some(0.05), 2.0), 2.0);
+        assert_eq!(measured_secs(Some(0.0), Some(0.0625), 2.0), 0.0625);
+        assert_eq!(measured_secs(None, Some(1.5), 2.0), 2.0);
+        assert_eq!(measured_secs(Some(1.0), None, 2.0), 2.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_cpu_time_counts_work_and_not_sleep() {
+        let t0 = thread_cpu_secs().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let t1 = thread_cpu_secs().unwrap();
+        assert!((0.0..0.1).contains(&(t1 - t0)), "sleep counted: {}", t1 - t0);
+        let start = std::time::Instant::now();
+        let mut x = 1u64;
+        while start.elapsed().as_millis() < 120 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        let t2 = thread_cpu_secs().unwrap();
+        let wall = start.elapsed().as_secs_f64();
+        assert!(t2 - t1 > 0.01 && t2 - t1 <= wall + 0.02, "cpu {} wall {wall}", t2 - t1);
+    }
+
+    #[test]
     fn miller_rabin_rejects_carmichael_numbers() {
         // 211·421·631: küçük asal çarpanı yok, Fermat testini her tabanda geçer; yalnızca
         // Miller–Rabin'in kare alma zinciri yakalar.
@@ -547,6 +579,17 @@ mod tests {
         // n − 1'in ikinin yüksek kuvvetine bölündüğü asallar: kare alma zinciri tam yürümeli.
         assert!(probably_prime(&[65537], 40).unwrap()); // 2^16 + 1
         assert!(probably_prime(&[998_244_353], 40).unwrap()); // 119·2^23 + 1
+        // Çarpanları büyük Carmichael sayıları, (6k+1)(12k+1)(18k+1): rastgele taban neredeyse hiç
+        // ortak çarpan bulmaz, Fermat testi her turda geçer; red yalnızca kare alma zincirinden gelir.
+        let big = [
+            vec![4906891016376658905, 1],                       // k = 262170, 65 bit
+            vec![5498105783757403233, 11673330260140818451], // k = 549755814296, 128 bit
+        ];
+        for n in &big {
+            for _ in 0..4 {
+                assert!(!probably_prime(n, 40).unwrap());
+            }
+        }
     }
 
     #[test]

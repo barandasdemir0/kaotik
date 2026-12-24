@@ -117,14 +117,18 @@ impl Layout {
         }
         // Özet yükü ~%0.4'ü geçmesin: S ≥ 4 KiB; büyük dosyada parça sayısı ~8000'de kalsın.
         let s = (len / 8192).next_power_of_two().clamp(4096, 1 << 20) as usize;
-        let n = len.div_ceil(s as u64).max(1) as usize;
+        // 32 bitte parça sayısı usize'a sığmalı (kesilseydi gruplar dosyanın yalnızca başını kapsardı).
+        let too_big = || Error::Format("File too large for repair data on this platform".into());
+        let n = usize::try_from(len.div_ceil(s as u64).max(1)).map_err(|_| too_big())?;
         // k + m ≤ 255 (Cauchy noktaları farklı olmalı).
         let kmax = (255 * 100 / (100 + percent as usize)).min(MAX_GROUP);
         let g = n.div_ceil(kmax);
         let k = n.div_ceil(g);
         // En az iki eşlik: tek eşlikte iki parçanın sınırına denk gelen küçük bir bozulma onarılamazdı.
         let m = (k * percent as usize).div_ceil(100).max(k.min(2));
-        Ok(Self { len, s, k, m, g })
+        let lay = Self { len, s, k, m, g };
+        lay.checked_header_len().ok_or_else(too_big)?;
+        Ok(lay)
     }
 
     fn shards(&self) -> usize {
@@ -558,7 +562,16 @@ mod tests {
         let lens = (0..9000u64).map(|n| n * 4096 + n % 3).chain((25..64).flat_map(|b| [(1 << b) - 1, 1 << b, (1 << b) + 1]));
         for len in lens {
             for percent in 1..=100 {
-                let l = Layout::new(len, percent).unwrap();
+                let l = match Layout::new(len, percent) {
+                    Ok(l) => l,
+                    // 2³² parçadan fazlası (≥ 4 PiB) okuyucunun da reddettiği bir başlık olurdu; 32 bitte
+                    // parça sayısı ya da başlık boyu adres alanını aşar. Bölme hatası değil ret.
+                    Err(_) => {
+                        let wide = cfg!(target_pointer_width = "32") && len > u64::from(u32::MAX);
+                        assert!(len > u64::from(u32::MAX) << 20 || wide, "{len} {percent}");
+                        continue;
+                    }
+                };
                 assert!(l.g >= 1 && l.m >= 1 && l.k >= 1 && l.k + l.m <= 255, "{len} {percent} {l:?}");
                 assert!(l.shards() <= l.g * l.k && l.shards() as u128 * l.s as u128 >= u128::from(len), "{len} {percent}");
             }

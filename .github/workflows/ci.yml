@@ -182,13 +182,16 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
       # `cleanup::leak_path` bilerek serbest bırakmaz (sinyal işleyicisi yolu her an okuyabilir).
+      # Yığın silme testi burada anlamsız: ASan her çerçeveye kendi kaydını yazar (emekli çerçeve
+      # imi 0x45E0360E, tanım ve kod adresi), test bunu artık sayar; test öbür işlerin hepsinde koşar.
       - run: |
           echo "leak:leak_path" > "$RUNNER_TEMP/lsan.supp"
           export LSAN_OPTIONS="suppressions=$RUNNER_TEMP/lsan.supp:print_suppressions=0"
           export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | head -1)"
           cargo test --release --offline --features ffi --target x86_64-unknown-linux-gnu -- \
             --skip dropping_one_buffer_keeps \
-            --skip nothing_secret_stays_in_the_process --skip password_files_leave_nothing
+            --skip nothing_secret_stays_in_the_process --skip password_files_leave_nothing \
+            --skip secret_operations_wipe_all_the_stack_they_used
 
   # Miri: `unsafe` blokların ve C ABI'sinin tanımsız davranış denetimi (yavaş: seçilmiş testler). Hedef
   # büyük-uçlu s390x: bayt sırası hataları da görülür ve x86'nın `cpuid`'i (Miri desteklemez) gerekmez.
