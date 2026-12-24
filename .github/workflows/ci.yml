@@ -231,7 +231,7 @@ jobs:
           done
           cargo build --release --offline --features ffi --lib --target aarch64-linux-android
           cargo test --release --offline --no-default-features --features ffi --no-run --lib --test kat --test format_spec --test secret_residue --target x86_64-linux-android --message-format=json \
-            | jq -r 'select(.executable != null) | .executable' > tests.txt
+            | jq -r 'select(.profile.test and .executable) | .executable' > tests.txt
           cat tests.txt
       - name: Enable KVM
         run: |
@@ -270,9 +270,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          sudo apt-get update
-          v=$(ls /usr/lib/postgresql | sort -n | tail -1)   # makinede kurulu olan
-          sudo apt-get install -y libsqlite3-dev "postgresql-$v" "postgresql-client-$v" "postgresql-server-dev-$v"
+          # Makinede kurulu PostgreSQL bu depodan gelir; geliştirme paketi aynı sürüm olmalı.
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y libsqlite3-dev "postgresql-server-dev-$(ls /usr/lib/postgresql | sort -n | tail -1)"
           cargo build --release --offline --features ffi --lib
       - name: SQLite
         run: make -C bindings/sqlite check

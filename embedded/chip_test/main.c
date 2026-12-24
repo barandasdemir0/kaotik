@@ -161,6 +161,9 @@ int main(void) {
     bad[0] ^= 1;
     RUN("verify_refuses_changed_message", kaotik_verify(B(SIGN_PK), B(bad), B(AAD), B(SIG)) == 0);
     RUN("slh_verify", kaotik_slh_verify(B(SLH_PK), B(MSG), B(AAD), SLH_SIG, sizeof SLH_SIG) == 1);
+    SECRET("slh_keypair", kaotik_slh_keypair(&sk, &pk) == KAOTIK_OK);
+    kaotik_buf_free(&sk);
+    kaotik_buf_free(&pk);
     SECRET("sign_keypair", kaotik_sign_keypair(&sk, &pk) == KAOTIK_OK);
     print_hex("sign_pk", pk.ptr, pk.len);
     SECRET("sign", kaotik_sign(sk.ptr, sk.len, B(MSG), B(AAD), &out) == KAOTIK_OK);

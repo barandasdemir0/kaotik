@@ -11,6 +11,7 @@ RV32IMC'de iki yönlü sınar; her gizli işlemden sonra yığında artık kalma
 | `kaotik_seal` / `kaotik_open` (ortak anahtar) | 4,5 KB | yaklaşık 2 × mesaj |
 | `kaotik_seal_to` / `kaotik_open_from`, KEM anahtarı üretme | 58 KB | 7 KB + mesaj |
 | İmza doğrulama (Ed25519 + ML-DSA-87, SLH-DSA) | 105 KB | 3 KB |
+| SLH-DSA anahtarı üretme | 164 KB | 1 KB |
 | İmzalama, imza anahtarı üretme (Ed25519 + ML-DSA-87) | 295 KB | 10 KB |
 
 Program belleği: test programının tamamı 340 KB (Cortex-M4), 500 KB (RV32IMC); kullanılmayan işlevler bağlanmaz.
