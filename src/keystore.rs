@@ -258,16 +258,19 @@ pub mod os {
             // Zincir kilitliyken yeni anahtar üretilip eskisinin üzerine yazılmaz.
             store("t", "kilitli", &[7; 32]).unwrap();
             assert!(device_key("t", "kilitli").is_err() && store_new("t", "kilitli", b"x").is_err());
+            assert!(exists("t", "kilitli").is_err()); // erişim hatası "kayıt yok" sayılmaz
             assert_eq!(raw("kilitli").unwrap(), [7; 32]);
             store("t", "kisa", b"baska").unwrap();
             assert!(device_key("t", "kisa").is_err());
             assert_eq!(raw("kisa").unwrap(), b"baska");
 
+            assert!(!exists("t", "ad").unwrap());
             store_new("t", "ad", b"bir").unwrap();
+            assert!(exists("t", "ad").unwrap());
             assert!(store_new("t", "ad", b"iki").unwrap_err().to_string().contains("already exists"));
             assert_eq!(&load("t", "ad").unwrap()[..], b"bir");
             delete("t", "ad").unwrap();
-            assert!(load("t", "ad").is_err() && delete("t", "ad").is_err());
+            assert!(load("t", "ad").is_err() && delete("t", "ad").is_err() && !exists("t", "ad").unwrap());
             store_new("t", "ad", b"iki").unwrap();
             assert_eq!(&load("t", "ad").unwrap()[..], b"iki");
         }

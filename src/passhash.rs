@@ -44,7 +44,7 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
     let (Ok(params), Some(salt), Some(expected)) = (Params::try_from(&parsed), parsed.salt, parsed.hash) else {
         return false;
     };
-    if params.m_cost() > 1024 * 1024 || params.t_cost() > 64 || params.p_cost() > 16 {
+    if !within_limits(params.m_cost(), params.t_cost(), params.p_cost()) {
         return false;
     }
     let mut salt_buf = [0u8; 64];
@@ -53,6 +53,11 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
     let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     crate::crypto::argon2id_into(&a, password.as_bytes(), salt_bytes, &mut out).is_ok()
         && bool::from(out.as_slice().ct_eq(expected.as_bytes()))
+}
+
+/// Doğrulamanın kabul ettiği en yüksek maliyet: 1 GiB, 64 geçiş, 16 kulvar.
+fn within_limits(m_kib: u32, t: u32, p: u32) -> bool {
+    m_kib <= 1024 * 1024 && t <= 64 && p <= 16
 }
 
 /// Kayıtlı hash eski/zayıf parametrelerle mi üretilmiş? (girişte yeniden hash'lemek için)
@@ -109,6 +114,10 @@ mod tests {
         assert!(!verify_password("sinir", &crate_hash("sinir", 8, 65, 1)));
         assert!(verify_password("sinir", &crate_hash("sinir", 128, 1, 16)));
         assert!(!verify_password("sinir", &crate_hash("sinir", 136, 1, 17)));
+        // Bellek: sınırı 1 GiB'lık hash üretmeden sına.
+        assert!(within_limits(1024 * 1024, 64, 16));
+        assert!(!within_limits(1024 * 1024 + 1, 1, 1));
+        assert!(!within_limits(8, 65, 1) && !within_limits(8, 1, 17));
     }
 
     #[test]

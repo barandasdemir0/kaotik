@@ -8,6 +8,7 @@ sample_matrix_A | ML-KEM: A matrisi açık anahtardaki rho'dan üretilir
 matrix_flat | ML-DSA: A matrisi açık anahtardaki rho'dan üretilir
 elligator_encode | geçici AÇIK anahtar ve dosyaya yazılan temsilci (stealth.rs modül notu)
 =mem < stealth_ephemeral | burulma noktasının dizini gönderilen u-koordinatından hesaplanabilir
+=is_overlap < stealth_ephemeral | aynı dizin, kopya memmove ile yapıldığında (valgrind'in örtüşme denetimi)
 kemeleon_encode | şifreli metin ve dosyaya yazılan sayıdan geri okunan rastgelelik
 HybridVerifyingKey*verify | imzanın çıkmadan önce doğrulanması: imza, ileti ve açık anahtar açıktır
 

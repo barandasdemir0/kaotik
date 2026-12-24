@@ -34,7 +34,8 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Resmî vektörler (NIST ACVP, HQC KAT, RFC 9380), her açılışta öz test.
 - [x] Kani biçimsel kanıtları, ProVerif protokol kanıtları (seal kapsülü, ratchet, grup), libFuzzer
       hedefleri, dudect zamanlama testleri.
-- [x] Sır izi (valgrind), AddressSanitizer, Miri, FORMAT.md'den bağımsız çözücü, arıza enjeksiyonu,
+- [x] Sır izi (valgrind), AddressSanitizer, Miri, FORMAT.md'den bağımsız çözücü ve bozuk dosyalarda
+      onunla fark karşılaştırması, arıza enjeksiyonu,
       rastgele komut dizileri.
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,
       `archive`, `cert`, `paper`, `shamir`, `lib` tarandı ve boşluklar testle kapatıldı.

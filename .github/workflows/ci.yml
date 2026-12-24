@@ -229,6 +229,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install cryptography==50.0.1
           "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py selftest
           "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py live target/release/kaotik
+      - name: Differential decoding (mutated files, Rust vs. spec_decode)
+        run: '"$RUNNER_TEMP/venv/bin/python" scripts/diff_decode.py target/release/kaotik 120 "$GITHUB_RUN_NUMBER"'
       - name: Fault injection (every 8th fault, random start)
         run: SAMPLE=8 python3 scripts/fault_inject.py target/release/kaotik
       - name: Random command sequences
