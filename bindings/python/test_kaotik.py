@@ -13,6 +13,9 @@ assert kaotik.open_from(sk, kaotik.seal_to(pk, b"gizli")) == b"gizli"
 ssk, spk = kaotik.sign_keypair()
 s = kaotik.sign(ssk, b"m", b"ctx")
 assert kaotik.verify(spk, b"m", s, b"ctx") and not kaotik.verify(spk, b"x", s, b"ctx")
+hsk, hpk = kaotik.slh_keypair()
+s = kaotik.slh_sign(hsk, b"m", b"ctx")
+assert kaotik.slh_verify(hpk, b"m", s, b"ctx") and not kaotik.slh_verify(hpk, b"m", s, b"xtc")
 h = kaotik.hash_password("parola")
 assert kaotik.verify_password("parola", h) and not kaotik.verify_password("yanlis", h)
 pw = "kX9#vL2qT!m8Rz4$wP7n"
