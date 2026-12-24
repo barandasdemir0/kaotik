@@ -15,8 +15,9 @@
 //!
 //! Tüm gizli anahtarlar `Zeroize` ile bellekten silinir; serileştirme sabit uzunluktadır.
 
-use crate::crypto::{clean_stack, random_bytes};
+use crate::crypto::{clean_depth, clean_stack, random_bytes, DEEP_STACK, KEM_STACK};
 use crate::error::{Error, Result};
+use crate::prelude::*;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -163,7 +164,7 @@ pub struct HybridKemSecretKey {
     mlkem_seed: SecretBox<MLKEM_SEED_LEN>,
     hqc_seed: Option<SecretBox<32>>,
     /// Tohumdan bir kez üretilen HQC çözme anahtarı (kendi `Drop`'unda silinir).
-    hqc_dk: std::sync::OnceLock<Box<hqc_kem::hqc256::DecapsulationKey>>,
+    hqc_dk: OnceLock<Box<hqc_kem::hqc256::DecapsulationKey>>,
     /// v3 gizli anahtar / v4 kart: yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar.
     committed: bool,
 }
@@ -243,11 +244,11 @@ impl HybridKemSecretKey {
 
     fn hqc_dk(&self) -> Option<&hqc_kem::hqc256::DecapsulationKey> {
         let seed = self.hqc_seed.as_ref()?;
-        Some(self.hqc_dk.get_or_init(|| clean_stack(|| Box::new(hqc_kem::hqc256::generate_key_deterministic(seed).1))))
+        Some(self.hqc_dk.get_or_init(|| clean_depth::<DEEP_STACK, _>(|| Box::new(hqc_kem::hqc256::generate_key_deterministic(seed).1))))
     }
 
     pub fn public_key(&self) -> HybridKemPublicKey {
-        clean_stack(|| self.compute_public())
+        clean_depth::<KEM_STACK, _>(|| self.compute_public())
     }
 
     fn compute_public(&self) -> HybridKemPublicKey {
@@ -274,7 +275,7 @@ impl HybridKemSecretKey {
         if ct.len() != KEM_CIPHERTEXT_LEN {
             return Err(crypto_err());
         }
-        clean_stack(|| self.decapsulate_parts(ct))
+        clean_depth::<KEM_STACK, _>(|| self.decapsulate_parts(ct))
     }
 
     fn decapsulate_parts(&self, ct: &[u8]) -> Result<SecretBox<32>> {
@@ -331,8 +332,10 @@ impl HybridKemSecretKey {
         if hqc_vec_parity(&q) != hqc_vec_parity(&pk_q.as_ref()[HQC_S_START..]) {
             hqc_flip_u(&mut q);
         }
-        let ct = hqc_kem::hqc256::Ciphertext::try_from(&q[..]).map_err(|_| crypto_err())?;
-        Ok(clean_stack(|| combine3(&ss_h[..], dk.decapsulate(&ct).as_ref(), ct_h, &q, pk_q.as_ref())))
+        clean_depth::<DEEP_STACK, _>(|| {
+            let ct = hqc_kem::hqc256::Ciphertext::try_from(&q[..]).map_err(|_| crypto_err())?;
+            Ok(combine3(&ss_h[..], dk.decapsulate(&ct).as_ref(), ct_h, &q, pk_q.as_ref()))
+        })
     }
 }
 
@@ -355,7 +358,7 @@ impl HybridKemPublicKey {
     /// [`encapsulate`](Self::encapsulate) ile aynı güvenlik, ama şifreli metin rastgele bayttan
     /// ayırt edilemez (bkz. `stealth`). Ortak sır, standart biçimdeki şifreli metne bağlanır.
     pub fn encapsulate_stealth(&self) -> Result<(Vec<u8>, SecretBox<32>)> {
-        clean_stack(|| {
+        clean_depth::<KEM_STACK, _>(|| {
             let (eph, ct_x, rep) = crate::stealth::stealth_ephemeral()?;
             let (ct_m, ss) = self.encapsulate_from(&eph, &ct_x)?;
             Ok(([&rep[..], &crate::stealth::kemeleon_encode(&ct_m)?].concat(), ss))
@@ -382,16 +385,19 @@ impl HybridKemPublicKey {
     #[allow(clippy::type_complexity)]
     pub fn encapsulate_stealth3(&self) -> Result<(Vec<u8>, SecretBox<32>, SecretBox<32>)> {
         let pk_q = self.hqc.as_deref().ok_or_else(|| Error::Format("This key has no HQC part (old card)".into()))?;
-        let ek = hqc_kem::hqc256::EncapsulationKey::try_from(pk_q)
-            .map_err(|_| Error::Format("Invalid HQC public key".into()))?;
         let (mut ct, ss_h) = self.encapsulate_stealth()?;
         let m = random_array::<32>()?;
         let salt = random_array::<16>()?;
-        let (ct_q, ss_q) =
-            ek.encapsulate_deterministic(&m[..], &salt).map_err(|_| Error::Crypto("Encryption failed".into()))?;
-        let ss = combine3(&ss_h[..], ss_q.as_ref(), &ct, ct_q.as_ref(), pk_q);
+        let (ct_q, ss) = clean_depth::<DEEP_STACK, _>(|| {
+            let ek = hqc_kem::hqc256::EncapsulationKey::try_from(pk_q)
+                .map_err(|_| Error::Format("Invalid HQC public key".into()))?;
+            let (ct_q, ss_q) =
+                ek.encapsulate_deterministic(&m[..], &salt).map_err(|_| Error::Crypto("Encryption failed".into()))?;
+            let ss = combine3(&ss_h[..], ss_q.as_ref(), &ct, ct_q.as_ref(), pk_q);
+            Ok::<_, Error>((ct_q.as_ref().to_vec(), ss))
+        })?;
         let start = ct.len();
-        ct.extend_from_slice(ct_q.as_ref());
+        ct.extend_from_slice(&ct_q);
         let mut pad = [0u8; 1];
         random_bytes(&mut pad)?;
         // Bit 0: J eklensin mi (parite gizleme, bkz. `hqc_flip_u`); üst 3 bit: dolgu.
@@ -449,7 +455,7 @@ impl HybridKemPublicKey {
 
     /// Bu açık anahtara ortak sır kapsüller: `(ciphertext, shared_secret)`.
     pub fn encapsulate(&self) -> Result<(Vec<u8>, SecretBox<32>)> {
-        clean_stack(|| {
+        clean_depth::<KEM_STACK, _>(|| {
             let eph = random_array::<32>()?;
             let ct_x = x25519_dalek::x25519(*eph, x25519_dalek::X25519_BASEPOINT_BYTES);
             let (ct_m, ss) = self.encapsulate_from(&eph, &ct_x)?;
@@ -548,7 +554,7 @@ impl HybridSigningKey {
     }
 
     pub fn verifying_key(&self) -> HybridVerifyingKey {
-        clean_stack(|| HybridVerifyingKey {
+        clean_depth::<DEEP_STACK, _>(|| HybridVerifyingKey {
             ed: ed25519_dalek::SigningKey::from_bytes(&self.ed).verifying_key().to_bytes(),
             mldsa: mldsa_keys(&self.mldsa).0.verification_key.as_slice().to_vec(),
         })
@@ -571,7 +577,14 @@ impl HybridSigningKey {
         if ctx.len() > 255 {
             return Err(Error::Format("Context too long".into()));
         }
-        clean_stack(|| self.sign_bound(msg, ctx))
+        let out = clean_depth::<DEEP_STACK, _>(|| self.sign_bound(msg, ctx))?;
+        // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
+        // sızdırabilir: dışarı vermeden önce doğrula.
+        let vk = self.verifying_key();
+        if !clean_depth::<DEEP_STACK, _>(|| vk.verify(msg, ctx, &out)) {
+            return Err(Error::Crypto("Signature self-check failed (possible hardware fault)".into()));
+        }
+        Ok(out)
     }
 
     fn sign_bound(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
@@ -582,13 +595,7 @@ impl HybridSigningKey {
         let keys = mldsa_keys(&self.mldsa);
         let ml_sig = mldsa::sign(&keys.0.signing_key, &bound, ctx, *rnd)
             .map_err(|_| Error::Crypto("ML-DSA signing failed".into()))?;
-        let out = [&ed_sig[..], ml_sig.as_slice()].concat();
-        // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
-        // sızdırabilir: dışarı vermeden önce doğrula.
-        if !self.verifying_key().verify(msg, ctx, &out) {
-            return Err(Error::Crypto("Signature self-check failed (possible hardware fault)".into()));
-        }
-        Ok(out)
+        Ok([&ed_sig[..], ml_sig.as_slice()].concat())
     }
 }
 

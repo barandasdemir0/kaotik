@@ -1,5 +1,12 @@
 /target/
 fuzz/target/
+embedded/target/
+bindings/sqlite/*.so
+bindings/sqlite/*.dylib
+bindings/postgres/*.[ob]*
+bindings/postgres/*.so
+bindings/postgres/results/
+bindings/postgres/regression.*
 fuzz/corpus/
 fuzz/artifacts/
 /bindings/**/__pycache__/

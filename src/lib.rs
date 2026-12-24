@@ -28,6 +28,17 @@ pub mod paper;
 mod par;
 pub mod passhash;
 pub mod password;
+/// `hybrid`, `stealth` ve `hashsig` işletim sistemsiz çiplerde de derlenir (`embedded/`): std'nin orada
+/// bulunmayan adlarını buradan alırlar.
+mod prelude {
+    pub use std::prelude::rust_2021::*;
+    pub use std::sync::OnceLock;
+    /// Panik C'ye taşmaz (çipte panik zaten durdurur).
+    #[cfg(feature = "ffi")]
+    pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+    }
+}
 pub mod selftest;
 pub mod shamir;
 pub mod signfile;
@@ -56,6 +67,8 @@ pub mod repair;
 #[cfg(feature = "extras")]
 pub mod timelock;
 
+#[cfg(feature = "ffi")]
+mod ffi_core;
 #[cfg(feature = "ffi")]
 pub mod ffi;
 #[cfg(feature = "wasm")]
@@ -721,6 +734,7 @@ mod tests {
 
     /// Güçlü Argon2id profili: aynı etiketsiz düzen, ayrı anahtarlar. Profil verilmeden açılmaz
     /// (ve tersi); doğru profille hem akış hem konumlanabilir çözücü açar.
+    #[cfg(target_pointer_width = "64")] // 2 GiB, 32 bit süreçte ayrılamaz
     #[test]
     fn test_strong_kdf_profile() {
         use std::io::Cursor;

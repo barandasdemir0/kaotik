@@ -662,6 +662,9 @@ mod bound_tests {
             (include_bytes!("../tests/fixtures/msg.v12.kao"), false),
             (include_bytes!("../tests/fixtures/msg.v12s.kao"), true),
         ] {
+            if strong && cfg!(target_pointer_width = "32") {
+                continue; // 2 GiB, 32 bit süreçte ayrılamaz
+            }
             let mut out = Vec::new();
             match crate::read_header(&mut &file[..]) {
                 Ok((v, _)) => decrypt_stream(&file[7..], &mut out, &pw, v),

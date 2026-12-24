@@ -20,6 +20,7 @@
 //! (geçici açık anahtar, şifreli metin) üzerinde çalışır. Gizli skaler hiç buraya girmez.
 use crate::crypto::random_bytes;
 use crate::error::Result;
+use crate::prelude::*;
 
 // ───────────────────────────── GF(2²⁵⁵ − 19) ─────────────────────────────
 
@@ -274,19 +275,12 @@ fn compress(x: u32, d: u32) -> u32 {
     (((x << (d + 1)) + Q) / (2 * Q)) & ((1 << d) - 1)
 }
 
-/// Her sıkıştırılmış değer için ön görüntü listesi.
-fn preimages(d: u32) -> &'static [Vec<u16>] {
-    use std::sync::OnceLock;
-    static T11: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
-    static T5: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
-    let cell = if d == DU { &T11 } else { &T5 };
-    cell.get_or_init(|| {
-        let mut t = vec![Vec::new(); 1 << d];
-        for x in 0..Q {
-            t[compress(x, d) as usize].push(x as u16);
-        }
-        t
-    })
+/// `compress(x, d) = c` olan x'ler: q çevresinde ardışık bir aralık. İlk x ve adet. Tablo tutulmaz;
+/// böylece bellek erişimi c'ye bağlı değildir ve küçük çiplere de sığar.
+fn preimages(c: u32, d: u32) -> (u32, u32) {
+    // 2c−1 tek, q tek: bölüm hiç tam çıkmaz, tavan = taban + 1. 2^(d+1) eklemek (mod q'da 0) eksiyi önler.
+    let lo = |c: u32| (((2 * c + (1 << (d + 1)) - 1) * Q) >> (d + 1)) + 1;
+    (lo(c), lo(c + 1) - lo(c))
 }
 
 fn unpack(ct: &[u8]) -> Vec<u32> {
@@ -394,8 +388,8 @@ pub(crate) fn kemeleon_encode(ct: &[u8]) -> Result<Vec<u8>> {
     let mut pool = RandPool::new();
     let mut xs = Vec::with_capacity(N_COEFF);
     for (i, &c) in comp.iter().enumerate() {
-        let t = &preimages(if i < 1024 { DU } else { DV })[c as usize];
-        xs.push(t[uniform_below(t.len() as u32, &mut pool)? as usize] as u32);
+        let (lo, len) = preimages(c, if i < 1024 { DU } else { DV });
+        xs.push((lo + uniform_below(len, &mut pool)?) % Q);
     }
     loop {
         // X tekdüze 15112 bit; Q = ⌊X / qⁿ⌋; Y = Q·qⁿ + Σ xᵢ qⁱ.
@@ -875,15 +869,17 @@ mod tests {
                 let want = ((2 * two_d * x + Q as u64) / (2 * Q as u64)) % two_d; // ⌊(2^d·x)/q + 1/2⌋
                 assert_eq!(compress(x as u32, d) as u64, want, "d={d} x={x}");
             }
-            let t = preimages(d);
-            assert_eq!(t.len(), two_d as usize);
-            assert_eq!(t.iter().map(Vec::len).sum::<usize>(), Q as usize);
-            for (y, pre) in t.iter().enumerate() {
+            let mut total = 0;
+            for y in 0..1 << d {
+                let (lo, len) = preimages(y, d);
+                let pre: Vec<u32> = (lo..lo + len).map(|x| x % Q).collect();
+                total += len;
                 assert!(!pre.is_empty(), "d={d} y={y} has no preimage");
                 let dec = ((2 * Q as u64 * y as u64 + two_d) / (2 * two_d)) as u32;
-                assert!(pre.contains(&(dec as u16)), "Decompress({y}) not a preimage (d={d})");
-                assert!(pre.iter().all(|&x| compress(x as u32, d) == y as u32));
+                assert!(pre.contains(&dec), "Decompress({y}) not a preimage (d={d})");
+                assert!(pre.iter().all(|&x| compress(x, d) == y));
             }
+            assert_eq!(total, Q);
         }
     }
 }
