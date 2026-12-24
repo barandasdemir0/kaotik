@@ -77,6 +77,17 @@ int32_t kaotik_sign(const uint8_t *secret_key, size_t secret_len, const uint8_t 
 int32_t kaotik_verify(const uint8_t *public_key, size_t public_len, const uint8_t *msg, size_t msg_len,
                       const uint8_t *ctx, size_t ctx_len, const uint8_t *sig, size_t sig_len);
 
+/* Batch signatures: many messages under ONE hybrid signature (Merkle tree, SHA-512 nodes).
+ * header_out (4792 bytes) is shared by the batch; proofs_out holds one proof per message, in order,
+ * each as a 4-byte big-endian length and the proof (at most 4 + 64 * ceil(log2 count) bytes).
+ * 1 <= count <= 1048576. kaotik_batch_verify returns 1 = valid, 0 = invalid, like kaotik_verify. */
+int32_t kaotik_batch_sign(const uint8_t *secret_key, size_t secret_len,
+                          const uint8_t *const *msgs, const size_t *msg_lens, size_t count,
+                          const uint8_t *ctx, size_t ctx_len, KaotikBuf *header_out, KaotikBuf *proofs_out);
+int32_t kaotik_batch_verify(const uint8_t *public_key, size_t public_len, const uint8_t *msg, size_t msg_len,
+                            const uint8_t *ctx, size_t ctx_len, const uint8_t *header, size_t header_len,
+                            const uint8_t *proof, size_t proof_len);
+
 /* Hash-only signatures: SLH-DSA-SHAKE-256s (FIPS 205) — for long-lived root identities */
 int32_t kaotik_slh_keypair(KaotikBuf *secret_out, KaotikBuf *public_out);
 int32_t kaotik_slh_sign(const uint8_t *secret_key, size_t secret_len, const uint8_t *msg, size_t msg_len,

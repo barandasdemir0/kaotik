@@ -33,6 +33,8 @@ final class KaotikTests: XCTestCase {
         XCTAssertTrue(Kaotik.verifyPassword(pw, hash: hash))
         XCTAssertFalse(Kaotik.verifyPassword(pw + "x", hash: hash))
         XCTAssertEqual(try Kaotik.decrypt(v["password_file"]!, password: pw), msg)
+        XCTAssertTrue(Kaotik.batchVerify(publicKey: v["batch_public"]!, message: v["batch_message"]!, header: v["batch_header"]!, proof: v["batch_proof"]!, context: aad))
+        XCTAssertFalse(Kaotik.batchVerify(publicKey: v["batch_public"]!, message: msg, header: v["batch_header"]!, proof: v["batch_proof"]!, context: aad))
         XCTAssertThrowsError(try Kaotik.open(key: v["key"]!, sealed: v["sealed"]!)) { XCTAssertEqual(($0 as? KaotikError)?.code, 2) }
     }
 
@@ -48,6 +50,15 @@ final class KaotikTests: XCTestCase {
         XCTAssertEqual(try Kaotik.openFrom(secretKey: kem.secret, sealed: try Kaotik.sealTo(publicKey: kem.publicKey, message: msg, aad: aad), aad: aad), msg)
         let sig = try Kaotik.signKeypair()
         XCTAssertTrue(Kaotik.verify(publicKey: sig.publicKey, message: msg, signature: try Kaotik.sign(secretKey: sig.secret, message: msg, context: aad), context: aad))
+        let batch = [msg, Data(), Data([0x61, 0, 0x62]), aad]
+        let b = try Kaotik.batchSign(secretKey: sig.secret, messages: batch, context: aad)
+        XCTAssertEqual(b.header.count, 4792)
+        XCTAssertEqual(b.proofs.count, 4)
+        for (i, m) in batch.enumerated() {
+            XCTAssertTrue(Kaotik.batchVerify(publicKey: sig.publicKey, message: m, header: b.header, proof: b.proofs[i], context: aad))
+        }
+        XCTAssertFalse(Kaotik.batchVerify(publicKey: sig.publicKey, message: batch[0], header: b.header, proof: b.proofs[1], context: aad))
+        XCTAssertThrowsError(try Kaotik.batchSign(secretKey: sig.secret, messages: [])) { XCTAssertEqual(($0 as? KaotikError)?.code, 1) }
         let h = try Kaotik.hashPassword("çok gizli")
         XCTAssertTrue(Kaotik.verifyPassword("çok gizli", hash: h))
         XCTAssertFalse(Kaotik.verifyPassword("cok gizli", hash: h))

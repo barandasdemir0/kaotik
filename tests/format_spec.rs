@@ -152,3 +152,66 @@ fn fresh_v12_file_opens_with_the_published_spec() {
     let (got, _) = parse_frames(&open_v12_by_spec(&ct, PASSWORD));
     assert_eq!(got, data);
 }
+
+/// FORMAT.md §6c: `msg.batch` kütüphanenin doğrulayıcısı olmadan, belgedeki adımlarla doğrulanır.
+/// ML-DSA imzası başka bir uygulamayla (RustCrypto `ml-dsa`) denetlenir.
+#[test]
+fn batch_signature_verifies_by_spec() {
+    use sha2::Sha512;
+    let file = std::fs::read(format!("{FX}/msg.batch")).unwrap();
+    let (header, mut rest) = file.split_at(4792);
+    let mut proofs = Vec::new();
+    while !rest.is_empty() {
+        let k = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        proofs.push(&rest[4..4 + k]);
+        rest = &rest[4 + k..];
+    }
+    let (root_msg, sig) = header.split_at(101);
+    assert_eq!(root_msg[0], 1);
+    let n = u32::from_be_bytes(root_msg[1..5].try_into().unwrap()) as usize;
+    let (salt, root) = (&root_msg[5..37], &root_msg[37..]);
+    assert_eq!((n, proofs.len()), (5, 5));
+
+    let h = |parts: &[&[u8]]| -> Vec<u8> {
+        let mut d = Sha512::new();
+        parts.iter().for_each(|p| d.update(p));
+        d.finalize().to_vec()
+    };
+    // Ağacın tamamı belgedeki kuralla: tek kalan düğüm aynen üst katmana geçer.
+    let mut layer: Vec<Vec<u8>> = (0..n as u32)
+        .map(|i| h(&[&[0], b"kaotik-batch-v1", salt, &i.to_be_bytes(), format!("kaotik batch fixture {i}").as_bytes()]))
+        .collect();
+    let mut k = 0u8;
+    while layer.len() > 1 {
+        k += 1;
+        layer = layer
+            .chunks(2)
+            .enumerate()
+            .map(|(j, c)| if c.len() == 2 { h(&[&[1], b"kaotik-batch-v1", salt, &[k], &(j as u32).to_be_bytes(), &c[0], &c[1]]) } else { c[0].clone() })
+            .collect();
+    }
+    assert_eq!(layer[0], root);
+    // Kanıt uzunlukları: n = 5'te 0–3'ün üç kardeşi var, 4'ün yalnızca bir (iki katmanda tek kalır).
+    let lens: Vec<usize> = proofs.iter().map(|p| p.len()).collect();
+    assert_eq!(lens, [196, 196, 196, 196, 68]);
+
+    // İmza: ROOT_SUITE || |bağlam| || bağlam || kök_iletisi, ML-DSA bağlamı = bağlam.
+    let ctx = b"fixture";
+    let bound = [&b"KAOTIK-BATCH-v1/Ed25519+MLDSA87/SHA512-Merkle"[..], &[ctx.len() as u8], ctx, root_msg].concat();
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]).verifying_key();
+    assert!(ed.verify_strict(&bound, &ed25519_dalek::Signature::from_slice(&sig[..64]).unwrap()).is_ok());
+    use ml_dsa::{ExpandedSigningKey, MlDsa87};
+    let vk = ExpandedSigningKey::<MlDsa87>::from_seed(&[0x22u8; 32].into()).verifying_key();
+    let ml = ml_dsa::Signature::<MlDsa87>::decode(sig[64..].try_into().unwrap()).unwrap();
+    assert!(vk.verify_with_context(&bound, ctx, &ml));
+
+    // Kütüphane de aynı dosyayı kabul eder; sıradan imza olarak kabul etmez.
+    let key = [ed.to_bytes().as_slice(), &vk.encode()[..]].concat();
+    let vk = kaotik::hybrid::HybridVerifyingKey::from_bytes(&key).unwrap();
+    for (i, p) in proofs.iter().enumerate() {
+        let m = format!("kaotik batch fixture {i}");
+        assert!(kaotik::batchsig::verify(&vk, m.as_bytes(), ctx, header, p), "{i}");
+        assert!(!kaotik::batchsig::verify(&vk, m.as_bytes(), b"fixturE", header, p));
+    }
+    assert!(!vk.verify(root_msg, ctx, sig));
+}

@@ -31,7 +31,8 @@ eklenti ya da derleyici istemez.
 
 Her bağlamada aynı işlevler vardır: rastgele anahtar, simetrik mühürleme (`seal`/`open`), açık
 anahtara şifreleme (`seal_to`/`open_from`, X25519 + ML-KEM-1024), hibrit imza (Ed25519 + ML-DSA-87),
-SLH-DSA imzası, Argon2id parola özeti ve parolalı dosya şifrelemesi. Oturum ve grup sohbeti
+SLH-DSA imzası, toplu imza (çok mesaja tek hibrit imza, mesaj başına küçük kanıt; FORMAT.md §6c),
+Argon2id parola özeti ve parolalı dosya şifrelemesi. Oturum ve grup sohbeti
 (Double Ratchet) şimdilik C ve Rust'tan kullanılır.
 
 Java bağlaması Android'de çalışmaz (Android'in Java'sında `java.lang.foreign` yok); Android'de C
@@ -40,7 +41,7 @@ arayüzü NDK ile kullanılır.
 ## Sınama
 
 [`vectors/interop.txt`](vectors/interop.txt) Python bağlamasıyla üretilmiş ortak değerlerdir
-(şifreli metin, imza, parola özeti). CI'deki `languages` işi her dilde bunları açar ve doğrular,
+(şifreli metin, imza, toplu imza, parola özeti). CI'deki `languages` işi her dilde bunları açar ve doğrular,
 ayrıca gidiş-dönüş ve red durumlarını dener. Bir dil bayt bayt farklı davranırsa iş kırılır.
 
 ```bash

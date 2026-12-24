@@ -81,6 +81,50 @@ public enum Kaotik {
         check(kaotik_slh_verify, publicKey, message, context, signature)
     }
 
+    /// Toplu imza: mesajlar tek hibrit imzayla imzalanır. `header` bütün toplu işte ortaktır,
+    /// `proofs[i]` i. mesajın kanıtıdır.
+    public static func batchSign(secretKey: Data, messages: [Data], context: Data = Data()) throws -> (header: Data, proofs: [Data]) {
+        let all = messages.reduce(Data(), +)
+        var h = KaotikBuf(), p = KaotikBuf()
+        let rc: Int32 = bytes(all) { base, _ in
+            var at = 0
+            var ptrs: [UnsafePointer<UInt8>?] = messages.map { m in
+                defer { at += m.count }
+                return m.isEmpty ? nil : base.map { $0 + at }
+            }
+            var lens = messages.map(\.count)
+            return bytes(secretKey) { k, kl in
+                bytes(context) { c, cl in
+                    ptrs.withUnsafeMutableBufferPointer { pp in
+                        lens.withUnsafeMutableBufferPointer { ll in
+                            kaotik_batch_sign(k, kl, pp.baseAddress, ll.baseAddress, messages.count, c, cl, &h, &p)
+                        }
+                    }
+                }
+            }
+        }
+        guard rc == 0 else { kaotik_buf_free(&h); kaotik_buf_free(&p); throw KaotikError(code: rc) }
+        let header = take(&h)
+        var blob = take(&p)[...]
+        var proofs: [Data] = []
+        while blob.count >= 4 {
+            let k = blob.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            proofs.append(Data(blob.dropFirst(4).prefix(k)))
+            blob = blob.dropFirst(4 + k)
+        }
+        return (header, proofs)
+    }
+
+    public static func batchVerify(publicKey: Data, message: Data, header: Data, proof: Data, context: Data = Data()) -> Bool {
+        bytes(publicKey) { k, kl in
+            bytes(message) { m, ml in
+                bytes(context) { c, cl in
+                    bytes(header) { hh, hl in bytes(proof) { pp, pl in kaotik_batch_verify(k, kl, m, ml, c, cl, hh, hl, pp, pl) } }
+                }
+            }
+        } == 1
+    }
+
     /// Argon2id PHC dizesi.
     public static func hashPassword(_ password: String) throws -> String {
         var o = KaotikBuf()

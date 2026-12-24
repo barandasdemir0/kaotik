@@ -24,6 +24,8 @@ check Kaotik.slh_verify(v["slh_public"], msg, v["slh_signature"], aad), "slh_ver
 check Kaotik.verify_password(pw, hash) && !Kaotik.verify_password(pw + "x", hash), "verify_password"
 check Kaotik.decrypt_with_password(v["password_file"], pw) == msg, "decrypt_with_password"
 refused("open without the aad") { Kaotik.open(v["key"], v["sealed"]) }
+check Kaotik.batch_verify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad), "batch_verify"
+check !Kaotik.batch_verify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad), "batch_verify refuses"
 
 key = Kaotik.generate_key
 check key.bytesize == 32 && key != Kaotik.generate_key, "generate_key"
@@ -35,6 +37,12 @@ ks, kp = Kaotik.kem_keypair
 check Kaotik.open_from(ks, Kaotik.seal_to(kp, msg, aad), aad) == msg, "seal_to"
 ss, sp = Kaotik.sign_keypair
 check Kaotik.verify(sp, msg, Kaotik.sign(ss, msg, aad), aad), "sign"
+batch = [msg, "", "a\0b", aad]
+bh, bp = Kaotik.batch_sign(ss, batch, aad)
+check bh.bytesize == 4792 && bp.size == 4, "batch_sign sizes"
+batch.each_with_index { |m, i| check Kaotik.batch_verify(sp, m, bh, bp[i], aad), "batch #{i}" }
+check !Kaotik.batch_verify(sp, batch[0], bh, bp[1], aad), "batch proof of another message"
+refused("empty batch") { Kaotik.batch_sign(ss, [], aad) }
 h = Kaotik.hash_password("çok gizli")
 check Kaotik.verify_password("çok gizli", h) && !Kaotik.verify_password("cok gizli", h), "hash_password"
 check Kaotik.decrypt_with_password(Kaotik.encrypt_with_password(msg, pw), pw) == msg, "encrypt_with_password"

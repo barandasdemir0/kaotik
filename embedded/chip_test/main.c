@@ -160,6 +160,9 @@ int main(void) {
     memcpy(bad, MSG, sizeof bad);
     bad[0] ^= 1;
     RUN("verify_refuses_changed_message", kaotik_verify(B(SIGN_PK), B(bad), B(AAD), B(SIG)) == 0);
+    RUN("batch_verify", kaotik_batch_verify(B(SIGN_PK), B(BATCH_MSG), B(AAD), B(BATCH_HEADER), B(BATCH_PROOF)) == 1);
+    RUN("batch_verify_refuses_other_proof",
+        kaotik_batch_verify(B(SIGN_PK), B(BATCH_MSG), B(AAD), B(BATCH_HEADER), B(BATCH_OTHER_PROOF)) == 0);
     RUN("slh_verify", kaotik_slh_verify(B(SLH_PK), B(MSG), B(AAD), SLH_SIG, sizeof SLH_SIG) == 1);
     SECRET("slh_keypair", kaotik_slh_keypair(&sk, &pk) == KAOTIK_OK);
     kaotik_buf_free(&sk);

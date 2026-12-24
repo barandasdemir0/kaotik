@@ -38,6 +38,7 @@ module Kaotik
     kem_keypair: fn("kaotik_kem_keypair", 0, 2), seal_to: fn("kaotik_seal_to", 3, 1), open_from: fn("kaotik_open_from", 3, 1),
     sign_keypair: fn("kaotik_sign_keypair", 0, 2), sign: fn("kaotik_sign", 3, 1), verify: fn("kaotik_verify", 4, 0),
     slh_keypair: fn("kaotik_slh_keypair", 0, 2), slh_sign: fn("kaotik_slh_sign", 3, 1), slh_verify: fn("kaotik_slh_verify", 4, 0),
+    batch_verify: fn("kaotik_batch_verify", 5, 0),
     hash_password: fn("kaotik_hash_password", 1, 1), verify_password: fn("kaotik_verify_password", 2, 0),
     encrypt_aes: fn("kaotik_encrypt_aes", 2, 1), decrypt_aes: fn("kaotik_decrypt_aes", 2, 1)
   }.freeze
@@ -80,6 +81,38 @@ module Kaotik
   def self.slh_keypair = call(:slh_keypair, 2)
   def self.slh_sign(secret_key, msg, ctx = "") = call(:slh_sign, 1, secret_key, msg, ctx)
   def self.slh_verify(public_key, msg, sig, ctx = "") = call(:slh_verify, 0, public_key, msg, ctx, sig) == 1
+  BATCH_SIGN = Fiddle::Function.new(LIB["kaotik_batch_sign"], [P, N, P, P, N, P, N, P, P], Fiddle::TYPE_INT)
+
+  # Toplu imza: mesajlar tek hibrit imzayla imzalanır. [ortak başlık, mesajların sırasıyla kanıtları].
+  def self.batch_sign(secret_key, msgs, ctx = "")
+    msgs = msgs.map(&:b)
+    blob = msgs.join.b
+    base = Fiddle::Pointer[blob]
+    offs = msgs.each_with_object([0]) { |m, a| a << a.last + m.bytesize }
+    ptrs = offs[0...-1].map { |o| (base + o).to_i }.pack("J*")
+    lens = msgs.map(&:bytesize).pack("J*")
+    bufs = Array.new(2) { Fiddle::Pointer.malloc(BUF, Fiddle::RUBY_FREE).tap { |b| b[0, BUF] = "\0" * BUF } }
+    key, c = secret_key.b, ctx.b
+    rc = BATCH_SIGN.call(key, key.bytesize, ptrs.empty? ? 0 : ptrs, lens.empty? ? 0 : lens, msgs.size,
+                         c.empty? ? 0 : c, c.bytesize, *bufs)
+    begin
+      raise Error, rc unless rc.zero?
+
+      header, out = bufs.map { |b| ptr, len = b[0, BUF].unpack("J2"); Fiddle::Pointer.new(ptr)[0, len] }
+      proofs = []
+      until out.empty?
+        k = out.unpack1("N")
+        proofs << out.byteslice(4, k)
+        out = out.byteslice(4 + k..)
+      end
+      [header, proofs]
+    ensure
+      bufs.each { |b| FREE.call(b) }
+    end
+  end
+
+  def self.batch_verify(public_key, msg, header, proof, ctx = "") = call(:batch_verify, 0, public_key, msg, ctx, header, proof) == 1
+
   # Argon2id PHC dizesi.
   def self.hash_password(password) = call(:hash_password, 1, password).force_encoding(Encoding::UTF_8)
   def self.verify_password(password, hash) = call(:verify_password, 0, password, hash) == 1

@@ -91,6 +91,9 @@ public final class Kaotik {
     private static final MethodHandle SLH_KEYPAIR = fn("kaotik_slh_keypair", 0, 2);
     private static final MethodHandle SLH_SIGN = fn("kaotik_slh_sign", 3, 1);
     private static final MethodHandle SLH_VERIFY = fn("kaotik_slh_verify", 4, 0);
+    private static final MethodHandle BATCH_SIGN = handle("kaotik_batch_sign", FunctionDescriptor.of(JAVA_INT,
+            ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
+    private static final MethodHandle BATCH_VERIFY = fn("kaotik_batch_verify", 5, 0);
     private static final MethodHandle HASH_PASSWORD = fn("kaotik_hash_password", 1, 1);
     private static final MethodHandle VERIFY_PASSWORD = fn("kaotik_verify_password", 2, 0);
     private static final MethodHandle ENCRYPT_AES = fn("kaotik_encrypt_aes", 2, 1);
@@ -230,6 +233,60 @@ public final class Kaotik {
 
     public static boolean slhVerify(byte[] publicKey, byte[] msg, byte[] sig, byte[] ctx) {
         return yes(SLH_VERIFY, publicKey, msg, ctx, sig);
+    }
+
+    /** Toplu imza: ortak başlık ve mesajların sırasıyla kanıtları. */
+    public record Batch(byte[] header, byte[][] proofs) {}
+
+    /** Mesajları tek hibrit imzayla imzalar. */
+    public static Batch batchSign(byte[] secretKey, byte[][] messages, byte[] ctx) {
+        int n = messages.length;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment ptrs = arena.allocate(ADDRESS, Math.max(n, 1));
+            MemorySegment lens = arena.allocate(JAVA_LONG, Math.max(n, 1));
+            for (int i = 0; i < n; i++) {
+                MemorySegment m = messages[i].length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, messages[i]);
+                ptrs.setAtIndex(ADDRESS, i, m);
+                lens.setAtIndex(JAVA_LONG, i, messages[i].length);
+            }
+            MemorySegment key = arena.allocateFrom(JAVA_BYTE, secretKey);
+            MemorySegment c = ctx.length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, ctx);
+            MemorySegment h = arena.allocate(BUF), p = arena.allocate(BUF);
+            int rc;
+            try {
+                rc = (int) BATCH_SIGN.invokeExact(key, (long) secretKey.length, ptrs, lens, (long) n, c, (long) ctx.length, h, p);
+            } catch (Throwable t) {
+                throw new IllegalStateException(t);
+            } finally {
+                key.fill((byte) 0);
+            }
+            try {
+                if (rc != 0) {
+                    throw new KaotikException(rc);
+                }
+                byte[] header = bufBytes(h);
+                byte[] blob = bufBytes(p);
+                byte[][] proofs = new byte[n][];
+                java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(blob);
+                for (int i = 0; i < n; i++) {
+                    proofs[i] = new byte[b.getInt()];
+                    b.get(proofs[i]);
+                }
+                return new Batch(header, proofs);
+            } finally {
+                free(h);
+                free(p);
+            }
+        }
+    }
+
+    public static boolean batchVerify(byte[] publicKey, byte[] msg, byte[] header, byte[] proof, byte[] ctx) {
+        return yes(BATCH_VERIFY, publicKey, msg, ctx, header, proof);
+    }
+
+    private static byte[] bufBytes(MemorySegment buf) {
+        long len = buf.get(JAVA_LONG, 8);
+        return len == 0 ? new byte[0] : buf.get(ADDRESS, 0).reinterpret(len).toArray(JAVA_BYTE);
     }
 
     /** Argon2id PHC dizesi. */

@@ -48,6 +48,8 @@ for _name, _args in {
     "kaotik_slh_keypair": [_B, _B],
     "kaotik_slh_sign": [_P, _N, _P, _N, _P, _N, _B],
     "kaotik_slh_verify": [_P, _N, _P, _N, _P, _N, _P, _N],
+    "kaotik_batch_sign": [_P, _N, ctypes.POINTER(_P), ctypes.POINTER(_N), _N, _P, _N, _B, _B],
+    "kaotik_batch_verify": [_P, _N, _P, _N, _P, _N, _P, _N, _P, _N],
 }.items():
     _f = getattr(_lib, _name)
     _f.argtypes = _args
@@ -153,3 +155,22 @@ def slh_sign(secret_key: bytes, msg: bytes, ctx: bytes = b"") -> bytes:
 
 def slh_verify(public_key: bytes, msg: bytes, sig: bytes, ctx: bytes = b"") -> bool:
     return _lib.kaotik_slh_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx), sig, len(sig)) == 1
+
+
+def batch_sign(secret_key: bytes, msgs, ctx: bytes = b""):
+    """Mesajları tek hibrit imzayla imzalar: (ortak başlık, mesaj sırasıyla kanıtlar)."""
+    msgs = [bytes(m) for m in msgs]
+    n = len(msgs)
+    ptrs, lens = (_P * n)(*msgs), (_N * n)(*map(len, msgs))
+    header, blob = _call(_lib.kaotik_batch_sign, secret_key, len(secret_key), ptrs, lens, n, ctx, len(ctx), outs=2)
+    proofs, i = [], 0
+    while i < len(blob):
+        k = int.from_bytes(blob[i:i + 4], "big")
+        proofs.append(blob[i + 4:i + 4 + k])
+        i += 4 + k
+    return header, proofs
+
+
+def batch_verify(public_key: bytes, msg: bytes, header: bytes, proof: bytes, ctx: bytes = b"") -> bool:
+    return _lib.kaotik_batch_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx),
+                                    header, len(header), proof, len(proof)) == 1

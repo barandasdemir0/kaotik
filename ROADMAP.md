@@ -15,6 +15,9 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] ML-KEM ve ML-DSA'nın biçimsel olarak doğrulanmış **libcrux** uygulamasına taşınması;
       RustCrypto uygulamasıyla farklı uygulama karşılaştırması.
 - [x] SQLite ve PostgreSQL eklentileri, işletim sistemsiz çipler için `embedded/` (sanal Cortex-M4 ve RV32IMC'de sınanır), sanal Android / iPhone testleri.
+- [x] Toplu imza (`batchsig`): çok mesaja tek hibrit imza, mesaj başına SHA-512 Merkle kanıtı (64 baytlık düğüm,
+      güvenlik tek imzanınkiyle aynı); C arayüzü, yedi dil bağlaması ve çipte doğrulama.
+- [x] Dil bağlamaları: Python, C#, Java/Kotlin, Go, Swift, Ruby, PHP; her dil aynı ortak değerleri açar (CI `languages`).
 - [x] Güçlü Argon2id profili (2 GiB, `--strong-kdf`), kalıp farkındalıklı parola gücü ölçümü.
 - [x] Üç kaynaklı entropi (işletim sistemi + RDSEED/RDRAND + zamanlama titreşimi).
 - [x] Sabit zamanlı kaotik S-kutusu (SIMD: SSSE3/AVX2/NEON), sabit zamanlı Shamir.
@@ -52,6 +55,10 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 - [ ] `hqc-kem` ve `slh-dsa` kararlı sürüme geçince sürüm adaylarından yükseltme.
 - [ ] libcrux ML-DSA'nın üst düzey imza algoritması biçimsel olarak doğrulandığında yükseltme.
+- [ ] FIPS 206 (FN-DSA, Falcon) kesinleşince Ed25519 + Falcon-1024 imzası: aynı güvenlik seviyesinde (5)
+      imza ~1.344 bayt (bugün 4.691). Standart yayımlanmadan eklenmez: taslaktaki bayt biçimi değişebilir
+      ve eski dosyaların açılması kuralı o biçimi kalıcı kılar. Daha küçük adaylar (SQIsign, UOV, MAYO)
+      NIST'in değerlendirmesi bitene kadar eklenmez.
 
 ## Sürüm yayınlama
 

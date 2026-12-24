@@ -95,6 +95,9 @@ onlar yalnızca doğru parola ya da anahtarla açılarak doğrulanır.
 - **Anahtar yaşam döngüsü:** son kullanma (`--expires`), iptal sertifikası (`revoke`), alıcı değiştirme
   (`rekey`), ana anahtarla onaylı kartlar (`certify`, `seal --trust`).
 - **Gönderen imzası** şifrenin içinde (`--sign-with`, `--from`).
+- **Toplu imza** (kütüphane ve C arayüzü): çok sayıda mesaj tek hibrit imzayla imzalanır, mesaj başına
+  yalnızca SHA-512 Merkle kanıtı eklenir (1.024 mesajda 644, bir milyonda 1.284 bayt; tek imza 4.691 bayt).
+  Güvenlik tek imzanınkiyle aynıdır: [FORMAT.md §6c](FORMAT.md#6c-toplu-imza-bir-hibrit-imza-mesaj-başına-merkle-kanıtı).
 - **Klasör şifreleme:** dosya adları ve yapı da gizli.
 - **İnkâr edilebilir dosya** (iki parola, iki içerik), **Reed–Solomon onarım verisi** (`--repair 5`),
   **zaman kilidi** (`timelock-lock --duration 24h`).
@@ -164,7 +167,7 @@ wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş ak
 | Platform | Nasıl |
 |---|---|
 | Rust | `kaotik::{hybrid, stream, keystore, passhash, hashsig, ratchet, group}` |
-| C / C++ | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
+| C / C++ | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, toplu imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
 | Python, C#, Java/Kotlin, Go, Swift, Ruby, PHP | Her biri tek dosya ve yalnızca dilin kendi araçları: [`bindings/README.md`](bindings/README.md). Hepsi CI'de aynı ortak değerleri açar |
 | SQLite, PostgreSQL | Şifreli sütun ve parola özeti SQL içinden: [`bindings/sqlite`](bindings/sqlite/README.md), [`bindings/postgres`](bindings/postgres/README.md) |
 | Android, iOS | `cargo build --release --features ffi --lib --target aarch64-linux-android` / `aarch64-apple-ios` → C arayüzü; testler sanal telefonda çalışır |

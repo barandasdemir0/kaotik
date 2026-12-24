@@ -29,6 +29,8 @@ Check(K.VerifyPassword(pw, Encoding.UTF8.GetString(v["password_hash"])), "verify
 Check(!K.VerifyPassword(pw + "x", Encoding.UTF8.GetString(v["password_hash"])), "verify_password refuses");
 Check(K.DecryptWithPassword(v["password_file"], pw).SequenceEqual(msg), "decrypt_with_password");
 Refused(() => K.Open(v["key"], v["sealed"], "x"u8), "open with another aad");
+Check(K.BatchVerify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad), "batch_verify");
+Check(!K.BatchVerify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad), "batch_verify refuses another message");
 
 var key = K.GenerateKey();
 Check(key.Length == 32 && !key.SequenceEqual(K.GenerateKey()), "generate_key");
@@ -38,6 +40,12 @@ var (ks, kp) = K.KemKeypair();
 Check(K.OpenFrom(ks, K.SealTo(kp, msg, aad), aad).SequenceEqual(msg), "seal_to");
 var (ss, sp) = K.SignKeypair();
 Check(K.Verify(sp, msg, K.Sign(ss, msg, aad), aad), "sign");
+byte[][] batch = [msg, [], "a\0b"u8.ToArray(), aad];
+var (bh, bp) = K.BatchSign(ss, batch, aad);
+Check(bh.Length == 4792 && bp.Length == 4, "batch_sign sizes");
+for (int i = 0; i < batch.Length; i++) Check(K.BatchVerify(sp, batch[i], bh, bp[i], aad), $"batch {i}");
+Check(!K.BatchVerify(sp, batch[0], bh, bp[1], aad), "batch proof of another message");
+Refused(() => K.BatchSign(ss, Array.Empty<byte[]>()), "empty batch");
 var h = K.HashPassword("çok gizli");
 Check(K.VerifyPassword("çok gizli", h) && !K.VerifyPassword("cok gizli", h), "hash_password");
 Check(K.DecryptWithPassword(K.EncryptWithPassword(msg, pw), pw).SequenceEqual(msg), "encrypt_with_password");

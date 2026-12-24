@@ -246,6 +246,52 @@ pub unsafe extern "C" fn kaotik_verify(
     })
 }
 
+// --- Toplu imza (bir hibrit imza, mesaj başına Merkle kanıtı) --------------------
+
+/// `count` mesajı tek imzayla imzalar. `header_out`: ortak başlık. `proofs_out`: mesajların sırasıyla
+/// kanıtları, her biri 4 baytlık büyük sonlu uzunluk ve kanıtın kendisi.
+#[no_mangle]
+pub unsafe extern "C" fn kaotik_batch_sign(
+    secret_key: *const u8, secret_len: usize,
+    msgs: *const *const u8, msg_lens: *const usize, count: usize,
+    ctx: *const u8, ctx_len: usize,
+    header_out: *mut KaotikBuf, proofs_out: *mut KaotikBuf,
+) -> i32 {
+    produce([header_out, proofs_out], || {
+        let ctx = sign_ctx(ctx, ctx_len)?;
+        let sk = crypto(HybridSigningKey::from_bytes(input(secret_key, secret_len)?))?;
+        if count == 0 || count > crate::batchsig::MAX_BATCH || msgs.is_null() || msg_lens.is_null() {
+            return Err(KAOTIK_ERR_ARG);
+        }
+        let (ptrs, lens) = (slice::from_raw_parts(msgs, count), slice::from_raw_parts(msg_lens, count));
+        let list = ptrs.iter().zip(lens).map(|(&p, &l)| input(p, l)).collect::<Result<Vec<_>, _>>()?;
+        let batch = crypto(crate::batchsig::sign(&sk, &list, ctx))?;
+        let mut proofs = Vec::new();
+        for i in 0..count {
+            let p = crypto(batch.proof(i))?;
+            proofs.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            proofs.extend_from_slice(&p);
+        }
+        Ok([batch.header().to_vec(), proofs])
+    })
+}
+
+/// 1 = mesaj bu başlığın toplu işinde, bu kanıtla imzalanmış; 0 = değil.
+#[no_mangle]
+pub unsafe extern "C" fn kaotik_batch_verify(
+    public_key: *const u8, public_len: usize,
+    msg: *const u8, msg_len: usize,
+    ctx: *const u8, ctx_len: usize,
+    header: *const u8, header_len: usize,
+    proof: *const u8, proof_len: usize,
+) -> i32 {
+    verdict(|| {
+        let vk = crypto(HybridVerifyingKey::from_bytes(input(public_key, public_len)?))?;
+        let (m, c) = (input(msg, msg_len)?, input(ctx, ctx_len)?);
+        Ok(crate::batchsig::verify(&vk, m, c, input(header, header_len)?, input(proof, proof_len)?))
+    })
+}
+
 // --- SLH-DSA (yalnızca hash tabanlı imza) ---------------------------------------
 
 #[no_mangle]

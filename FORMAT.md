@@ -20,7 +20,8 @@ belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve
 4. [İnkâr edilebilir dosya](#4-inkâr-edilebilir-dosya)
 5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4), [seal v5 (üç aile)](#5b-anahtarlı-dosya-seal-v5-üç-matematik-ailesi)
    ve [seal v6/v7 (dosya anahtarına bağlı)](#5c-anahtarlı-dosya-seal-v6--v7-dosya-anahtarına-bağlı)
-6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm)
+6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm),
+   [toplu imza](#6c-toplu-imza-bir-hibrit-imza-mesaj-başına-merkle-kanıtı)
 7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
 8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
 9. [Zaman kilidi (.ktl)](#9-zaman-kilidi-ktl)
@@ -364,6 +365,34 @@ son_kullanma)[..4]` (Shamir, GF(2⁸), `src/shamir.rs`).
   (+ PIN'de `PolicyPassword`). `gövde = XChaCha20-Poly1305(derive(T || a, "kaotik-tpm-file-key-v1", ""),
   AAD = gövdeden önceki tüm baytlar, gizli anahtar dosyası)` (`hybrid::seal` biçimi).
 
+## 6c. Toplu imza (bir hibrit imza, mesaj başına Merkle kanıtı)
+
+`src/batchsig.rs`. `n` mesaj (1 ≤ n ≤ 2^20) tek hibrit imzayla (Ed25519 + ML-DSA-87) imzalanır.
+Tamsayılar büyük sonludur, `H` = SHA-512 (64 bayt), `tuz` toplu iş başına 32 rastgele bayttır.
+
+```
+yaprak(i)        = H(0x00 || "kaotik-batch-v1" || tuz || u32 i || mesaj_i)
+düğüm(k, j, a, b) = H(0x01 || "kaotik-batch-v1" || tuz || u8 k || u32 j || a || b)
+```
+
+Katman 0 yapraklardır. Katman `k`'nin `j`. düğümü, katman `k − 1`'in `2j` ve `2j + 1`. düğümlerinin
+`düğüm(k, j, …)`'sidir; katmanın sonunda tek kalan düğüm özetlenmeden aynen bir üst katmana geçer.
+Tek düğüm kalınca o köktür (`n = 1`'de kök yapraktır).
+
+```
+kök_iletisi = 1 || u32 n || tuz || kök                                  (101 bayt)
+başlık      = kök_iletisi || imza                                        (4792 bayt)
+imza        = hibrit imza(ROOT_SUITE || u8 |bağlam| || bağlam || kök_iletisi), ML-DSA bağlamı = bağlam
+ROOT_SUITE  = "KAOTIK-BATCH-v1/Ed25519+MLDSA87/SHA512-Merkle"
+kanıt       = u32 i || kardeş düğümler, yapraktan köke (her katmanda kardeşi olan düğümler için 64 bayt)
+```
+
+Hibrit imza sıradan imzanın aynısıdır (`hybrid::SUITE` yerine `ROOT_SUITE`): iki suite 7. baytta
+ayrılır, sıradan imza başlık yerine, başlık sıradan imza yerine geçemez. Doğrulayan; başlığın
+uzunluğunu, sürümünü (1), `1 ≤ n ≤ 2^20`'yi ve imzayı denetler; kanıttan kökü kurar (`i < n`, kanıtın
+uzunluğu `n` ve `i`'den kesin olarak belli) ve başlıktaki kökle karşılaştırır. C arayüzünde
+(`kaotik_batch_sign`) kanıtlar sırayla, her biri `u32 uzunluk || kanıt` olarak tek tamponda döner.
+
 ## 7. Klasör arşivi (KDIR v2)
 
 Klasör şifrelenirken düz metin bu arşivdir; çerçevede `META = "kaotik-dir-v1"` bulunur.
@@ -411,6 +440,7 @@ akış    = §5'teki akış; AAD sonu "kaotik seal v4" yerine "kaotik timelock v
 | Ne | Nerede |
 |---|---|
 | §1–§3'ün kendisi: v12 dosyası yalnızca bu belgedeki adımlarla (kütüphanenin çözücüsü olmadan) açılır | `tests/format_spec.rs` |
+| §6c: toplu imza örneği (`msg.batch`) belgedeki adımlarla doğrulanır | `tests/format_spec.rs` → `batch_signature_verifies_by_spec` |
 | Her biçimden bilinen dosyalar (parola `kX9#vL2qT!m8Rz4$wP7n`, test anahtarları) | `tests/fixtures/`, açıklama `tests/fixtures/README.md`; `scripts/compat_check.sh` hepsini açar |
 | Elligator 2 eşlemesi: RFC 9380 Ek J.4 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |
 | ML-KEM sıkıştırması (FIPS 203), tüm girdiler | `src/stealth.rs` → `compression_matches_fips203_exhaustively` |

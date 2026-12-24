@@ -26,6 +26,7 @@ Ulaşılabilecek en iyi hedef şudur:
 | `hybrid` | Anahtar anlaşması, `seal_to` | X25519 **+** ML-KEM-1024 (FIPS 203), X-Wing tarzı birleştirici | Eğri **ve** kafes |
 | CLI `seal` v5/v7 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (NIST seçimi, FIPS 207 olarak planlanıyor) | Eğri, kafes **ve** kod |
 | `hybrid` | İmza | Ed25519 **+** ML-DSA-87 (FIPS 204); ikisi de doğrulanmalı | Eğri **ve** kafes |
+| `batchsig` | Toplu imza: çok mesaja tek imza | Hibrit imza (ayrı suite) + SHA-512 Merkle ağacı, 64 baytlık düğüm, toplu iş tuzu ve konum etiketi | Hibrit imza **ve** SHA-512 çakışma direnci (2^256; kötü niyetli imzacı da iki mesajı aynı yaprağa düşüremez) |
 | `hashsig` | Kök kimlik imzası | SLH-DSA-SHAKE-256s (FIPS 205) | Yalnızca hash (en muhafazakâr) |
 | `ratchet` | Birebir sohbet | KEM tabanlı Double Ratchet + **başlık şifreleme** + imzalı ön anahtar + karşılıklı kimlik doğrulama | İleri gizlilik + ele geçirme sonrası iyileşme |
 | `group` | Grup sohbeti | Sender Keys + hibrit imza (her mesaj imzalı), dağıtım birebir ratchet üzerinden | İleri gizlilik; çıkışta yeniden anahtarlama |
@@ -38,9 +39,9 @@ Ulaşılabilecek en iyi hedef şudur:
 
 | Platform | Nasıl |
 |----------|-------|
-| Rust | `kaotik::{hybrid, ratchet, group, stream, keystore, passhash, hashsig}` |
-| C / C++ / Go (cgo) / Swift / Kotlin-Java (JNI) / C# (P/Invoke) | `cargo build --release --features ffi` → `libkaotik.{so,dylib,a}` / `kaotik.dll` + `include/kaotik.h` |
-| Python | `bindings/python/kaotik.py` (ctypes, bağımlılık yok) |
+| Rust | `kaotik::{hybrid, batchsig, ratchet, group, stream, keystore, passhash, hashsig}` |
+| C / C++ | `cargo build --release --features ffi` → `libkaotik.{so,dylib,a}` / `kaotik.dll` + `include/kaotik.h` |
+| Python, C#, Java/Kotlin, Go, Swift, Ruby, PHP | `bindings/` (her biri tek dosya, dilin kendi araçları; bkz. `bindings/README.md`) |
 | Web / Node / Deno | `cargo build --target wasm32-unknown-unknown --features wasm --lib` + `wasm-bindgen` (bkz. `bindings/js/README.md`) |
 
 ### Çekirdek ve çevre

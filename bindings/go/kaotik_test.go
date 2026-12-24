@@ -64,6 +64,10 @@ func TestInterop(t *testing.T) {
 	if !bytes.Equal(ok(DecryptWithPassword(v["password_file"], pw)), msg) {
 		t.Error("decrypt_with_password")
 	}
+	if !BatchVerify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad) ||
+		BatchVerify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad) {
+		t.Error("batch_verify")
+	}
 	if _, err := Open(v["key"], v["sealed"], nil); !errors.Is(err, Error(2)) {
 		t.Errorf("open without the aad: %v", err)
 	}
@@ -92,6 +96,22 @@ func TestRoundTrips(t *testing.T) {
 	ss, sp, err := SignKeypair()
 	if err != nil || !Verify(sp, msg, ok(Sign(ss, msg, aad)), aad) {
 		t.Error("sign", err)
+	}
+	batch := [][]byte{msg, nil, []byte("a\x00b"), aad}
+	bh, bp, err := BatchSign(ss, batch, aad)
+	if err != nil || len(bh) != 4792 || len(bp) != len(batch) {
+		t.Fatal("batch_sign", err)
+	}
+	for i, m := range batch {
+		if !BatchVerify(sp, m, bh, bp[i], aad) {
+			t.Error("batch", i)
+		}
+	}
+	if BatchVerify(sp, batch[0], bh, bp[1], aad) {
+		t.Error("batch proof of another message")
+	}
+	if _, _, err := BatchSign(ss, nil, aad); !errors.Is(err, Error(1)) {
+		t.Errorf("empty batch: %v", err)
 	}
 	h := must[string](t)(HashPassword("çok gizli"))
 	if !VerifyPassword("çok gizli", h) || VerifyPassword("cok gizli", h) {

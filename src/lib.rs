@@ -11,6 +11,7 @@
 // derleyici denetler (`cargo build --lib --no-default-features` yalnızca çekirdeği derler; CI'da).
 // ---------------------------------------------------------------------------
 mod cascade;
+pub mod batchsig;
 pub mod chaotic;
 pub mod crypto;
 pub mod entropy;

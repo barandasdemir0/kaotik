@@ -9,11 +9,13 @@ package kaotik
 #cgo linux LDFLAGS: ${SRCDIR}/../../target/release/libkaotik.a -lm -ldl -lpthread -Wl,-z,noexecstack
 #cgo darwin LDFLAGS: ${SRCDIR}/../../target/release/libkaotik.a -framework Security -framework CoreFoundation
 #cgo windows LDFLAGS: ${SRCDIR}/../../target/release/libkaotik.a -lws2_32 -luserenv -lntdll -lbcrypt
+#include <stdlib.h>
 #include "kaotik.h"
 */
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
 	"unsafe"
 )
@@ -172,6 +174,50 @@ func SlhVerify(public, msg, sig, ctx []byte) bool {
 	pc, lc := ptr(ctx)
 	ps, ls := ptr(sig)
 	return C.kaotik_slh_verify(pk, lk, pm, lm, pc, lc, ps, ls) == 1
+}
+
+// BatchSign, mesajları tek hibrit imzayla imzalar: ortak başlık ve mesajların sırasıyla kanıtları.
+func BatchSign(secret []byte, msgs [][]byte, ctx []byte) (header []byte, proofs [][]byte, err error) {
+	n := len(msgs)
+	if n > 1<<20 {
+		return nil, nil, Error(1)
+	}
+	// Göstericiler C belleğinde: Go göstericisi içeren Go belleği C'ye verilemez (cgo kuralı).
+	ptrs := (*[1 << 20]*C.uint8_t)(C.calloc(C.size_t(max(n, 1)), C.size_t(unsafe.Sizeof(uintptr(0)))))
+	lens := (*[1 << 20]C.size_t)(C.calloc(C.size_t(max(n, 1)), C.size_t(unsafe.Sizeof(C.size_t(0)))))
+	defer C.free(unsafe.Pointer(ptrs))
+	defer C.free(unsafe.Pointer(lens))
+	for i, m := range msgs {
+		if len(m) > 0 {
+			ptrs[i] = (*C.uint8_t)(C.CBytes(m))
+			defer C.free(unsafe.Pointer(ptrs[i]))
+		}
+		lens[i] = C.size_t(len(m))
+	}
+	var h, p C.KaotikBuf
+	pk, lk := ptr(secret)
+	pc, lc := ptr(ctx)
+	r, err := result(C.kaotik_batch_sign(pk, lk, &ptrs[0], &lens[0], C.size_t(n), pc, lc, &h, &p), &h, &p)
+	if err != nil {
+		return nil, nil, err
+	}
+	blob := r[1]
+	for len(blob) >= 4 {
+		k := int(binary.BigEndian.Uint32(blob))
+		proofs = append(proofs, blob[4:4+k])
+		blob = blob[4+k:]
+	}
+	return r[0], proofs, nil
+}
+
+// BatchVerify, mesajın bu başlığın toplu işinde, bu kanıtla imzalandığını denetler.
+func BatchVerify(public, msg, header, proof, ctx []byte) bool {
+	pk, lk := ptr(public)
+	pm, lm := ptr(msg)
+	pc, lc := ptr(ctx)
+	ph, lh := ptr(header)
+	pp, lp := ptr(proof)
+	return C.kaotik_batch_verify(pk, lk, pm, lm, pc, lc, ph, lh, pp, lp) == 1
 }
 
 // HashPassword, Argon2id PHC dizesi üretir.

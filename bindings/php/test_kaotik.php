@@ -24,6 +24,8 @@ check(Kaotik::slhVerify($v["slh_public"], $msg, $v["slh_signature"], $aad), "slh
 check(Kaotik::verifyPassword($pw, $hash) && !Kaotik::verifyPassword($pw . "x", $hash), "verifyPassword");
 check(Kaotik::decryptWithPassword($v["password_file"], $pw) === $msg, "decryptWithPassword");
 refused(fn() => Kaotik::open($v["key"], $v["sealed"]), "open without the aad");
+check(Kaotik::batchVerify($v["batch_public"], $v["batch_message"], $v["batch_header"], $v["batch_proof"], $aad), "batchVerify");
+check(!Kaotik::batchVerify($v["batch_public"], $msg, $v["batch_header"], $v["batch_proof"], $aad), "batchVerify refuses");
 
 $key = Kaotik::generateKey();
 check(strlen($key) === 32 && $key !== Kaotik::generateKey(), "generateKey");
@@ -35,6 +37,12 @@ refused(fn() => Kaotik::seal("short", $msg), "short key");
 check(Kaotik::openFrom($ks, Kaotik::sealTo($kp, $msg, $aad), $aad) === $msg, "sealTo");
 [$ss, $sp] = Kaotik::signKeypair();
 check(Kaotik::verify($sp, $msg, Kaotik::sign($ss, $msg, $aad), $aad), "sign");
+$batch = [$msg, "", "a\0b", $aad];
+[$bh, $bp] = Kaotik::batchSign($ss, $batch, $aad);
+check(strlen($bh) === 4792 && count($bp) === 4, "batchSign sizes");
+foreach ($batch as $i => $m) { check(Kaotik::batchVerify($sp, $m, $bh, $bp[$i], $aad), "batch $i"); }
+check(!Kaotik::batchVerify($sp, $batch[0], $bh, $bp[1], $aad), "batch proof of another message");
+refused(fn() => Kaotik::batchSign($ss, [], $aad), "empty batch");
 $h = Kaotik::hashPassword("çok gizli");
 check(Kaotik::verifyPassword("çok gizli", $h) && !Kaotik::verifyPassword("cok gizli", $h), "hashPassword");
 check(Kaotik::decryptWithPassword(Kaotik::encryptWithPassword($msg, $pw), $pw) === $msg, "encryptWithPassword");

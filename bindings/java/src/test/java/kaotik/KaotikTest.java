@@ -46,6 +46,8 @@ public final class KaotikTest {
         check(Kaotik.verifyPassword(pw, hash) && !Kaotik.verifyPassword(pw + "x", hash), "verifyPassword");
         check(Arrays.equals(Kaotik.decryptWithPassword(v.get("password_file"), pw), msg), "decryptWithPassword");
         refused(() -> Kaotik.open(v.get("key"), v.get("sealed")), "open without the aad");
+        check(Kaotik.batchVerify(v.get("batch_public"), v.get("batch_message"), v.get("batch_header"), v.get("batch_proof"), aad), "batchVerify");
+        check(!Kaotik.batchVerify(v.get("batch_public"), msg, v.get("batch_header"), v.get("batch_proof"), aad), "batchVerify refuses");
 
         byte[] key = Kaotik.generateKey();
         check(key.length == 32 && !Arrays.equals(key, Kaotik.generateKey()), "generateKey");
@@ -56,6 +58,14 @@ public final class KaotikTest {
         check(Arrays.equals(Kaotik.openFrom(kem.secret(), Kaotik.sealTo(kem.publicKey(), msg, aad), aad), msg), "sealTo");
         Kaotik.KeyPair sig = Kaotik.signKeypair();
         check(Kaotik.verify(sig.publicKey(), msg, Kaotik.sign(sig.secret(), msg, aad), aad), "sign");
+        byte[][] batch = {msg, new byte[0], "a\0b".getBytes(StandardCharsets.UTF_8), aad};
+        Kaotik.Batch b = Kaotik.batchSign(sig.secret(), batch, aad);
+        check(b.header().length == 4792 && b.proofs().length == 4, "batchSign sizes");
+        for (int i = 0; i < batch.length; i++) {
+            check(Kaotik.batchVerify(sig.publicKey(), batch[i], b.header(), b.proofs()[i], aad), "batch " + i);
+        }
+        check(!Kaotik.batchVerify(sig.publicKey(), batch[0], b.header(), b.proofs()[1], aad), "batch proof of another message");
+        refused(() -> Kaotik.batchSign(sig.secret(), new byte[0][], aad), "empty batch");
         String h = Kaotik.hashPassword("çok gizli");
         check(Kaotik.verifyPassword("çok gizli", h) && !Kaotik.verifyPassword("cok gizli", h), "hashPassword");
         check(Arrays.equals(Kaotik.decryptWithPassword(Kaotik.encryptWithPassword(msg, pw), pw), msg), "encryptWithPassword");

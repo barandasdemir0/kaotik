@@ -36,6 +36,10 @@ final class Kaotik
         int32_t kaotik_slh_keypair(KaotikBuf *secret_out, KaotikBuf *public_out);
         int32_t kaotik_slh_sign(const char *k, size_t kl, const char *m, size_t ml, const char *c, size_t cl, KaotikBuf *out);
         int32_t kaotik_slh_verify(const char *k, size_t kl, const char *m, size_t ml, const char *c, size_t cl, const char *s, size_t sl);
+        int32_t kaotik_batch_sign(const char *k, size_t kl, const uint8_t *const *msgs, const size_t *lens, size_t count,
+                                  const char *c, size_t cl, KaotikBuf *header_out, KaotikBuf *proofs_out);
+        int32_t kaotik_batch_verify(const char *k, size_t kl, const char *m, size_t ml, const char *c, size_t cl,
+                                    const char *h, size_t hl, const char *p, size_t pl);
         int32_t kaotik_hash_password(const char *p, size_t pl, KaotikBuf *out);
         int32_t kaotik_verify_password(const char *p, size_t pl, const char *h, size_t hl);
         int32_t kaotik_encrypt_aes(const char *d, size_t dl, const char *p, size_t pl, KaotikBuf *out);
@@ -111,6 +115,52 @@ final class Kaotik
     public static function slhSign(string $secretKey, string $msg, string $ctx = ""): string { return self::call("kaotik_slh_sign", 1, $secretKey, $msg, $ctx)[0]; }
 
     public static function slhVerify(string $publicKey, string $msg, string $sig, string $ctx = ""): bool { return self::call("kaotik_slh_verify", 0, $publicKey, $msg, $ctx, $sig) === 1; }
+
+    /**
+     * Toplu imza: mesajlar tek hibrit imzayla imzalanır.
+     * @return array{0: string, 1: list<string>} [ortak başlık, mesajların sırasıyla kanıtları]
+     */
+    public static function batchSign(string $secretKey, array $msgs, string $ctx = ""): array
+    {
+        $f = self::ffi();
+        $n = count($msgs);
+        $all = implode("", $msgs);
+        $buf = $f->new("uint8_t[" . max(strlen($all), 1) . "]");
+        FFI::memcpy($buf, $all, strlen($all));
+        $ptrs = $f->new("uint8_t *[" . max($n, 1) . "]");
+        $lens = $f->new("size_t[" . max($n, 1) . "]");
+        $at = 0;
+        foreach (array_values($msgs) as $i => $m) {
+            $ptrs[$i] = $m === "" ? null : $f->cast("uint8_t *", FFI::addr($buf[$at]));
+            $lens[$i] = strlen($m);
+            $at += strlen($m);
+        }
+        $h = $f->new("KaotikBuf");
+        $p = $f->new("KaotikBuf");
+        $rc = $f->kaotik_batch_sign($secretKey, strlen($secretKey), $f->cast("const uint8_t *const *", $ptrs), $lens, $n,
+            $ctx, strlen($ctx), FFI::addr($h), FFI::addr($p));
+        try {
+            if ($rc !== 0) {
+                throw new KaotikException($rc);
+            }
+            $header = FFI::string($h->ptr, $h->len);
+            $blob = $p->len === 0 ? "" : FFI::string($p->ptr, $p->len);
+        } finally {
+            $f->kaotik_buf_free(FFI::addr($h));
+            $f->kaotik_buf_free(FFI::addr($p));
+        }
+        $proofs = [];
+        for ($i = 0; $i < strlen($blob); $i += 4 + $k) {
+            $k = unpack("N", $blob, $i)[1];
+            $proofs[] = substr($blob, $i + 4, $k);
+        }
+        return [$header, $proofs];
+    }
+
+    public static function batchVerify(string $publicKey, string $msg, string $header, string $proof, string $ctx = ""): bool
+    {
+        return self::call("kaotik_batch_verify", 0, $publicKey, $msg, $ctx, $header, $proof) === 1;
+    }
 
     /** Argon2id PHC dizesi. */
     public static function hashPassword(string $password): string { return self::call("kaotik_hash_password", 1, $password)[0]; }

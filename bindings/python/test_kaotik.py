@@ -16,6 +16,19 @@ assert kaotik.verify(spk, b"m", s, b"ctx") and not kaotik.verify(spk, b"x", s, b
 hsk, hpk = kaotik.slh_keypair()
 s = kaotik.slh_sign(hsk, b"m", b"ctx")
 assert kaotik.slh_verify(hpk, b"m", s, b"ctx") and not kaotik.slh_verify(hpk, b"m", s, b"xtc")
+msgs = [b"tx %d" % i for i in range(5)] + [b"", b"a\0b"]
+header, proofs = kaotik.batch_sign(ssk, msgs, b"blok")
+assert len(header) == 4792 and len(proofs) == len(msgs)
+assert all(kaotik.batch_verify(spk, m, header, p, b"blok") for m, p in zip(msgs, proofs))
+assert not kaotik.batch_verify(spk, msgs[1], header, proofs[0], b"blok")
+assert not kaotik.batch_verify(spk, msgs[0], header, proofs[0], b"blox")
+assert not kaotik.batch_verify(spk, msgs[0], header, proofs[0])
+assert not kaotik.batch_verify(spk, msgs[0], header[:-1], proofs[0], b"blok")
+try:
+    kaotik.batch_sign(ssk, [], b"blok")
+    raise SystemExit("empty batch accepted")
+except kaotik.KaotikError:
+    pass
 h = kaotik.hash_password("parola")
 assert kaotik.verify_password("parola", h) and not kaotik.verify_password("yanlis", h)
 pw = "kX9#vL2qT!m8Rz4$wP7n"
@@ -31,4 +44,5 @@ assert kaotik.verify(v["sign_public"], msg, v["signature"], aad)
 assert kaotik.slh_verify(v["slh_public"], msg, v["slh_signature"], aad)
 assert kaotik.verify_password(v["password"].decode(), v["password_hash"].decode())
 assert kaotik.decrypt_with_password(v["password_file"], v["password"].decode()) == msg
+assert kaotik.batch_verify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad)
 print("python binding OK")

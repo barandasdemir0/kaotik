@@ -574,21 +574,27 @@ impl HybridSigningKey {
 
     /// `ctx` (≤255 bayt) imzayı bir amaca bağlar (ör. b"chat-msg"); doğrulamada aynısı verilmeli.
     pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
+        self.sign_suite(SUITE, msg, ctx)
+    }
+
+    /// `suite` imzalanan baytların başına gelir ve imzanın türünü ayırır: sıradan imza ile toplu imza
+    /// kökü (`batchsig`) birbirinin yerine geçemez. Suite'ler birbirinin öneki değildir.
+    pub(crate) fn sign_suite(&self, suite: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
         if ctx.len() > 255 {
             return Err(Error::Format("Context too long".into()));
         }
-        let out = clean_depth::<DEEP_STACK, _>(|| self.sign_bound(msg, ctx))?;
+        let out = clean_depth::<DEEP_STACK, _>(|| self.sign_bound(suite, msg, ctx))?;
         // Hata enjeksiyonu (glitch / Rowhammer) ile bozulmuş belirlenimci Ed25519 imzası anahtarı
         // sızdırabilir: dışarı vermeden önce doğrula.
         let vk = self.verifying_key();
-        if !clean_depth::<DEEP_STACK, _>(|| vk.verify(msg, ctx, &out)) {
+        if !clean_depth::<DEEP_STACK, _>(|| vk.verify_suite(suite, msg, ctx, &out)) {
             return Err(Error::Crypto("Signature self-check failed (possible hardware fault)".into()));
         }
         Ok(out)
     }
 
-    fn sign_bound(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
-        let bound = bind_message(msg, ctx);
+    fn sign_bound(&self, suite: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
+        let bound = bind_message(suite, msg, ctx);
         let ed_sig = ed25519_dalek::Signer::sign(&ed25519_dalek::SigningKey::from_bytes(&self.ed), &bound).to_bytes();
         let rnd = random_array::<32>()?;
         // FIPS 204 saf ML-DSA.Sign (bağlamlı, hedged): M' = 0 || |ctx| || ctx || bound.
@@ -617,10 +623,14 @@ impl HybridVerifyingKey {
 
     /// İmza **yalnızca** Ed25519 ve ML-DSA-87 imzalarının ikisi de geçerliyse kabul edilir.
     pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        self.verify_suite(SUITE, msg, ctx, sig)
+    }
+
+    pub(crate) fn verify_suite(&self, suite: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
         if sig.len() != SIGNATURE_LEN || ctx.len() > 255 {
             return false;
         }
-        let bound = bind_message(msg, ctx);
+        let bound = bind_message(suite, msg, ctx);
         let ed_ok = (|| {
             let vk = ed25519_dalek::VerifyingKey::from_bytes(&self.ed).ok()?;
             let s = ed25519_dalek::Signature::from_slice(&sig[..64]).ok()?;
@@ -638,8 +648,8 @@ impl HybridVerifyingKey {
 }
 
 /// İmzalanan mesajı suite ve bağlamla bağlar; iki imza da aynı bayt dizisini kapsar.
-fn bind_message(msg: &[u8], ctx: &[u8]) -> Vec<u8> {
-    [SUITE, &[ctx.len() as u8], ctx, msg].concat()
+fn bind_message(suite: &[u8], msg: &[u8], ctx: &[u8]) -> Vec<u8> {
+    [suite, &[ctx.len() as u8], ctx, msg].concat()
 }
 
 #[cfg(test)]
