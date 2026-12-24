@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 
 const SEC_MAGIC: &[u8; 4] = b"KSGS";
 const PUB_MAGIC: &[u8; 4] = b"KSGP";
+/// Kart sertifikası (`cert`, çevre modülü) iletisinin öneki; dosya imzası bununla başlayan içeriği reddeder.
+pub(crate) const CERT_DOMAIN: &[u8] = b"kaotik-card-cert-v1";
 const SIG_MAGIC: &[u8; 4] = b"KSIG";
 const VERSION: u8 = 1;
 const CTX: &[u8] = b"kaotik file signature v1";
@@ -94,15 +96,26 @@ impl SigningKey {
         Ok(Self { hybrid: HybridSigningKey::from_bytes(h)?, slh: SlhSigningKey::from_bytes(s)? })
     }
 
-    /// Akışın imzası.
-    pub fn sign<R: Read>(&self, r: R) -> Result<Vec<u8>> {
+    /// Dosya (akış) imzası. Kart sertifikası iletisiyle başlayan içerik reddedilir: sertifika v1 aynı
+    /// özeti kullanır, böyle bir "belgeyi" imzalamak saldırganın kartını onaylamak olurdu.
+    pub fn sign<R: Read>(&self, mut r: R) -> Result<Vec<u8>> {
+        let mut head = Vec::new();
+        r.by_ref().take(CERT_DOMAIN.len() as u64).read_to_end(&mut head)?;
+        if head == CERT_DOMAIN {
+            return Err(Error::Format("Refusing to sign: this content is a card certificate request; use `certify`".into()));
+        }
+        self.sign_any((&head[..]).chain(r))
+    }
+
+    /// [`Self::sign`], içerik denetimi olmadan (yalnızca `cert::certify` için).
+    pub(crate) fn sign_any<R: Read>(&self, r: R) -> Result<Vec<u8>> {
         self.sign_digest(&digest(r)?)
     }
 
     /// Önceden hesaplanmış (alan ayırıcılı) 64 baytlık özetin imzası.
     ///
     /// **Hata enjeksiyonuna karşı** (voltaj/saat oynatma, Rowhammer, lazer): belirlenimci imzalarda
-    /// (Ed25519, ML-DSA) hesap sırasında tek bir bit hatası, hatalı imzanın yayımlanmasıyla gizli
+    /// (Ed25519; ML-DSA burada rastgeleleştirilmiştir ama aynı denetimden geçer) hesap sırasında tek bir bit hatası, hatalı imzanın yayımlanmasıyla gizli
     /// anahtarı sızdırabilir. Bu yüzden imza dışarı verilmeden önce kendi açık anahtarımızla
     /// doğrulanır; tutmazsa imza atılır ve hata döner.
     pub(crate) fn sign_digest(&self, d: &[u8; 64]) -> Result<Vec<u8>> {
@@ -134,7 +147,19 @@ impl VerifyingKey {
     }
 
     /// Üç imzanın üçü de geçerliyse `Ok`.
-    pub fn verify<R: Read>(&self, r: R, sig: &[u8]) -> Result<()> {
+    /// Kart sertifikası iletisiyle başlayan içerik dosya imzası olarak kabul edilmez: sertifikadaki imza
+    /// ayıklanıp "ana anahtarın imzaladığı belge" diye gösterilemesin (bkz. [`SigningKey::sign`]).
+    pub fn verify<R: Read>(&self, mut r: R, sig: &[u8]) -> Result<()> {
+        let mut head = Vec::new();
+        r.by_ref().take(CERT_DOMAIN.len() as u64).read_to_end(&mut head)?;
+        if head == CERT_DOMAIN {
+            return Err(Error::Crypto("This is a card certificate message, not a signed file".into()));
+        }
+        self.verify_any((&head[..]).chain(r), sig)
+    }
+
+    /// [`Self::verify`], içerik denetimi olmadan (yalnızca `cert` için).
+    pub(crate) fn verify_any<R: Read>(&self, r: R, sig: &[u8]) -> Result<()> {
         self.verify_digest(&digest(r)?, sig)
     }
 

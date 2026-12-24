@@ -32,10 +32,12 @@ if ($Check) {
     $refPath = Join-Path $ProjectRoot "vendor_hashes.txt"
     if (-not (Test-Path $refPath)) {
         Write-Warning "vendor_hashes.txt yok. Once hash'leri olusturun: .\scripts\vendor_hashes.ps1"
-        exit 0
+        Remove-Item $OutPath
+        exit 1
     }
     $ref = Get-Content $refPath -Encoding utf8
     $diff = Compare-Object $ref $hashes
+    if (-not $diff) { Remove-Item $OutPath }
     if ($diff) {
         Write-Host "UYARI: vendor/ icerigi degismis!" -ForegroundColor Red
         $diff

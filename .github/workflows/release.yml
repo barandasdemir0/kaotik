@@ -8,7 +8,7 @@ name: Release
 #      GitHub tarafından imzalanır: "bu ikili bu depodaki bu commit'ten, bu iş akışıyla derlendi".
 #   İmzasız sürüm yayımlanmaz.
 #
-# Bir kez kurulum (bkz. KULLANIM_KILAVUZU.md "Sürüm imzalama"):
+# Bir kez kurulum (bkz. KULLANIM_KILAVUZU.md "9. İmzalama ve sürüm yayınlama"):
 #   kaotik sign-keygen -o release --protect
 #   keys/release.sigpub dosyasını depoya ekleyin;
 #   gizli anahtarı base64 olarak KAOTIK_RELEASE_SIGNING_KEY, parolasını KAOTIK_RELEASE_KEY_PASSWORD
@@ -76,6 +76,10 @@ jobs:
         if: ${{ !matrix.cross }}
         shell: bash
         run: dist/kaotik-*${{ matrix.exe }} selftest
+      - name: Old files still open (byte compatibility)
+        if: ${{ runner.os != 'Windows' && !matrix.cross }}
+        shell: bash
+        run: scripts/compat_check.sh "dist/kaotik-${REL}-${{ matrix.name }}"
       - uses: actions/upload-artifact@v6
         with:
           name: kaotik-${{ matrix.name }}

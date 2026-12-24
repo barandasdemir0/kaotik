@@ -2,6 +2,9 @@
 name = "kaotik"
 version = "0.1.0"
 edition = "2021"
+# En düşük Rust sürümü: bağımlılıklardan hqc-kem 1.89 ister (CI `msrv` işi sınar).
+rust-version = "1.89"
+repository = "https://github.com/barandasdemir0/kaotik"
 description = "Post-quantum file encryption library and CLI: X25519 + ML-KEM-1024 + HQC-256, Ed25519 + ML-DSA-87 + SLH-DSA"
 license = "MIT"
 
@@ -22,9 +25,15 @@ path = "tests/cli_tpm.rs"
 required-features = ["extras"]
 
 [[test]]
+name = "cli_tpm_policy"
+path = "tests/cli_tpm_policy.rs"
+required-features = ["extras"]
+
+[[test]]
 name = "cli_yubikey"
 path = "tests/cli_yubikey.rs"
 required-features = ["extras"]
+
 [[test]]
 name = "cli_files"
 path = "tests/cli_files.rs"
@@ -32,6 +41,11 @@ required-features = ["extras"]
 [[test]]
 name = "cli_pipe"
 path = "tests/cli_pipe.rs"
+required-features = ["extras"]
+
+[[test]]
+name = "cli_data_loss"
+path = "tests/cli_data_loss.rs"
 required-features = ["extras"]
 
 [features]
@@ -92,6 +106,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ErrorReporting",
     "Win32_System_LibraryLoader",
     "Win32_System_Kernel",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
 ] }
 
 # En yüksek performans: tüm crate'ler arası satır içi açma (fat LTO) ve tek kod üretim birimi.

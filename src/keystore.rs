@@ -5,6 +5,8 @@
 //! 2. **İşletim sistemi anahtar zinciri** (`--features keyring`): macOS/iOS Keychain,
 //!    Windows Credential Manager, Linux kernel keyutils. Anahtar diskte düz durmaz;
 //!    donanım destekli depolama (Secure Enclave / TPM) işletim sistemi tarafından kullanılır.
+//!    **Linux keyutils bellektedir: yeniden başlatmada silinir.** Orada cihaz anahtarının
+//!    parolalı yedeği (`lock`) şarttır.
 //!
 //! Öneri: rastgele bir "cihaz anahtarı" üret (`hybrid::generate_key`), onu işletim sistemi
 //! anahtar zincirine koy; uygulama verilerini (ratchet oturumları, kimlik anahtarları) bu
@@ -43,7 +45,7 @@ impl KdfParams {
         Self { m_cost_kib: 2 * 1024 * 1024, t_cost: 1, p_cost: 4 }
     }
 
-    /// Mobil/düşük bellekli cihazlar için (64 MiB, 3 geçiş — OWASP alt sınırı).
+    /// Mobil/düşük bellekli cihazlar için (64 MiB, 3 geçiş; OWASP alt sınırının üstünde).
     pub fn moderate() -> Self {
         Self { m_cost_kib: 64 * 1024, t_cost: 3, p_cost: 1 }
     }
@@ -60,6 +62,14 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<SecretBox<32>> {
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     clean_stack(|| crate::crypto::argon2id_into(&argon, password, salt, &mut key[..]))?;
     Ok(key)
+}
+
+/// Argon2id ile paroladan 32 baytlık anahtar (parametre sınırları [`lock`] ile aynı).
+pub fn derive_key(password: &str, salt: &[u8], params: KdfParams) -> Result<SecretBox<32>> {
+    if password.is_empty() {
+        return Err(Error::Password("Empty password".into()));
+    }
+    derive(password.as_bytes(), salt, params)
 }
 
 /// Yeni kutunun başlığı (`magic || sürüm || tuz || parametreler`) ve parolanın anahtarı.
@@ -162,6 +172,19 @@ pub mod os {
         find(service, account)?.ok_or_else(|| Error::Crypto(format!("keyring: no entry \"{account}\"")))
     }
 
+    /// Kayıt var mı? Yalnızca "kayıt yok" yanıtı `false` verir; erişim hatası hata olarak döner
+    /// (eski kaydın üstüne yazılmasın diye).
+    pub fn exists(service: &str, account: &str) -> Result<bool> {
+        match entry(service, account)?.get_secret() {
+            Ok(mut s) => {
+                zeroize::Zeroize::zeroize(&mut s);
+                Ok(true)
+            }
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(Error::Crypto(format!("keyring: {e}"))),
+        }
+    }
+
     pub fn delete(service: &str, account: &str) -> Result<()> {
         entry(service, account)?.delete_credential().map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
@@ -169,15 +192,15 @@ pub mod os {
     /// Kayıtlı cihaz anahtarını döndürür; yalnızca kayıt **yoksa** yenisini üretip saklar. Okuma
     /// hatasında yeni anahtar yazmak, eskisiyle şifrelenmiş her oturumu açılamaz yapardı.
     pub fn device_key(service: &str, account: &str) -> Result<SecretBox<32>> {
-        if let Some(k) = find(service, account)? {
-            if k.len() != 32 {
-                return Err(Error::Format("keyring: stored device key has the wrong length".into()));
-            }
-            return Ok(secret_box(&k));
+        if find(service, account)?.is_none() {
+            store(service, account, &crate::hybrid::generate_key()?[..])?;
         }
-        let k = crate::hybrid::generate_key()?;
-        store(service, account, &k[..])?;
-        Ok(k)
+        // Yeni kayıt da geri okunur: aynı anda üreten başka bir süreç kazandıysa onunki geçerlidir.
+        let k = load(service, account)?;
+        if k.len() != 32 {
+            return Err(Error::Format("keyring: stored device key has the wrong length".into()));
+        }
+        Ok(secret_box(&k))
     }
 
     #[cfg(test)]
@@ -254,6 +277,17 @@ pub mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn derive_key_is_argon2id_of_password_and_salt() {
+        let p = KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let k = derive_key("parola", &[7; 32], p).unwrap();
+        assert_eq!(k, derive(b"parola", &[7; 32], p).unwrap());
+        assert_ne!(k, derive_key("parola", &[8; 32], p).unwrap());
+        assert_ne!(k, derive_key("parolA", &[7; 32], p).unwrap());
+        assert!(![[0u8; 32], [1u8; 32]].contains(&*k));
+        assert!(derive_key("", &[7; 32], p).is_err());
+    }
+
     #[test]
     fn lock_unlock() {
         let p = KdfParams { m_cost_kib: 8 * 1024, t_cost: 1, p_cost: 1 };

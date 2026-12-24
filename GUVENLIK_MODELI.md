@@ -24,7 +24,7 @@ Ulaşılabilecek en iyi hedef şudur:
 |-------|-------|-----------|--------------------|
 | `hybrid` | Simetrik `seal`/`open` | XChaCha20-Poly1305, 256-bit | Grover sonrası ~128 bit |
 | `hybrid` | Anahtar anlaşması, `seal_to` | X25519 **+** ML-KEM-1024 (FIPS 203), X-Wing tarzı birleştirici | Eğri **ve** kafes |
-| CLI `seal` v5 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (FIPS 207) | Eğri, kafes **ve** kod |
+| CLI `seal` v5/v7 | Dosya anahtarı sarma | X25519 + ML-KEM-1024 **+** HQC-256 (NIST seçimi, FIPS 207 olarak planlanıyor) | Eğri, kafes **ve** kod |
 | `hybrid` | İmza | Ed25519 **+** ML-DSA-87 (FIPS 204); ikisi de doğrulanmalı | Eğri **ve** kafes |
 | `hashsig` | Kök kimlik imzası | SLH-DSA-SHAKE-256s (FIPS 205) | Yalnızca hash (en muhafazakâr) |
 | `ratchet` | Birebir sohbet | KEM tabanlı Double Ratchet + **başlık şifreleme** + imzalı ön anahtar + karşılıklı kimlik doğrulama | İleri gizlilik + ele geçirme sonrası iyileşme |
@@ -65,12 +65,16 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
   yayınlanır. Oturum açılışında `kem_encapsulate` ile ortak sır → `derive_subkey` ile yön bazlı anahtarlar
   → her mesaj `seal(key, msg, aad = sohbet_id||gönderen||sıra_no)`. Kimlik doğrulama için `sign/verify`.
   Daha iyisi: `ratchet::Session` — her mesaj ayrı anahtar, her turda yeni KEM anahtarı.
-  Oturum durumu `export(cihaz_anahtarı)` ile şifreli saklanır; cihaz anahtarı `keystore::os::device_key`.
+  Oturum durumu `export(cihaz_anahtarı)` ile şifreli saklanır; cihaz anahtarı `keystore::os::device_key`
+  (Linux keyutils yeniden başlatmada silinir: cihaz anahtarının `keystore::lock` ile parolalı yedeğini alın).
   Kullanıcılar birbirinin kimlik anahtarını bir kez yüz yüze/QR ile doğrulamalıdır (MITM'e karşı tek gerçek önlem).
-  Not: KEM tabanlı (şifreli) başlık her mesajda ~3,3 KiB ek yük getirir (kuantum güvenliğinin bedeli).
+  Başlatan taraf sunucudan gelen ön anahtar paketinin sahibini (`PrekeyBundle::identity`, C'de
+  `kaotik_prekey_bundle_identity`, JS'de `prekeyBundleIdentity`) rehberle karşılaştırmalıdır:
+  `initiate` yalnızca paketin kendi içindeki kimlikle imzalandığını denetler.
+  Not: KEM tabanlı (şifreli) başlık her mesajda ~3,2 KiB ek yük getirir (kuantum güvenliğinin bedeli).
 - **Grup sohbeti:** Her üye `group::GroupSender` oluşturur, `distribution()` çıktısını her üyeye birebir
   `ratchet::Session` ile gönderir; mesajlar bir kez şifrelenip herkese yayınlanır. Üye çıkınca herkes yeni
-  `GroupSender` üretip dağıtır. Grup mesajı başına ~4,7 KiB hibrit imza vardır.
+  `GroupSender` üretip dağıtır. Grup mesajı başına ~4,6 KiB hibrit imza vardır.
 - **Giriş parolaları:** Sunucuda yalnızca `hash_password` çıktısı; `verify_password` ile kontrol.
 - **Parola kasası / gizli notlar:** Ana parola → Argon2id → kasa anahtarı; kayıtlar `seal` ile.
 - **Dosya:** `seal_to` (alıcı açık anahtarıyla) veya mevcut CLI modları.
@@ -95,40 +99,60 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 - [x] 16. `vendor_hashes.txt` taşınabilir biçimde yeniden üretildi; CI'da `scripts/vendor_hashes.sh --check`.
 - [x] 17. Masaüstü arayüzü (Tauri) kaldırıldı: proje kriptografi çekirdeğine odaklanır; saldırı yüzeyi küçüldü.
 - [x] 18. İç güvenlik taraması (Aralık 2026) — bkz. aşağıdaki "Kapatılan açıklar".
-- [x] 19. Üç matematik ailesi (seal v5: + HQC-256), etiketsiz biçimler (v12, seal v4/v5).
+- [x] 19. Üç matematik ailesi (seal v5/v7: + HQC-256), etiketsiz biçimler (v12, seal v4–v7).
 - [x] 20. ML-KEM / ML-DSA'nın biçimsel olarak doğrulanmış libcrux'a taşınması; çekirdek / çevre ayrımı.
 - [x] 21. Mutasyon testiyle test boşluklarının kapatılması (sürüyor; bkz. ROADMAP.md).
 - [ ] 22. Bağımsız güvenlik denetimi (henüz yapılmadı).
 
 ### Kapatılan açıklar (iç tarama, Aralık 2026)
 
+Önem sırasına göre (aynı önemdekiler bulunma sırasıyla).
+
 | Önem | Bulgu | Düzeltme |
 |------|-------|----------|
 | Kritik | CLI ek katmanları (`--quantum-canary`, `--polymorphic`, `--entropy-poison`, `chaff-*`, `stego-*`, dead-man acil anahtarı) dosyaya parolanın **tuzsuz/hızlı SHA-256** özetinden türetilmiş etiket yazıyordu → Argon2id atlanıp parola SHA-256 hızında kaba kuvvetle denenebiliyordu. | v2 biçimleri: dosya başına tuz + Argon2id + HKDF, HMAC-SHA256 etiket, sabit zamanlı karşılaştırma. v1 dosyalar yalnızca okunur. |
 | Yüksek | AES modu (v4) parçaları birbirine ve başlığa bağlı değildi → **dosya sonu kesilerek** (son parçalar atılıp sonlandırıcı eklenerek) eksik veri "başarılı" çözülüyordu; KDF baytı doğrulanmıyordu. | Format v8: başlık + parça no + son-parça bayrağı AAD; kesme/ekleme/sıra/başlık değişikliği reddedilir. v4 okunmaya devam eder. |
+| Yüksek | Kaotik modu ~8 KiB'den büyük her dosyada "HKDF expand failed" ile başarısız oluyordu (belgelenen sınır 256 MiB). | Bloklu türetme; küçük dosyalarda çıktı birebir aynı (geri uyumlu). |
+| Yüksek | Kaotik mod (v5): kaotik katmanlar parolayla doğrudan (tuzlu ama **hızlı SHA-256**) anahtarlanıyordu; AES ve kaotik katmanın anahtarları aynı paroladan, bağımsız değil. AES kırılsaydı parola Argon2id atlanarak kaotik katman üzerinden denenebilirdi. | Kaotik v9: tek Argon2id + HKDF-SHA512 ile üç bağımsız anahtar; kaotik + XChaCha20-Poly1305 + AES-256-GCM kaskadı, başlık AAD. Gizlilik için üç katmanın üçü de kırılmalı. v2–v5 okunur, `migrate --to kaotik` ile taşınır. |
+| Yüksek | `chaff-pack` yükü düz metin yazıyordu ve sahte paketler sıra numarasından ayırt ediliyordu: parolasız herkes yükü geri alıyordu. | CHFF3: yük AES-256-GCM ile şifreli, sahte paketler gerçeklerle aynı sıra ve uzunlukta. CHFF1/2 okunur. |
+| Yüksek | Çok alıcılı ve eşikli seal dosyaları gövdeyi tek bir dosya anahtarına bağlamıyordu: kötü niyetli gönderen her alıcıya kendi stanzasında farklı anahtar verip **farklı içerik** gösterebiliyordu (v2/v3 ucuz, v4/v5 çerçeve yapısı yüzünden ≈ 2⁵⁶); eşikli dosyada sahte bir parça başka anahtar verdirebiliyordu. | v6/v7: başlığın sonunda dosya anahtarının özeti. Yeni anahtarlar (gizli anahtar v3, kart v4) yalnızca bağlı dosyaları açar: eski sürümler v4 karta yazamadığı için sürüm düşürme (kartın sürüm baytını değiştirip v5 yazmak) reddedilir. Fazladan paylar aynı polinomda olmalı. Eski anahtarlar ve dosyalar aynen açılır. |
 | Orta | `--quantum-canary` ile çözerken katman başlığı silinirse kontrol sessizce atlanıyordu. | Katman zorunlu. |
 | Orta | `chaff-unpack` / `stego-extract` / `plausible-open` zararlı başlıkla devasa bellek ayırma veya tamsayı taşması (panik). | Sınır ve taşma denetimleri. |
 | Orta | Ratchet: atlanmış her anahtar için başlık çözme denemesi (≤2000 AEAD/mesaj) → sahte mesajla CPU DoS. | Her farklı başlık anahtarı bir kez denenir. |
 | Orta | Kaotik / Kyber çözmede sınırsız `read_to_end` → bellek tüketimi. | Okuma sınırı. |
+| Orta | Parola kuralı yalnızca bileşime bakıyordu; `TestPassword123!@#` gibi yapay zekâ tahmincilerinin ilk denediği parolalar kabul ediliyordu. | Kalıp farkındalıklı güç ölçümü (sözlük, leetspeak, yıl, klavye dizisi, tekrar); yeni şifrelemede ≥64 bit. Çözmede uygulanmaz (eski dosyalar açılır). |
+| Orta | Kaotik S-box `sbox[gizli_bayt]` tablo okuması: aynı makinedeki süreç/VM önbellek zamanlamasıyla ara değerleri izleyebilirdi. | Sabit zamanlı S-box: her baytta tablonun tamamı taranır, seçim `subtle` maskesiyle. Çıktı birebir aynı. |
+| Orta | Argon2id çalışma belleği (64–256 MiB, paroladan türetilmiş ara bloklar) crate tarafından **sıfırlanmadan** serbest bırakılıyordu (`crypto`, `keystore`, `passhash`). | Bellek bizim tarafımızdan ayrılıp kullanım sonrası sıfırlanıyor (`argon2` `zeroize` özelliği). |
+| Orta | Seal v5: HQC `u` vektörünün paritesi her zaman açık anahtardaki `s`'ninkine eşitti → kartı bilen dosyanın kendisine şifrelendiğini rastgele bayttan ayırt edebiliyordu. | `u` yarı olasılıkla tüm-birler vektörüyle çevrilir; çözücü geri çevirir. Eski dosyalar aynen açılır. |
+| Orta | Dosya imzası (`sign`) sertifika iletisiyle başlayan içeriği imzalayabiliyordu → sahte kart sertifikası; ters yönde sertifika imzası dosya imzası diye doğrulanıyordu. | İki yönde de reddedilir. |
+| Orta | 885'ten fazla alıcılı imzalı seal dosyası yazılıyor ama SIG çerçeve sınırı (64 KiB) yüzünden açılamıyordu. | SIG sınırı 128 KiB (1024 alıcı); yazıcı sınırı aşan bağlamı reddeder. |
+| Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_state`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
+| Orta | `--mutating` durum/geçmiş dosyalarının okunması sembolik bağı izliyordu: `/dev/zero`'a bağ belleği tüketiyor, FIFO süreci asıyordu. | O_NOFOLLOW + O_NONBLOCK, yalnızca normal dosya, boyut sınırı. |
+| Orta | Parola tahmincisi tek karakter eklenince zayıf kalıbı kabul ediyordu (`AaBbCcDdEeFfGgHhX`); ters kelimeleri ve küçük Unicode alfabelerini (`şçıüöü…`) tanımıyordu. | İç içe dizi koşulu, ters çevirme, alfabe büyüklüğü üst sınırı, kelime/dizi önceliği. |
+| Orta | Zaman kilidi hızı duvar saatiyle ölçülüyordu: meşgul makinede kilit birkaç kat kısa kalıyordu. | İş parçacığı CPU zamanıyla ölçülür. |
+| Orta | `migrate` inkâr edilebilir dosyanın diğer yarısını sessizce siliyordu. | Reddedilir (`plausible-create` ile yeniden kurun). |
+| Orta | `keygen --tpm`: PIN ya da PCR politikası yoktu; bilgisayar çalınırsa TPM anahtarı açıyordu. | `--tpm --protect`: PIN (Argon2id; TPM yetkisi ve dosya anahtarı ondan türer, yanlış PIN TPM deneme kilidine sayılır); `--tpm-pcr`: önyükleme zinciri değişince açılmaz. v1 TPM dosyaları açılır. |
 | Düşük | Bilinmeyen KDF baytı sessizce PBKDF2'ye düşüyordu. | Reddedilir. |
 | Düşük | FFI `emit`: `into_boxed_slice` yeniden ayırınca düz metin heap'te sıfırlanmadan kalıyordu. | Kopyala + sıfırla. |
 | Düşük | CLI: Kyber gizli anahtar ve çözülmüş çıktılar herkesçe okunur izinle yazılıyordu; chaff/stego/plausible parolayı yalnızca komut satırından alıyordu. | 0600 izin; `KAOTIK_PASSWORD` / `KAOTIK_DECOY_PASSWORD` / `KAOTIK_HIDDEN_PASSWORD`. |
-| Yüksek | Kaotik modu ~8 KiB'den büyük her dosyada "HKDF expand failed" ile başarısız oluyordu (belgelenen sınır 256 MiB). | Bloklu türetme; küçük dosyalarda çıktı birebir aynı (geri uyumlu). |
-| Orta | Parola kuralı yalnızca bileşime bakıyordu; `TestPassword123!@#` gibi yapay zekâ tahmincilerinin ilk denediği parolalar kabul ediliyordu. | Kalıp farkındalıklı güç ölçümü (sözlük, leetspeak, yıl, klavye dizisi, tekrar); yeni şifrelemede ≥64 bit. Çözmede uygulanmaz (eski dosyalar açılır). |
-| Yüksek | Kaotik mod (v5): kaotik katmanlar parolayla doğrudan (tuzlu ama **hızlı SHA-256**) anahtarlanıyordu; AES ve kaotik katmanın anahtarları aynı paroladan, bağımsız değil. AES kırılsaydı parola Argon2id atlanarak kaotik katman üzerinden denenebilirdi. | Kaotik v9: tek Argon2id + HKDF-SHA512 ile üç bağımsız anahtar; kaotik + XChaCha20-Poly1305 + AES-256-GCM kaskadı, başlık AAD. Gizlilik için üç katmanın üçü de kırılmalı. v2–v5 okunur, `migrate --to kaotik` ile taşınır. |
-| Orta | Kaotik S-box `sbox[gizli_bayt]` tablo okuması: aynı makinedeki süreç/VM önbellek zamanlamasıyla ara değerleri izleyebilirdi. | Sabit zamanlı S-box: her baytta tablonun tamamı taranır, seçim `subtle` maskesiyle. Çıktı birebir aynı. |
-| Orta | Argon2id çalışma belleği (64–256 MiB, paroladan türetilmiş ara bloklar) crate tarafından **sıfırlanmadan** serbest bırakılıyordu (`crypto`, `keystore`, `passhash`). | Bellek bizim tarafımızdan ayrılıp kullanım sonrası sıfırlanıyor (`argon2` `zeroize` özelliği). |
 | Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
 | Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
 | Orta | Gizli veriden kopyalar bellekte kalıyordu: AES nesnesi ham anahtarı, Kyber kipi ve C arayüzü düz metni, anahtar bölme ana tohumu serbest bırakılan öbekte; ML-KEM/imza tohumları, dosya anahtarı ve küçük dosyanın düz metni yığında. | Uzun ömürlü anahtarlar kutuda taşınır, bağımlılıkların `zeroize` özelliği açık, her gizli işlemden sonra yığın sıfırlanır. `tests/secret_residue.rs` serbest bırakılan her öbeği, `tests/process_memory.rs` sürecin bütün yazılabilir belleğini tarar. |
 | Orta | Kilitli iki anahtar aynı bellek sayfasındaysa birini bırakmak ötekinin kilidini de açıyordu (`munlock` sayaç tutmaz) → anahtar takas dosyasına yazılabilirdi. | Sayfa başına sayaç; kilit son anahtarla birlikte açılır. |
 | Orta | C doğrulama işlevleri iç hatada 3 döndürüyordu: `if (kaotik_verify(...))` bunu "geçerli" sayardı. | Yalnızca kesin geçerlide 1, diğer her durumda 0. |
+| Düşük | `--key-out`: çıktı yerine konduktan sonra gelen sinyal anahtarı siliyordu; aynı-dosya denetimi sabit bağla atlatılıyordu; FFI/wasm genel imza API'si kütüphane içi bağlamları (`kaotik…`) imzalayabiliyordu. | Sinyal kaydı yerine koymadan önce bırakılır; aygıt+inode karşılaştırması; iç bağlamlar reddedilir. |
+| Düşük | Parola tahmincisi çok uzun girdide ikinci dereceden yavaşlıyordu (`--password-file` ile 120 KB ≈ 12 s); `--mutating` durum dosyaları çalışma dizinindeki sembolik bağı izleyip gösterdiği dosyayı eziyordu. | İlk 1024 karakter değerlendirilir; durum dosyaları O_NOFOLLOW ile açılır. |
+| Düşük | CLI çıktıları yerinde yazılıyordu: hata ya da kesilmede yarım düz metin / bozuk hedef kalıyordu. | Geçici dosya + fsync + rename; sonlandırıcı sinyalde geçici dosya silinir, klasör açılırken sinyal bitişe ertelenir. |
 | Bağımlılık | `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385). | Güncellendi. |
 
 Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkları varsayılmamalı:
 - **Dead-man switch:** son kullanma tarihi düz başlıkta ve sistem saatine bağlı; başlık silinerek veya saat
   geri alınarak aşılır.
 - **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
+  Çalışma dizinindeki `.kaotik_mutation_state` (0600), `--mutating` ile üretilen her dosyanın özetini
+  ve sırasını tutar: ele geçirilirse hangi dosyanın bu makinede, kaçıncı sırada üretildiğini gösterir.
+- **Zaman kilidi (`timelock-lock`):** RSW bulmacası 2048 bitlik RSA modülüne dayanır; kuantum
+  bilgisayar (Shor) N'yi çarpanlarına ayırıp dosyayı hemen açar. Kuantum sonrası değildir.
 - **`--gps` / `--time-slot`:** düşük entropili bağlam; parolanın yerine geçmez.
 - Ratchet `init` mesajının tekrar oynatılmasını engellemek uygulamanın işidir (tek kullanımlık ön anahtar).
 
@@ -137,7 +161,7 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 | Katman | Ne kırılırsa kırılsın ayakta kalan |
 |---|---|
 | Kaotik v12 | Kaotik + XChaCha20 + AES bağımsız anahtarlı: biri/ikisi kırılsa üçüncüsü korur. Parola her yoldan Argon2id. Düz metin çerçeveli (PADMÉ dolgu, isteğe bağlı gönderen imzası); dosya etiketsiz. |
-| `seal` | X25519 + ML-KEM-1024 + HQC-256 (v5): kuantum bilgisayar X25519'u kırsa ML-KEM ve HQC, kafes problemlerinde bir atılım olsa X25519 ve HQC korur. |
+| `seal` | X25519 + ML-KEM-1024 + HQC-256 (v5/v7): kuantum bilgisayar X25519'u kırsa ML-KEM ve HQC, kafes problemlerinde bir atılım olsa X25519 ve HQC korur. |
 | İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
 | Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
 | Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
@@ -203,20 +227,34 @@ gözlemlenen parolayı koruyamaz.
 |---|---|
 | **Parolasız kullanım:** `kaotik keygen` + `seal` / `open` | Yazılan bir sır yok; gözlemlenecek bir şey yok. Anahtar 256 bit rastgeledir. |
 | `keygen --yubikey` | Anahtar dosyası cihaz takılı olmadan açılmaz: parola gözlemlense bile tek başına yetmez. |
-| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. |
+| `keygen --tpm` | Anahtar yalnızca o bilgisayarın TPM çipinde açılır: kopyalanan dosya başka yerde işe yaramaz. `--protect` ile PIN de gerekir: PIN Argon2id'den geçer, yanlış denemeler TPM'in deneme kilidine sayılır, TPM veri yolunu dinleyen de PIN başına Argon2id öder. `--tpm-pcr` ile önyükleme zinciri (ör. Secure Boot, PCR 7) değişince açılmaz. PIN'siz anahtarı bilgisayarın kendisini çalan (ya da aynı makinede root / `tss` grubu) açar. |
 | Eşikli açma (`seal --threshold K`) | K ayrı kişinin anahtarı gerekir: tek kişinin gözlemlenmesi yetmez. |
 
 Parola şartsa: kamerasız ve tek başına bir yerde yazın, klavyeyi kapatın (el hareketi), parolayı
 uzun ve rastgele seçin (`kaotik check-password`) ve onu bir YubiKey ile birleştirin.
 
-### Üç matematik ailesi (seal v5)
+### Üç matematik ailesi (seal v5/v7)
 
-Yeni anahtarların kartı (v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
+Yeni anahtarların kartı (v4; eski v2 anahtarlarınki v3) üç bağımsız açık anahtar taşır: **X25519** (eliptik eğri, klasik),
 **ML-KEM-1024** (modül kafesleri, FIPS 203) ve **HQC-256** (yarı-döngüsel hata düzelten kodlar,
-FIPS 207). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
+NIST seçimi, FIPS 207 olarak planlanıyor). Dosya anahtarı üçünün birden ortak sırrına bağlıdır (`FORMAT.md` §5b). Bir saldırganın,
 gelecekte kafes problemlerini çözen bir kuantum algoritması ya da yapay zekâ destekli bir
 kriptanaliz bulsa bile, birbirinden tamamen farklı **kod tabanlı** problemi de çözmesi gerekir.
-Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
+Maliyet: alıcı başına ~16 KB başlık ve açılışta birkaç ms.
+
+### Bağlı dosyalar (seal v6/v7)
+
+Çok alıcılı bir dosyada her alıcı dosya anahtarını kendi kapsülünden alır. Gövdenin AEAD'i
+(XChaCha20-Poly1305) anahtara bağlayıcı değildir: kötü niyetli bir gönderen iki alıcıya iki ayrı
+anahtar verip aynı baytların iki ayrı içeriğe çözüldüğü bir dosya kurabilir ("görünmez semender").
+v6/v7 başlığın sonuna dosya anahtarının özetini (HKDF-SHA512, 32 bayt) ekler: alıcıların hepsi aynı
+anahtarı, dolayısıyla aynı içeriği almak zorundadır; eşikli dosyada da her k paylık alt küme aynı
+anahtarı vermelidir. Özet rastgele görünür, dosya etiketsiz kalır.
+
+Sürüm düşürme: gönderen eski (bağsız) biçimi seçebilseydi özet hiçbir şey kazandırmazdı. Bu yüzden
+kural anahtara bağlıdır: yeni anahtarlar (gizli anahtar v3, kart v4) yalnızca v6/v7 açar; eski
+sürümler v4 kartı okuyamadığından bu alıcılara meşru biçimde eski biçimde dosya yazılmış olamaz.
+Kartın sürüm baytı değiştirilip eski biçim yazılırsa (`tests/fixtures/msg.v5down.kpq`) alıcı reddeder.
 
 ### Etiketsiz biçimler (dosyanın türü bile gizli)
 
@@ -225,14 +263,16 @@ Maliyet: alıcı başına ~16 KB başlık ve açılışta ~6 ms.
 | Parolalı v12 (`encrypt`) | yalnızca boyut. Tuz rastgele, kayıtlar sabit uzunlukta, uzunluk alanı yok |
 | Anahtarlı v4 (`seal`) | yalnızca boyut. Elligator 2 (X25519) + Kemeleon (ML-KEM-1024), alıcı/eşik sayısı yok |
 | Anahtarlı v5 (`seal`, v3 kartlar) | yalnızca boyut. v4 + HQC-256 şifreli metinleri (rastgele görünür; dolgu bitleri rastgele) |
+| Anahtarlı v6 / v7 (`seal`, bir kart v4) | yalnızca boyut. v4 / v5 + 32 baytlık dosya anahtarı özeti (rastgele görünür) |
 | İnkâr edilebilir | yalnızca boyut. İki yarı aynı boyda; ikinci yarı gizli içerik ya da rastgele |
 | `.krep`, `.ktl`, imza, anahtar dosyaları | etiketli (bilinçli: biçimleri gereği açık bilgi taşırlar) |
 
 Testler: ki-kare (bayt dağılımı), Elligator temsilcilerinin ve Kemeleon kodlamasının bit dağılımı,
-ve 16 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
+ve 22 bilinen etiketle başlama olasılığına karşı tuzun/ilk kaydın yeniden örneklenmesi.
 Sınırlar: boyut (PADMÉ ile ~%12'ye kadar yuvarlanmış), dosya adı/uzantısı, dosyanın ne zaman ve
 nereye yazıldığı. Etiketsiz dosyayı açmak için doğru parola/anahtarla denemek gerekir; yanlış
-anahtarla deneme bir Argon2 ya da birkaç KEM çözme işlemi kadar sürer, başka bir şey sızdırmaz.
+anahtarla deneme bir Argon2 ya da en çok 1024 kapsül çözme denemesi kadar sürer, başka bir şey
+sızdırmaz.
 
 ### Kimlik: ana anahtar ve onaylı kartlar
 Şifreleme kartları kısa ömürlü olabilir; kimlik, çevrimdışı tutulan üçlü imza anahtarıdır (Ed25519 +
@@ -278,6 +318,20 @@ CI'da yakalamaktır.
   doğrulanmamıştır. Hibrit tasarım bu yüzden var: biri hatalıysa diğerleri korur.
   Hepsi resmî vektörlerle burada da sınanır (yukarıda); vektörler yanlış uygulamayı yakalar, ama
   yan kanal ya da vektörlerin kapsamadığı uç durumlar için kanıt değildir.
+- Eski (v2) anahtarlar eski seal biçimlerini (v1–v5) açmaya devam eder: bu anahtarlara kötü niyetli
+  bir gönderen hâlâ bağsız dosya yazıp alıcılara farklı içerik gösterebilir. Korunmak için yeni anahtar
+  üretin (`keygen`, v3) ve yeni kartı dağıtın; eski sürümler v4 karta şifreleyemez.
+- Etiketli en eski biçimlerde (kaotik v2/v3/v5, AES v2/v3) başlık doğrulanmaz: parolayı bilmeyen
+  biri sürüm ya da biçim baytını değiştirirse dosya hata vermeden yanlış içerikle (dolgusu
+  kaldırılmadan, kısaltılmış ya da kaotik katmanı çözülmeden) açılabilir. Okuyucu yalnızca bu
+  biçimlerin gerçekten yazılmış sürüm numaralarını kabul eder; tam çözüm yoktur. Bu dosyaları
+  `migrate` ile v12'ye taşıyın ve taşımadan önce açılan içeriğin doğru olduğuna bakın.
+- Ratchet ve grup oturumlarının dışa aktarılmış durumu hangi kişiye ait olduğunu taşımaz ve eski
+  bir durumun geri yüklenmesi fark edilmez: depoya yazabilen biri iki kaydın yerini değiştirebilir
+  ya da eski kaydı geri koyabilir (alıcı tarafta eski mesaj yeniden açılır). Kayıtları kişiye
+  bağlı anahtarlarla ayrı ayrı saklayın ve depoyu yazmaya karşı koruyun.
+- Kaotik katmanın karıştırma ve S-kutusu kurulumu anahtara bağlı bellek erişimi yapar (S-kutusunun
+  kendisi sabit zamanlıdır); bu yalnızca en iç, standart dışı katmanı ilgilendirir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - Bellek silme en iyi çabadır: `sha2`, `hmac` ve `hkdf` paketleri özet durumlarını kendileri silmez

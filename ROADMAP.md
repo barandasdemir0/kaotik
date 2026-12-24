@@ -7,11 +7,11 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ### Kriptografi
 - [x] Parolasız anahtarlı şifreleme (`seal` / `open`): X25519 + ML-KEM-1024, ardından **üç aile**
-      (+ HQC-256, seal v5, kart v3).
+      (+ HQC-256, seal v5/v7, kart v3/v4).
 - [x] Parolalı kaskad (kaotik v9 → v12): Argon2id + HKDF ile üç bağımsız anahtar; kaotik +
       XChaCha20-Poly1305 + AES-256-GCM; 1 MiB'lık parçalar, akışlı, boyut sınırı yok.
 - [x] Üçlü imza: Ed25519 + ML-DSA-87 + SLH-DSA; imzalar dışarı verilmeden önce doğrulanır.
-- [x] Etiketsiz biçimler: parolalı v12, anahtarlı v4/v5 (Elligator 2 + Kemeleon); yalnızca boyut görünür.
+- [x] Etiketsiz biçimler: parolalı v12, anahtarlı v4–v7 (Elligator 2 + Kemeleon); yalnızca boyut görünür.
 - [x] ML-KEM ve ML-DSA'nın biçimsel olarak doğrulanmış **libcrux** uygulamasına taşınması;
       RustCrypto uygulamasıyla farklı uygulama karşılaştırması.
 - [x] Güçlü Argon2id profili (2 GiB, `--strong-kdf`), kalıp farkındalıklı parola gücü ölçümü.
@@ -19,9 +19,12 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Sabit zamanlı kaotik S-kutusu (SIMD: SSSE3/AVX2/NEON), sabit zamanlı Shamir.
 
 ### Anahtar yönetimi ve özellikler
-- [x] Shamir payları, YubiKey, TPM 2.0, OS anahtar zinciri, parola kilidi, 27 kelimelik kâğıt yedek.
+- [x] Shamir payları, YubiKey, TPM 2.0 (PIN ve PCR politikası), OS anahtar zinciri, parola kilidi,
+      27 kelimelik kâğıt yedek.
 - [x] Son kullanma, iptal sertifikası, `rekey`, ana anahtarla onaylı kartlar (`certify`, `--trust`).
 - [x] Birden çok alıcı, eşikli açma, gönderen imzası, klasör şifreleme, inkâr edilebilir dosya.
+- [x] Dosya anahtarına bağlı seal (v6/v7): alıcılara farklı içerik gösterilemez; yeni (v3) anahtarlar
+      bağsız biçimi reddeder (sürüm düşürmeye karşı).
 - [x] Reed–Solomon onarım verisi, RSW zaman kilidi, boyut sınıfları, parmak izi (12 kelime / QR).
 - [x] Kütüphane: hibrit API, akış şifreleme, kuantum sonrası Double Ratchet (başlık şifreli),
       grup sohbeti, anahtar saklama, parola hash'i; C, Python ve WebAssembly bağlamaları.
@@ -31,16 +34,16 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Resmî vektörler (NIST ACVP, HQC KAT, RFC 9380), her açılışta öz test.
 - [x] Kani biçimsel kanıtları, libFuzzer hedefleri, dudect zamanlama testleri.
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,
-      `archive`, `cert`, `paper`, `shamir` tarandı ve boşluklar testle kapatıldı.
+      `archive`, `cert`, `paper`, `shamir`, `lib` tarandı ve boşluklar testle kapatıldı.
 - [x] Eski biçimlerin sabit dosyalarla uyumluluk testi; bayt düzeyinde biçim belgesi ve onu
       koddan bağımsız sınayan test (`tests/format_spec.rs`).
-- [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, clippy, `cargo audit`, Kani, fuzz,
+- [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, en düşük Rust sürümü (msrv), clippy, `cargo audit`, Kani, fuzz,
       zamanlama, wasm, tekrarlanabilir derleme, vendor bütünlüğü, sürüm kuru koşusu.
 - [x] Çevrimdışı derleme (vendor + sağlama listesi), imzalı ve tekrarlanabilir sürüm iş akışı.
 
 ## Sürenler
 
-- [ ] Mutasyon testi, kalan modüller: `lib`, `stream`, `password`, `passhash`, `signfile`,
+- [ ] Mutasyon testi, kalan modüller: `stream`, `password`, `passhash`, `signfile`,
       `hashsig`, `keystore`, `format`, `crypto`, `entropy`, `timing`; ardından `ratchet`,
       `timelock`, `repair`, `group`.
 

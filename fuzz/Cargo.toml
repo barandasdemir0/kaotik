@@ -42,3 +42,4 @@ doc = false
 name = "formats"
 path = "fuzz_targets/formats.rs"
 test = false
+doc = false

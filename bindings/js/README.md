@@ -19,6 +19,8 @@ k.open(key, ct, new Uint8Array());
 // Sohbet (Double Ratchet)
 const alice = k.signKeypair(), bob = k.signKeypair();
 const pre = k.prekeyBundle(bob.secret);                 // pre.public → sunucuya
+// Sunucudan gelen paketin Bob'a ait olduğunu denetleyin (yoksa sunucu araya girebilir):
+// k.prekeyBundleIdentity(pre.public) === rehberdeki bob.public olmalı
 const a = k.RatchetSession.initiate(alice.secret, pre.public);
 const b = k.RatchetSession.respond(bob.secret, pre.secret, a.handshake);
 // b.handshake === alice.public olmalı (kişi doğrulaması)
@@ -27,5 +29,5 @@ b.decrypt(msg, new Uint8Array());
 const saved = b.export(storageKey);                     // IndexedDB'ye yazın
 ```
 
-Not: Eski Kyber-768 dosya modu (C kodu) wasm'da yoktur; yeni API'nin tamamı vardır.
+Not: wasm'da şunlar yoktur: eski Kyber-768 dosya modu (C kodu), SLH-DSA, parolalı dosya şifreleme, dosya seal/open, akış şifreleme, keystore ve klasör arşivi. Yukarıdaki işlevler vardır.
 Tarayıcıda parola hash'i (`hashPassword`) 64 MiB bellek kullanır.

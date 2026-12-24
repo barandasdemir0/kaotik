@@ -92,6 +92,8 @@ def open(key: bytes, sealed: bytes, aad: bytes = b"") -> bytes:  # noqa: A001
 
 
 def encrypt_with_password(data: bytes, password: str) -> bytes:
+    """AES-256-GCM + Argon2id. Not interchangeable with `kaotik encrypt --mode aes` files: the CLI
+    extends the password with a context suffix first (FORMAT.md section 1)."""
     pw = _b(password)
     return _call(_lib.kaotik_encrypt_aes, data, len(data), pw, len(pw))
 

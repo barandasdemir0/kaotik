@@ -217,6 +217,50 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Aynı sayfadaki tamponlardan biri bırakılınca diğerleri kilitli kalmalı.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_one_buffer_keeps_neighbours_locked() {
+        let size = sys::page_size();
+        let count = |b: &Locked| {
+            let pg = b.as_ptr() as usize / size;
+            PAGES.lock().unwrap().get(&pg).copied().unwrap_or(0)
+        };
+        // Çekirdeğin gözünden: adresi içeren eşlemenin kilitli boyutu.
+        let kernel_locked = |b: &Locked| {
+            let addr = b.as_ptr() as usize;
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for l in smaps.lines() {
+                if let Some((a, z)) = l.split(' ').next().and_then(|r| r.split_once('-')) {
+                    if let (Ok(a), Ok(z)) = (usize::from_str_radix(a, 16), usize::from_str_radix(z, 16)) {
+                        inside = (a..z).contains(&addr);
+                    }
+                }
+                if inside && l.starts_with("Locked:") {
+                    return !l.contains(" 0 kB");
+                }
+            }
+            false
+        };
+        // 16 baytlık 64 tampon: çoğu aynı sayfayı paylaşır. RLIMIT_MEMLOCK çok düşükse sınanamaz.
+        let mut v: Vec<_> = (0..64).map(|_| Locked::new(Zeroizing::new(vec![1u8; 16]))).collect();
+        if !v.iter().all(Locked::is_locked) {
+            eprintln!("skipped: RLIMIT_MEMLOCK too low");
+            return;
+        }
+        let i = v.iter().position(|b| count(b) > 1).expect("two buffers share a page");
+        let pg = v[i].as_ptr() as usize / size;
+        let mut same: Vec<Locked> = Vec::new();
+        while let Some(j) = v.iter().position(|b| b.as_ptr() as usize / size == pg) {
+            same.push(v.swap_remove(j));
+        }
+        drop(v);
+        let last = same.pop().unwrap();
+        drop(same);
+        assert!(count(&last) >= 1 && kernel_locked(&last), "neighbour lost its lock");
+    }
+
     /// Boyut bildirmeyen kaynak (FIFO, `<(...)` gibi): tamamı okunur, sınır aşılırsa hata.
     #[cfg(unix)]
     #[test]

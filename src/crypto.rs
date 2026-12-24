@@ -17,7 +17,7 @@ pub fn derive_key_pbkdf2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
     Ok(key)
 }
 
-/// Argon2id ile anahtar türetme. OWASP önerisi: 64 MiB bellek, 3 iterasyon.
+/// Argon2id ile anahtar türetme: 64 MiB bellek, 3 geçiş, 1 şerit (OWASP alt sınırının üstünde).
 pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
     argon2id(password, salt, 65536, 3, 1)
 }

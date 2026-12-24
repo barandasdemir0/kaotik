@@ -25,13 +25,23 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "rdseed")]
 fn rdseed(v: &mut u64) -> bool {
-    core::arch::x86_64::_rdseed64_step(v) == 1
+    // Rust 1.89'da bu iç işlev `unsafe`, sonraki sürümlerde (özellik etkin işlevde) güvenlidir.
+    // SAFETY: `v` geçerli bir `&mut u64`; gereken CPU özelliği bu işlevde etkin.
+    #[allow(unused_unsafe)]
+    unsafe {
+        core::arch::x86_64::_rdseed64_step(v) == 1
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "rdrand")]
 fn rdrand(v: &mut u64) -> bool {
-    core::arch::x86_64::_rdrand64_step(v) == 1
+    // Rust 1.89'da bu iç işlev `unsafe`, sonraki sürümlerde (özellik etkin işlevde) güvenlidir.
+    // SAFETY: `v` geçerli bir `&mut u64`; gereken CPU özelliği bu işlevde etkin.
+    #[allow(unused_unsafe)]
+    unsafe {
+        core::arch::x86_64::_rdrand64_step(v) == 1
+    }
 }
 
 /// CPU donanım üreteci (varsa) → en fazla 32 bayt; yoksa hiçbir şey.
@@ -91,7 +101,8 @@ fn chaotic_jitter(out: &mut Vec<u8>) {
 pub fn fill(buf: &mut [u8]) -> Result<()> {
     let os_err = |e: getrandom::Error| Error::Crypto(format!("OS random generator failed: {e}"));
     getrandom::getrandom(buf).map_err(os_err)?;
-    let mut pool = Zeroizing::new(Vec::with_capacity(256));
+    // Havuz bir kez ayrılır (büyürse eski blok silinmeden kalırdı): 512 bayt tüm kaynaklara yeter.
+    let mut pool = Zeroizing::new(Vec::with_capacity(512));
     pool.extend_from_slice(b"kaotik-entropy-v1");
     let mut os = Zeroizing::new([0u8; 64]);
     getrandom::getrandom(&mut *os).map_err(os_err)?;
@@ -99,6 +110,8 @@ pub fn fill(buf: &mut [u8]) -> Result<()> {
     hardware(&mut pool);
     chaotic_jitter(&mut pool);
     pool.extend_from_slice(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    // wasm32'de süreç numarası yoktur (`process::id` orada panik verir).
+    #[cfg(not(target_arch = "wasm32"))]
     pool.extend_from_slice(&std::process::id().to_le_bytes());
     let mut prk = Zeroizing::new([0u8; 64]);
     prk.copy_from_slice(&Sha512::digest(&pool[..]));

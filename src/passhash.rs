@@ -1,7 +1,7 @@
 //! Uygulama giriş parolaları için **hash** (şifreleme değil). Veritabanında yalnızca
 //! PHC dizesi (`$argon2id$v=19$m=...`) saklanır; parola geri elde edilemez.
 use crate::error::{Error, Result};
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
+use argon2::password_hash::{PasswordHash, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 
 /// Argon2id: 64 MiB bellek, 3 iterasyon, 1 paralellik (OWASP/RFC 9106 ile uyumlu).
@@ -14,7 +14,10 @@ fn hasher() -> Result<Argon2<'static>> {
 /// iş bitince sıfırlanır (`crypto::argon2id_into`).
 pub fn hash_password(password: &str) -> Result<String> {
     use argon2::password_hash::Output;
-    let salt = SaltString::generate(&mut OsRng);
+    // Tuz, öteki tuzlar gibi karıştırıcıdan (`crypto::random_bytes`: OS + donanım + titreşim).
+    let mut raw = [0u8; 16];
+    crate::crypto::random_bytes(&mut raw)?;
+    let salt = SaltString::encode_b64(&raw).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut salt_buf = [0u8; 64];
     let salt_bytes = salt.decode_b64(&mut salt_buf).map_err(|e| Error::Crypto(e.to_string()))?;
     let a = hasher()?;
@@ -76,7 +79,7 @@ mod tests {
     #[test]
     fn compatible_with_argon2_crate_both_ways() {
         use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-        let old = hasher().unwrap().hash_password(b"eski kayit", &SaltString::generate(&mut OsRng)).unwrap().to_string();
+        let old = hasher().unwrap().hash_password(b"eski kayit", &SaltString::encode_b64(&[5u8; 16]).unwrap()).unwrap().to_string();
         assert!(verify_password("eski kayit", &old));
         assert!(!verify_password("eski kayiT", &old));
         let new = hash_password("yeni kayit").unwrap();
@@ -86,7 +89,7 @@ mod tests {
     fn crate_hash(pw: &str, m: u32, t: u32, p: u32) -> String {
         use argon2::password_hash::PasswordHasher;
         let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(m, t, p, Some(32)).unwrap());
-        a.hash_password(pw.as_bytes(), &SaltString::generate(&mut OsRng)).unwrap().to_string()
+        a.hash_password(pw.as_bytes(), &SaltString::encode_b64(&[6u8; 16]).unwrap()).unwrap().to_string()
     }
 
     /// Başka algoritma veya sürüm etiketi taşıyan kayıt, bayt bayt argon2id-v19 çıktısı olsa da reddedilir.

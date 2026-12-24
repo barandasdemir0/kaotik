@@ -11,12 +11,11 @@
 //! || imzacı_açık_anahtar_uz(u32 BE) || imzacı_açık_anahtar || imza_uz(u32 BE) || imza`.
 //! İmzalanan: `"kaotik-card-cert-v1" || kart_özeti || verilme_günü || ad_uz || ad`.
 use crate::error::{Error, Result};
-use crate::signfile::{SigningKey, VerifyingKey};
+use crate::signfile::{SigningKey, VerifyingKey, CERT_DOMAIN as DOMAIN};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 4] = b"KCRT";
 const VERSION: u8 = 1;
-const DOMAIN: &[u8] = b"kaotik-card-cert-v1";
 /// Ad (ör. "Ali Yılmaz <ali@ornek>") için üst sınır.
 pub const MAX_LABEL: usize = 256;
 
@@ -46,7 +45,7 @@ pub fn certify(sk: &SigningKey, card_raw: &[u8], label: &str, issued_days: u32) 
     }
     let h = card_hash(card_raw);
     let msg = signed_message(&h, issued_days, label);
-    let sig = sk.sign(&msg[..])?;
+    let sig = sk.sign_any(&msg[..])?;
     let vk = sk.verifying_key().to_bytes();
     let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
     // Alanlar imzalananlarla aynı baytlardır (etki alanı öneki dışında).
@@ -94,7 +93,7 @@ impl Certificate {
         if card_hash(card_raw) != self.card_hash {
             return Err(Error::Crypto("Certificate is for a different card".into()));
         }
-        self.signer.verify(&signed_message(&self.card_hash, self.issued_days, &self.label)[..], &self.sig)
+        self.signer.verify_any(&signed_message(&self.card_hash, self.issued_days, &self.label)[..], &self.sig)
     }
 
     /// `verify` + imzacı güvenilenlerden biri mi (açık anahtarı bayt bayt aynı)?
@@ -146,7 +145,7 @@ mod tests {
         // Elle hazırlanmış, imzası geçerli ama adında terminal kaçış dizisi olan sertifika.
         for bad in ["a\nb", "\u{1b}[2J", "x\u{7f}", "\u{9b}1m"] {
             let msg = signed_message(&card_hash(&c), 1, bad);
-            let (vk, sig) = (master.verifying_key().to_bytes(), master.sign(&msg[..]).unwrap());
+            let (vk, sig) = (master.verifying_key().to_bytes(), master.sign_any(&msg[..]).unwrap());
             let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
             let forged = [&MAGIC[..], &[VERSION], &msg[DOMAIN.len()..], &len(&vk), &vk, &len(&sig), &sig].concat();
             assert!(Certificate::parse(&forged).is_err(), "{bad:?}");
@@ -160,5 +159,26 @@ mod tests {
         over.insert(43, b'a');
         assert!(Certificate::parse(&over).is_err());
         assert!(certify(&master, b"not a card", "x", 1).is_err());
+    }
+
+    /// Dosya imzası kart sertifikası olarak kullanılamamalı: ana anahtar sahibine "belge" diye
+    /// sertifika iletisi imzalatan saldırgan kendi kartını onaylatamaz.
+    #[test]
+    fn file_signing_cannot_produce_a_certificate() {
+        let master = SigningKey::generate().unwrap();
+        let msg = signed_message(&card_hash(&card()), 20_000, "Ali");
+        assert!(master.sign(&msg[..]).is_err());
+        assert!(master.sign(DOMAIN).is_err());
+        // Ters yön: sertifikadaki imza ayıklanıp dosya imzası diye doğrulanamaz.
+        let cert = certify(&master, &card(), "Ali", 20_000).unwrap();
+        let parsed = Certificate::parse(&cert).unwrap();
+        let msg = signed_message(&parsed.card_hash, parsed.issued_days, &parsed.label);
+        assert!(master.verifying_key().verify_any(&msg[..], &parsed.sig).is_ok());
+        assert!(master.verifying_key().verify(&msg[..], &parsed.sig).is_err());
+        // Önek tam değilse sıradan dosyadır ve imzası olduğu gibi doğrulanır.
+        for file in [&DOMAIN[..DOMAIN.len() - 1], b"", b"x"] {
+            let sig = master.sign(file).unwrap();
+            master.verifying_key().verify(file, &sig).unwrap();
+        }
     }
 }

@@ -58,9 +58,11 @@ pub const VERSION_KAOTIK_STEALTH: u16 = 12;
 /// Kaotik'in bilinen tüm dosya etiketleri. Gizli biçimler rastgele başlangıçları bunlardan biriyle
 /// başlarsa yeniden üretilir (olasılık ~2⁻²⁸; dağılıma etkisi ölçülemez), böylece okuyucu hiçbir
 /// zaman bir gizli dosyayı eski bir biçimle karıştırmaz.
-pub const KNOWN_MAGICS: [&[u8; 4]; 20] = [
+pub const KNOWN_MAGICS: [&[u8; 4]; 22] = [
     b"KAOS", b"KAOT", b"KCRT", b"KDIR", b"KKEY", b"KPQF", b"KPQP", b"KPQS", b"KPRT", b"KREP", b"KREV",
     b"KSGP", b"KSGS", b"KSHR", b"KSIG", b"KSPW", b"KSTR", b"KTLK", b"KTPM", b"KYBK",
+    // Dead-man zarfı: CLI bu etiketle başlayan girdinin ilk baytlarını (DMS1: 29, DMS2: 45) zarf sayıp soyar.
+    b"DMS1", b"DMS2",
 ];
 
 /// `b` bilinen bir Kaotik etiketiyle mi başlıyor?
@@ -69,7 +71,7 @@ pub fn starts_with_known_magic(b: &[u8]) -> bool {
 }
 /// Eski format: KDF byte yok, PBKDF2 kullanılır.
 pub const VERSION_LEGACY: u16 = 2;
-/// Güncel format: Kaotik payload'da KDF byte (Argon2id önerilir).
+/// v3 (eski): Kaotik payload'da KDF byte (Argon2id önerilir).
 pub const VERSION_CURRENT: u16 = 3;
 /// AES chunked streaming (büyük dosyalar).
 pub const VERSION_AES_CHUNKED: u16 = 4;
@@ -100,7 +102,7 @@ pub fn write_header<W: Write>(w: &mut W, version: u16, format_byte: u8) -> Resul
     Ok(())
 }
 
-/// (version, format_byte) döner. Eski dosyalar v2, yeni kaotik/aes v3.
+/// (version, format_byte) döner. Etiketli biçimler içindir (v12 etiketsizdir).
 pub fn read_header<R: Read>(r: &mut R) -> Result<(u16, u8)> {
     if &read_array(r)? != MAGIC {
         return Err(Error::Format("Invalid magic".into()));
@@ -212,6 +214,13 @@ pub fn read_encrypted_secret_key<R: Read + ?Sized>(r: &mut R) -> Result<Encrypte
         _ => (2, read_start(&mut (&[first][..]).chain(&mut *r), VERSION_LEGACY)?),
     };
     Ok((version, salt, kdf, nonce, read_rest(r)?))
+}
+
+/// v2 gizli anahtar dosyası (sürüm baytı yok): tuz, nonce, ct. İlk baytı 3 olan bir v2 dosyayı
+/// [`read_encrypted_secret_key`] yeni biçim sanar; çağıran bu durumda bunu da dener.
+pub fn read_encrypted_secret_key_v2<R: Read + ?Sized>(r: &mut R) -> Result<EncryptedSecretKeyPayload> {
+    let (salt, kdf, nonce) = read_start(r, VERSION_LEGACY)?;
+    Ok((2, salt, kdf, nonce, read_rest(r)?))
 }
 
 #[cfg(test)]

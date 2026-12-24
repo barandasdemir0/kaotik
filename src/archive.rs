@@ -129,7 +129,18 @@ impl DirReader {
                 self.buf.extend_from_slice(&e.mtime.to_be_bytes());
                 if !e.is_dir {
                     self.buf.extend_from_slice(&e.size.to_be_bytes());
-                    self.file = Some((File::open(&e.abs)?, e.size, e.rel));
+                    // Tarama ile açma arasında dosya sembolik bağla değiştirilmiş olabilir: bağ
+                    // izlenmez, açılan şeyin hâlâ aynı boyda normal dosya olduğu doğrulanır.
+                    let mut o = std::fs::OpenOptions::new();
+                    o.read(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    let f = o.open(&e.abs)?;
+                    let md = f.metadata()?;
+                    if !md.is_file() || md.len() != e.size {
+                        return Err(io::Error::other(format!("File changed while reading: {}", e.rel)));
+                    }
+                    self.file = Some((f, e.size, e.rel));
                 }
             }
         }
@@ -148,6 +159,11 @@ impl Read for DirReader {
             }
             if let Some((f, left, rel)) = &mut self.file {
                 if *left == 0 {
+                    // Dosya okunurken büyüdüyse sessizce kesilmesin.
+                    let mut extra = [0u8; 1];
+                    if f.read(&mut extra)? != 0 {
+                        return Err(io::Error::other(format!("File changed while reading: {rel}")));
+                    }
                     self.file = None;
                     continue;
                 }
@@ -168,7 +184,20 @@ impl Read for DirReader {
     }
 }
 
-/// Arşivdeki yolu güvenli bir göreli yola çevirir; tehlikeli her biçimde `None`.
+/// Windows'un ayrılmış aygıt adı mı (`NUL`, `CON`, `COM1.txt`, `lpt²` …)? Bu adlar her klasörde
+/// aygıtı gösterir: yazılan veri dosyaya değil aygıta gider.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split(['.', ':']).next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let port = |pre: &str| {
+        stem.strip_prefix(pre)
+            .is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT")
+}
+
+/// Arşivdeki yolu güvenli bir göreli yola çevirir; mutlak yol, `..`, ayırıcı, denetim karakteri ve
+/// (Windows'ta) aygıt adı içeren yolda `None`. Aygıt adları yalnızca Windows'ta reddedilir: başka sistemlerde sıradan
+/// dosya adıdır ve oralarda yazılmış arşivler açılmaya devam eder.
 pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
     if p.is_empty() || p.len() > MAX_PATH {
         return None;
@@ -180,7 +209,8 @@ pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
             || c == ".."
             || c.len() > MAX_COMPONENT
             || c.contains(['\\', ':', '\0'])
-            || c.chars().any(|ch| ch.is_control());
+            || c.chars().any(|ch| ch.is_control())
+            || (cfg!(windows) && is_windows_device_name(c));
         if bad {
             return None;
         }
@@ -201,12 +231,9 @@ pub fn extract<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         MAGIC_V1 => false,
         _ => return Err(bad("header")),
     };
-    // En baştan 0700: açma sürerken de sonra da içerik diğer kullanıcılara kapalıdır.
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut dir = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.create(dest)?;
+    // En baştan 0700: açma sürerken de sonra da içerik diğer kullanıcılara kapalıdır. `dest` varsa
+    // hata: yalnızca bu çağrının oluşturduğu klasör silinir, aynı ada yarışan başka bir işinki değil.
+    private_dir(dest)?;
     let res = extract_entries(r, dest, has_time);
     if res.is_err() {
         let _ = std::fs::remove_dir_all(dest);
@@ -246,7 +273,7 @@ fn extract_entries<R: Read>(mut r: R, dest: &Path, has_time: bool) -> Result<(u6
             return Err(bad(&format!("missing parent folder for {name:?}")));
         }
         if tag == TAG_DIR {
-            std::fs::create_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
+            private_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
             set_mode(&path, mode | 0o700)?;
             if let Some(t) = mtime {
                 dir_times.push((path.clone(), t));
@@ -256,9 +283,12 @@ fn extract_entries<R: Read>(mut r: R, dest: &Path, has_time: bool) -> Result<(u6
         }
         let mut left = u64::from_be_bytes(read_array(&mut r).map_err(cut_off)?);
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            // Dosyanın kendi izinleri ancak tamamlanınca verilir.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts
                 .open(&path)
                 .map_err(|_| bad(&format!("duplicate or invalid file {name:?}")))?;
             while left > 0 {
@@ -283,6 +313,14 @@ fn extract_entries<R: Read>(mut r: R, dest: &Path, has_time: bool) -> Result<(u6
         set_dir_mtime(p, *t);
     }
     Ok((dirs, files))
+}
+
+fn private_dir(p: &Path) -> std::io::Result<()> {
+    #[allow(unused_mut)]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
 }
 
 fn set_dir_mtime(p: &Path, t: i64) {
@@ -341,6 +379,13 @@ mod tests {
     #[test]
     fn path_limits_and_time_conversion() {
         assert!(safe_rel_path("").is_none());
+        for n in ["CON", "nul", "Com1.txt", "LPT²", "aux .log", "CONIN$"] {
+            assert!(is_windows_device_name(n), "{n}");
+            assert_eq!(safe_rel_path(&format!("d/{n}")).is_none(), cfg!(windows), "{n}");
+        }
+        for n in ["CONSOLE", "COM10", "nul_", "a.con", "LPT"] {
+            assert!(!is_windows_device_name(n), "{n}");
+        }
         let comp = "a".repeat(MAX_COMPONENT);
         assert!(safe_rel_path(&comp).is_some());
         assert!(safe_rel_path(&format!("{comp}a")).is_none());

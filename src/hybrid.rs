@@ -3,7 +3,8 @@
 //! Tasarım ilkesi: **iki bağımsız matematik problemine birden** dayanmak. Saldırganın
 //! hem eliptik eğriyi (X25519 / Ed25519) **hem de** kafes problemini (ML-KEM-1024 /
 //! ML-DSA-87, NIST FIPS 203/204, en yüksek güvenlik kategorisi 5) kırması gerekir.
-//! Biri ileride kırılsa bile diğeri korumaya devam eder.
+//! Biri ileride kırılsa bile diğeri korumaya devam eder. Dosya şifrelemede (seal v5/v7) üçüncü,
+//! kod tabanlı bir aile de eklenir: HQC-256.
 //!
 //! | İşlev | Algoritma |
 //! |-------|-----------|
@@ -62,13 +63,35 @@ pub const KEM_SECRET_LEN: usize = 32 + MLKEM_SEED_LEN;
 pub const KEM_CIPHERTEXT_LEN: usize = 32 + MLKEM_CT_LEN;
 /// Gizli (rastgeleden ayırt edilemez) şifreli metin: Elligator 2 temsilcisi + Kemeleon.
 pub const STEALTH_CT_LEN: usize = 32 + crate::stealth::KEMELEON_LEN;
-/// HQC-256 (FIPS 207, kod tabanlı — üçüncü bağımsız matematik ailesi) açık anahtarı.
+/// HQC-256 (NIST seçimi, FIPS 207 olarak planlanıyor; kod tabanlı — üçüncü bağımsız matematik ailesi) açık anahtarı.
 pub const HQC_PUBLIC_LEN: usize = hqc_kem::hqc256::PUBLIC_KEY_SIZE;
 /// HQC-256 şifreli metni: u (7205 bayt, n = 57637 bit) || v (7200 bayt) || tuz (16 bayt).
 pub const HQC_CT_LEN: usize = hqc_kem::hqc256::CIPHERTEXT_SIZE;
 /// u'nun son baytı: üst 3 biti dolgudur (57637 = 7205·8 − 3). Gizli kipte rastgele doldurulur.
 const HQC_U_LAST: usize = 7204;
 const HQC_PAD_MASK: u8 = 0xE0;
+/// HQC-256 açık anahtarında `s` vektörünün başı (önce 32 baytlık tohum gelir).
+const HQC_S_START: usize = 32;
+
+/// `u`'nun 57637 anlamlı bitinin paritesi (dolgu bitleri hariç). `v` için `s` de aynı düzende.
+fn hqc_vec_parity(v: &[u8]) -> u8 {
+    let x = v[..HQC_U_LAST].iter().fold(v[HQC_U_LAST] & !HQC_PAD_MASK, |a, b| a ^ b);
+    (x.count_ones() & 1) as u8
+}
+
+/// `u ← u + J`, J = 1 + x + … + x^(n−1) (anlamlı bitlerin tümü). n tek olduğundan pariteyi çevirir.
+///
+/// Neden: F₂[x]/(xⁿ−1)'de x = 1'de değerlendirme halka homomorfizmasıdır; `u = r₁ + h·r₂` ve
+/// ağırlıklar tek (r₁, r₂, e: 149; x, y: 131) olduğundan parite(u) = 1 + parite(h) = parite(s) olur: açık anahtarı bilen
+/// her v5 dosyayı rastgele bayttan (1 bit/dosya) ayırt eder. Şifreleyici J'yi yarı olasılıkla ekler,
+/// çözücü pariteyi `s`'ninkine getirip çıkarır; böylece parite düzgün dağılır. HQC'de (xⁿ−1)/(x−1)
+/// indirgenemez seçildiğinden başka böyle bir doğrusal işlev yoktur.
+fn hqc_flip_u(u: &mut [u8]) {
+    for b in &mut u[..HQC_U_LAST] {
+        *b ^= 0xFF;
+    }
+    u[HQC_U_LAST] ^= !HQC_PAD_MASK;
+}
 /// Üç aileli gizli şifreli metin: [`STEALTH_CT_LEN`] || HQC-256 (dolgu bitleri rastgele).
 pub const STEALTH3_CT_LEN: usize = STEALTH_CT_LEN + HQC_CT_LEN;
 pub const SIGN_PUBLIC_LEN: usize = 32 + MLDSA_VK_LEN;
@@ -92,6 +115,13 @@ fn random_array<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
 /// Yeni rastgele 256-bit simetrik anahtar.
 pub fn generate_key() -> Result<SecretBox<KEY_LEN>> {
     random_box()
+}
+
+/// Kaotik'in kendi imza bağlamları `kaotik` ile başlar (dosya imzası, ratchet ön anahtarı, grup …).
+/// Genel imza API'leri (FFI, wasm) bunları dışarıdan imzalatmaz: aynı kimlik anahtarıyla uygulama
+/// verisi imzalanırken kütüphane içi bir ileti üretilemesin.
+pub fn is_internal_context(ctx: &[u8]) -> bool {
+    ctx.starts_with(b"kaotik")
 }
 
 /// Ham anahtarla kimlik doğrulamalı şifreleme. `aad` şifrelenmez ama doğrulanır
@@ -134,18 +164,22 @@ pub struct HybridKemSecretKey {
     hqc_seed: Option<SecretBox<32>>,
     /// Tohumdan bir kez üretilen HQC çözme anahtarı (kendi `Drop`'unda silinir).
     hqc_dk: std::sync::OnceLock<Box<hqc_kem::hqc256::DecapsulationKey>>,
+    /// v3 gizli anahtar / v4 kart: yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar.
+    committed: bool,
 }
 
 /// Her alanı kendi `Drop`'unda silinir.
 impl ZeroizeOnDrop for HybridKemSecretKey {}
 
-/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3 kartlarda vardır;
+/// Hibrit KEM açık anahtarı; karşı tarafa paylaşılır. `hqc` yalnızca v3/v4 kartlarda vardır;
 /// kimlik ve parmak izi ([`to_bytes`](Self::to_bytes)) onu kapsamaz.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridKemPublicKey {
     x25519: [u8; 32],
     mlkem: Vec<u8>,
     hqc: Option<Vec<u8>>,
+    /// v4 kart: bu alıcıya yalnızca dosya anahtarına bağlı (v6/v7) dosya yazılır.
+    committed: bool,
 }
 
 /// FIPS 203 ML-KEM.KeyGen_internal(d, z): 64 baytlık tohum `d || z`. Gizli anahtar düşerken
@@ -173,10 +207,10 @@ fn mlkem_encaps(ek: &[u8]) -> Result<(Vec<u8>, SecretBox<32>)> {
 
 impl HybridKemSecretKey {
     pub fn generate() -> Result<Self> {
-        Ok(Self { x25519: random_box()?, mlkem_seed: random_box()?, hqc_seed: None, hqc_dk: Default::default() })
+        Ok(Self { x25519: random_box()?, mlkem_seed: random_box()?, hqc_seed: None, hqc_dk: Default::default(), committed: false })
     }
 
-    /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). İki bileşenin
+    /// 32 baytlık ana tohumdan belirlenimci anahtar (kâğıt yedek: tohum yeter). Üç bileşenin
     /// tohumu HKDF-SHA512 ile bağımsız türetilir.
     pub fn from_master_seed(seed: &[u8; 32]) -> Self {
         fn part<const N: usize>(hk: &Hkdf<Sha512>, label: &[u8]) -> SecretBox<N> {
@@ -187,13 +221,24 @@ impl HybridKemSecretKey {
         clean_stack(|| {
             let hk = Hkdf::<Sha512>::new(Some(b"kaotik-kem-seed-v1"), seed);
             let (x25519, mlkem_seed) = (part(&hk, b"x25519"), part(&hk, b"ml-kem-1024"));
-            Self { x25519, mlkem_seed, hqc_seed: Some(part(&hk, b"hqc-256")), hqc_dk: Default::default() }
+            Self { x25519, mlkem_seed, hqc_seed: Some(part(&hk, b"hqc-256")), hqc_dk: Default::default(), committed: false }
         })
     }
 
-    /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2 anahtarlar)?
+    /// Anahtarın HQC-256 bileşeni var mı (ana tohumdan türetilmiş v2/v3 anahtarlar)?
     pub fn has_hqc(&self) -> bool {
         self.hqc_seed.is_some()
+    }
+
+    /// Yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açan anahtar (v3 gizli anahtar).
+    pub fn requires_commitment(&self) -> bool {
+        self.committed
+    }
+
+    /// Anahtarı "yalnızca bağlı dosyalar" kipine alır; açık anahtarı da bunu taşır.
+    pub fn with_commitment(mut self) -> Self {
+        self.committed = true;
+        self
     }
 
     fn hqc_dk(&self) -> Option<&hqc_kem::hqc256::DecapsulationKey> {
@@ -209,7 +254,7 @@ impl HybridKemSecretKey {
         let x_pub = x25519_dalek::x25519(**self.x25519, x25519_dalek::X25519_BASEPOINT_BYTES);
         let ek = mlkem_keypair(&self.mlkem_seed).public_key().as_slice().to_vec();
         let hqc = self.hqc_dk().map(|dk| dk.encapsulation_key().as_ref().to_vec());
-        HybridKemPublicKey { x25519: x_pub, mlkem: ek, hqc }
+        HybridKemPublicKey { x25519: x_pub, mlkem: ek, hqc, committed: self.committed }
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
@@ -221,7 +266,7 @@ impl HybridKemSecretKey {
             return Err(Error::Format("Invalid KEM secret key length".into()));
         }
         let (x, s) = b.split_at(32);
-        Ok(Self { x25519: secret_box(x), mlkem_seed: secret_box(s), hqc_seed: None, hqc_dk: Default::default() })
+        Ok(Self { x25519: secret_box(x), mlkem_seed: secret_box(s), hqc_seed: None, hqc_dk: Default::default(), committed: false })
     }
 
     /// Kapsüllenmiş anahtarı açar ve ortak 32 baytlık sırrı döndürür.
@@ -274,14 +319,20 @@ impl HybridKemSecretKey {
     /// İki aşamalı açma için: hibrit sır `ss_h` ([`decapsulate_stealth`](Self::decapsulate_stealth)
     /// ile `ct_h`'den) zaten biliniyorsa HQC kısmını ekleyip üç aileli sırrı verir.
     pub fn decapsulate_hqc3(&self, ss_h: &[u8; 32], ct_h: &[u8], ct_q: &[u8]) -> Result<SecretBox<32>> {
-        let dk = self.hqc_dk().ok_or_else(|| Error::Format("This file needs the key's HQC part (v2 key from its seed)".into()))?;
+        let dk = self.hqc_dk().ok_or_else(|| Error::Format("This file needs the key's HQC part (a v2/v3 key made from a seed)".into()))?;
         if ct_q.len() != HQC_CT_LEN {
             return Err(crypto_err());
         }
         let mut q = Zeroizing::new(ct_q.to_vec());
         q[HQC_U_LAST] &= !HQC_PAD_MASK;
+        // Gerçek `u`'nun paritesi her zaman `s`'ninkidir: tutmuyorsa şifreleyici J eklemiştir.
+        // Eski dosyalarda tutar ve hiçbir şey değişmez.
+        let pk_q = dk.encapsulation_key();
+        if hqc_vec_parity(&q) != hqc_vec_parity(&pk_q.as_ref()[HQC_S_START..]) {
+            hqc_flip_u(&mut q);
+        }
         let ct = hqc_kem::hqc256::Ciphertext::try_from(&q[..]).map_err(|_| crypto_err())?;
-        Ok(clean_stack(|| combine3(&ss_h[..], dk.decapsulate(&ct).as_ref(), ct_h, &q, dk.encapsulation_key().as_ref())))
+        Ok(clean_stack(|| combine3(&ss_h[..], dk.decapsulate(&ct).as_ref(), ct_h, &q, pk_q.as_ref())))
     }
 }
 
@@ -343,16 +394,31 @@ impl HybridKemPublicKey {
         ct.extend_from_slice(ct_q.as_ref());
         let mut pad = [0u8; 1];
         random_bytes(&mut pad)?;
+        // Bit 0: J eklensin mi (parite gizleme, bkz. `hqc_flip_u`); üst 3 bit: dolgu.
+        if pad[0] & 1 == 1 {
+            hqc_flip_u(&mut ct[start..]);
+        }
         ct[start + HQC_U_LAST] |= pad[0] & HQC_PAD_MASK;
         Ok((ct, ss_h, ss))
     }
 
-    /// HQC bileşeni var mı (v3 kart)?
+    /// HQC bileşeni var mı (v3/v4 kart)?
     pub fn has_hqc(&self) -> bool {
         self.hqc.is_some()
     }
 
-    /// HQC-256 açık anahtarı (v3 kart).
+    /// Alıcı yalnızca dosya anahtarına bağlı (v6/v7) dosyaları açar mı (v4 kart)?
+    pub fn requires_commitment(&self) -> bool {
+        self.committed
+    }
+
+    /// v4 kart: bu alıcıya yazılan dosyalar dosya anahtarına bağlanır.
+    pub fn with_commitment(mut self) -> Self {
+        self.committed = true;
+        self
+    }
+
+    /// HQC-256 açık anahtarı (v3/v4 kart).
     pub fn hqc_bytes(&self) -> Option<&[u8]> {
         self.hqc.as_deref()
     }
@@ -378,7 +444,7 @@ impl HybridKemPublicKey {
         mlkem_ek(&b[32..])?;
         let mut x = [0u8; 32];
         x.copy_from_slice(&b[..32]);
-        Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None })
+        Ok(Self { x25519: x, mlkem: b[32..].to_vec(), hqc: None, committed: false })
     }
 
     /// Bu açık anahtara ortak sır kapsüller: `(ciphertext, shared_secret)`.
@@ -572,6 +638,37 @@ fn bind_message(msg: &[u8], ctx: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// parite(u) açık anahtardan belli olmamalı: J'li ve J'siz kapsüller aynı sıklıkta, ikisi de açılır.
+    /// J'siz olan (eski v5 dosyaları) bayt bayt değişmeden açılır.
+    #[test]
+    fn hqc_u_parity_is_hidden_and_both_kinds_open() {
+        let sk = HybridKemSecretKey::from_master_seed(&[3u8; 32]);
+        let pk = sk.public_key();
+        let s_par = hqc_vec_parity(&pk.hqc_bytes().unwrap()[HQC_S_START..]);
+        let (mut same, mut flipped) = (0, 0);
+        for _ in 0..64 {
+            let (ct, ss_h, ss) = pk.encapsulate_stealth3().unwrap();
+            let q = &ct[STEALTH_CT_LEN..];
+            if hqc_vec_parity(q) == s_par {
+                same += 1;
+            } else {
+                flipped += 1;
+            }
+            assert!(sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], q).unwrap() == ss);
+            // Diğer türü de dene: J'yi elle eklemek/çıkarmak aynı sırrı verir (çözücü düzeltir).
+            let mut other = q.to_vec();
+            hqc_flip_u(&mut other);
+            assert!(sk.decapsulate_hqc3(&ss_h, &ct[..STEALTH_CT_LEN], &other).unwrap() == ss);
+        }
+        // 64 denemede iki türden biri 8 ya da daha az çıkarsa (rastlantıyla olasılığı ≈ 2⁻³⁰) çevirme bozuktur.
+        assert!(same > 8 && flipped > 8, "same {same}, flipped {flipped}");
+        // J tam 57637 bit: dolgu bitlerine dokunmaz, pariteyi çevirir.
+        let mut z = vec![0u8; HQC_CT_LEN];
+        hqc_flip_u(&mut z);
+        assert_eq!((z[HQC_U_LAST] & HQC_PAD_MASK, hqc_vec_parity(&z), z[HQC_U_LAST + 1]), (0, 1, 0));
+        assert_eq!(z[..=HQC_U_LAST].iter().map(|b| b.count_ones()).sum::<u32>(), 57637);
+    }
 
     #[test]
     fn hqc_three_family_roundtrip_and_pad_bits() {
