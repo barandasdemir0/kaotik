@@ -749,6 +749,59 @@ mod tests {
         assert_eq!(chaff_unpack(&c, PW).unwrap_err(), "Malformed chaff header");
     }
 
+    /// CHFF2 dosyası (sürüm 3 öncesi, yük şifresiz) yalnızca kendi parolasıyla açılır.
+    #[test]
+    fn chaff_v2_file_still_opens() {
+        let old = include_bytes!("../tests/fixtures/msg.chff2");
+        assert_eq!(chaff_unpack(old, "kX9#vL2qT!m8Rz4$wP7n").unwrap(), include_bytes!("../tests/fixtures/msg.bin"));
+        assert!(chaff_unpack(old, BAD).is_err());
+    }
+
+    /// Yükün anahtarı parola anahtarından türer (beklenen değer Python `hmac` ile hesaplandı).
+    #[test]
+    fn chaff_payload_key_known_answer() {
+        let hex: String = chaff3_enc_key(&[7; 32]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "e85edca9587327b099fdff4247fa4772d34654516365d878a4d820e412cf93f8");
+    }
+
+    /// Karıştırma her sırayı üretebilmeli (paket yerinde de kalabilir): iki gerçek paket iki sırada da görülür.
+    #[test]
+    fn chaff_packets_are_shuffled_uniformly() {
+        let mut seen = [false; 2];
+        for _ in 0..40 {
+            let c = chaff_pack(&[1; 600], PW, 0).unwrap();
+            seen[usize::from(c[41])] = true;
+            if seen == [true; 2] {
+                return;
+            }
+        }
+        panic!("only one order in 40 runs: {seen:?}");
+    }
+
+    /// Eşzamanlı iki şifreleme aynı tohumu kullandıysa her dosya kendi tohumunu bulur; okunamayan
+    /// geçmiş "tohum yok" sayılmaz.
+    #[test]
+    fn mutation_history_keeps_every_seed() {
+        let dir = std::env::temp_dir().join(format!("kaotik-mutstate-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert_eq!(read_mutation_seed(&dir).unwrap(), None);
+        record_mutation(&dir, &a, None).unwrap();
+        assert_eq!(fs::read(dir.join(MUTATION_STATE_FILE)).unwrap(), a);
+        record_mutation(&dir, &b, Some(&a)).unwrap();
+        assert_eq!(fs::read(dir.join(MUTATION_STATE_FILE)).unwrap(), [a, b].concat());
+        record_mutation(&dir, &c, Some(&a)).unwrap();
+        for (file, seed) in [(a, None), (b, Some(a)), (c, Some(a))] {
+            assert_eq!(mutation_seed_for(&dir, &file).unwrap(), seed);
+        }
+        assert_eq!(read_mutation_seed(&dir).unwrap(), Some(c));
+        fs::remove_file(dir.join(MUTATION_STATE_FILE)).unwrap();
+        fs::create_dir(dir.join(MUTATION_STATE_FILE)).unwrap();
+        assert!(read_mutation_seed(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Acil durum anahtarı bayrağı kapalıysa saklı özet doğru olsa bile açılmaz.
     #[test]
     fn deadman_flag_disables_the_emergency_key() {
