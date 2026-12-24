@@ -508,6 +508,20 @@ mod tests {
 
     /// Kuyruktan başlık arama dosyanın yalnızca arka yarısını okur (başlık yarıdan uzun olamaz);
     /// boş dosyada hemen döner.
+    /// Yazıcının seçtiği her yerleşim okuyucunun kurallarına uyar ve hiçbir parça açıkta kalmaz.
+    #[test]
+    fn every_new_layout_is_readable() {
+        let lens = (0..9000u64).map(|n| n * 4096 + n % 3).chain((25..64).flat_map(|b| [(1 << b) - 1, 1 << b, (1 << b) + 1]));
+        for len in lens {
+            for percent in 1..=100 {
+                let l = Layout::new(len, percent).unwrap();
+                assert!(l.g >= 1 && l.m >= 1 && l.k >= 1 && l.k + l.m <= 255, "{len} {percent} {l:?}");
+                assert!(l.shards() <= l.g * l.k && l.shards() as u128 * l.s as u128 >= u128::from(len), "{len} {percent}");
+            }
+        }
+        assert!(Layout::new(1, 0).is_err() && Layout::new(1, 101).is_err());
+    }
+
     #[test]
     fn tail_scan_reads_only_the_back_half() {
         struct Counted(Cursor<Vec<u8>>, u64);
@@ -690,6 +704,34 @@ mod tests {
                 let mut out = Vec::new();
                 repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap();
                 assert_eq!(out, d, "lost {a},{b}");
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Parça sayısı yerine **her** değer: 64 bitlik bölme çözücüyü kilitler, kanıt ise bölümün ne
+    /// olduğuna dayanmaz (gerçek sonuç bu değerlerden biridir).
+    fn any_quotient(_: u64, d: u64) -> u64 {
+        assert!(d != 0);
+        kani::any()
+    }
+
+    /// `.krep` başlığı doğrulanmadan önce okunan sabit alanlar: hangi baytlar gelirse gelsin panik ve
+    /// taşma yoktur; kabul edilen yerleşim sınırların içindedir.
+    #[kani::proof]
+    #[kani::stub(u64::div_ceil, any_quotient)]
+    fn parse_layout_never_panics() {
+        let h: [u8; FIXED] = kani::any();
+        if let Some(l) = parse_layout(&h) {
+            assert!((1..=1 << 20).contains(&l.s));
+            assert!(l.g >= 1 && l.m >= 1 && l.k + l.m <= 255);
+            // Dosyada başlığın iki kopyası durur: toplamı da taşmaz.
+            if let Some(hl) = l.checked_header_len() {
+                assert!(hl > FIXED + 32 && hl.checked_mul(2).is_some());
             }
         }
     }

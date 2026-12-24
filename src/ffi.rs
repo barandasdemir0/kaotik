@@ -818,6 +818,7 @@ mod tests {
             assert_eq!(kaotik_seal_to(pk.ptr, pk.len, msg.as_ptr(), msg.len(), ptr::null(), 0, &mut ct), KAOTIK_OK);
             assert_eq!(kaotik_open_from(sk.ptr, sk.len, ct.ptr, ct.len, ptr::null(), 0, &mut pt), KAOTIK_OK);
             assert_eq!(bytes(&pt), msg);
+            kaotik_buf_free(&mut pt); // çağrı, dolu tamponu boşaltmadan üzerine yazar
             // Kısa anahtar → argüman hatası, taşma yok
             assert_eq!(kaotik_seal(msg.as_ptr(), 5, msg.as_ptr(), 5, ptr::null(), 0, &mut pt), KAOTIK_ERR_ARG);
             for b in [&mut sk, &mut pk, &mut ct, &mut pt] {
@@ -890,5 +891,25 @@ mod tests {
                 kaotik_buf_free(x);
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// C'den gelen (işaretçi, uzunluk): NULL hiçbir uzunlukta okunmaz, uzunluk 0 ise işaretçiye hiç
+    /// bakılmaz, geçerli tamponda dilim tam olarak verilen bölgedir.
+    #[kani::proof]
+    fn input_never_reads_outside() {
+        let len: usize = kani::any();
+        // SAFETY: `input` NULL'u ve 0 uzunluğu kendisi eler; kanıtlanan budur.
+        assert!(unsafe { input(ptr::null(), len) }.is_none_or(|s| s.is_empty() && len == 0));
+        let dangling: *const u8 = ptr::without_provenance(kani::any());
+        assert!(unsafe { input(dangling, 0) }.is_some_and(<[u8]>::is_empty));
+        let buf: [u8; 8] = kani::any();
+        kani::assume(len <= buf.len());
+        let s = unsafe { input(buf.as_ptr(), len) }.unwrap();
+        assert!(s.len() == len && (len == 0 || s[len - 1] == buf[len - 1]));
     }
 }

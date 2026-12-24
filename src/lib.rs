@@ -13,6 +13,7 @@
 mod cascade;
 pub mod chaotic;
 pub mod crypto;
+mod ctgrind;
 pub mod entropy;
 pub mod error;
 pub mod format;

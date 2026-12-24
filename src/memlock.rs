@@ -105,7 +105,7 @@ fn unlock(p: *const u8, n: usize) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod sys {
     pub fn page_size() -> usize {
         // SAFETY: yan etkisiz sorgu.
@@ -123,7 +123,7 @@ mod sys {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod sys {
     /// Windows'un desteklediği tüm mimarilerde (x86, x64, ARM64) sayfa 4 KiB'dir.
     pub fn page_size() -> usize {
@@ -141,7 +141,8 @@ mod sys {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+// Miri `mlock` / `VirtualLock` bilmez: orada kilit yok sayılır, sıfırlama ve sayaçlar yine sınanır.
+#[cfg(any(miri, not(any(unix, windows))))]
 mod sys {
     pub fn page_size() -> usize {
         4096
@@ -163,7 +164,7 @@ mod tests {
         let b = Locked::read_file(path.to_str().unwrap()).unwrap();
         assert_eq!(&b[..], b"gizli anahtar");
         // Küçük tampon RLIMIT_MEMLOCK içinde kalır (Linux varsayılanı ≥ 64 KiB).
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(miri)))]
         assert!(b.is_locked());
         drop(b);
         std::fs::remove_file(path).unwrap();

@@ -1,0 +1,33 @@
+# scripts/ctgrind.sh için izin listesi: işlev adı deseni | neden sızıntı değil (ya da bilinen sınır).
+# "ad" zincirin herhangi bir yerinde, "=ad" yalnızca hatanın çıktığı işlevin kendisinde aranır;
+# "a < b" ise b'nin altındaki a demektir. İçinde gizli hesap yapan bir işleve "=" siz izin vermeyin:
+# altındaki her şey denetimden çıkar. Adlar parça olarak aranır (*ad*). Yeni satır eklemeden önce koda bakın.
+
+# Zaten açık olan değerler
+sample_matrix_A | ML-KEM: A matrisi açık anahtardaki rho'dan üretilir
+matrix_flat | ML-DSA: A matrisi açık anahtardaki rho'dan üretilir
+elligator_encode | geçici AÇIK anahtar ve dosyaya yazılan temsilci (stealth.rs modül notu)
+=mem < stealth_ephemeral | burulma noktasının dizini gönderilen u-koordinatından hesaplanabilir
+kemeleon_encode | şifreli metin ve dosyaya yazılan sayıdan geri okunan rastgelelik
+HybridVerifyingKey*verify | imzanın çıkmadan önce doğrulanması: imza, ileti ve açık anahtar açıktır
+
+# Sonucu zaten görünen tek kararlar
+=AeadInPlace*decrypt_in_place_detached | AEAD etiketi doğru mu (karşılaştırma sabit süreli, sonuç açık)
+=decrypt_in_place | aynı karar
+=branch < decrypt_in_place | aynı kararın `?` ile yayılması
+=chacha20poly1305*Cipher*decrypt_inout_detached | AEAD etiketi doğru mu
+=HybridSigningKey*sign | imzanın kendi doğrulaması geçti mi
+=HybridKem*capsulate | X25519 ortak sırrı sıfır mı (karşılaştırma sabit süreli); hqc onay etiketi
+
+# Standardın öngördüğü reddetme örneklemesi: yalnızca ATILAN adayların sayısı görünür
+rejection_sample_less_than_eta | FIPS 204 ExpandS
+=sample_four_error_ring_elements | ExpandS: "yeterince katsayı bulundu mu"
+vector_infinity_norm_exceeds < sign_internal | FIPS 204 imza döngüsü: norm denetimi
+serialize < sign_internal | imzaya yazılan ipucu (h)
+sample_challenge_ring_element < sign_internal | c, imzadaki c̃ özetinden üretilir
+=sign_internal | norm denetiminin sonucu
+=sample_fixed_wt_rej_many | HQC: "toplu adaylar yetti mi" (yetmeme olasılığı < 2^-162)
+
+# Bilinen sınır (src/chaotic.README.md, "Sabit zamanlılık"): kaotik katmanın Fisher–Yates karıştırması
+fill_fy < kaotik*chaotic | seçimler gizli dizinin % (i + 1) kalanı
+permute < kaotik*chaotic | gizli konumlarla yer değiştirme (unpermute dahil)

@@ -845,8 +845,13 @@ dependencies = [
 name = "kaotik-fuzz"
 version = "0.0.0"
 dependencies = [
+ "hmac 0.12.1",
  "kaotik",
+ "libc",
  "libfuzzer-sys",
+ "sha2 0.10.9",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

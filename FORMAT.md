@@ -20,7 +20,8 @@ belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve
 4. [İnkâr edilebilir dosya](#4-inkâr-edilebilir-dosya)
 5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4), [seal v5 (üç aile)](#5b-anahtarlı-dosya-seal-v5-üç-matematik-ailesi)
    ve [seal v6/v7 (dosya anahtarına bağlı)](#5c-anahtarlı-dosya-seal-v6--v7-dosya-anahtarına-bağlı)
-6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm)
+6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm),
+   [tek parça kutu ve KKEY](#6c-tek-parça-kutu-ve-parolalı-gizli-anahtar-kkey)
 7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
 8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
 9. [Zaman kilidi (.ktl)](#9-zaman-kilidi-ktl)
@@ -362,7 +363,26 @@ son_kullanma)[..4]` (Shamir, GF(2⁸), `src/shamir.rs`).
   PIN varsa `a = Argon2id(PIN, tuz, m, t, p)`; TPM yetkisi `derive(a, "kaotik-tpm-auth-v1", "")`'nın
   ilk 16 baytının küçük harfli onaltılık yazımı (32 karakter; `derive`: §5b); politika PCR'de `PolicyPCR`
   (+ PIN'de `PolicyPassword`). `gövde = XChaCha20-Poly1305(derive(T || a, "kaotik-tpm-file-key-v1", ""),
-  AAD = gövdeden önceki tüm baytlar, gizli anahtar dosyası)` (`hybrid::seal` biçimi).
+  AAD = gövdeden önceki tüm baytlar, gizli anahtar dosyası)` (§6c'deki kutu biçimi).
+
+Mühürlü nesnenin üst anahtarı saklanmaz, her seferinde yeniden türetilir: sahip hiyerarşisinde
+`tpm2_createprimary -C o -g sha256 -G ecc` (tpm2-tools varsayılan ECC P-256 depolama şablonu).
+
+## 6c. Tek parça kutu ve parolalı gizli anahtar (KKEY)
+
+**Kutu** (`hybrid::seal`; KKEY, KTPM ve oturum kayıtları kullanır):
+
+```
+kutu(anahtar, AAD, m) = 1 || nonce(24 rastgele) || XChaCha20-Poly1305(anahtar, nonce, 1 || AAD, m)
+```
+
+**KKEY** (`keygen --protect`): gizli dosya (KPQS ya da KSGS) parolayla kilitlenir. Parola olduğu gibi
+kullanılır (§1'deki komut satırı dönüşümü **yoktur**); maliyet dosyada yazar.
+
+```
+başlık = "KKEY" || 1 || tuz(32) || m(u32 BE, KiB) || t(u32 BE) || p(u32 BE)
+dosya  = başlık || kutu(Argon2id(parola, tuz, m, t, p), AAD = başlık, gizli dosya)
+```
 
 ## 7. Klasör arşivi (KDIR v2)
 
@@ -406,11 +426,14 @@ anahtar = SHA-512("kaotik-timelock-v1" || N || u64 BE T || b(256 bayt BE))[0..32
 akış    = §5'teki akış; AAD sonu "kaotik seal v4" yerine "kaotik timelock v1" || ilk 269 bayt
 ```
 
+Akışın düz metni dosyanın kendisidir: §2'nin çerçeveleri **yoktur** (dolgu da yok; boyut görünür).
+
 ## 10. Test vektörleri
 
 | Ne | Nerede |
 |---|---|
 | §1–§3'ün kendisi: v12 dosyası yalnızca bu belgedeki adımlarla (kütüphanenin çözücüsü olmadan) açılır | `tests/format_spec.rs` |
+| §2, §5–§6c, §8, §9: bağımsız ikinci uygulama (Python + OpenSSL, HQC-256 dâhil; Kaotik kodu yok) test dosyalarını ve ikilinin yeni yazdıklarını açar | `scripts/spec_decode.py` |
 | Her biçimden bilinen dosyalar (parola `kX9#vL2qT!m8Rz4$wP7n`, test anahtarları) | `tests/fixtures/`, açıklama `tests/fixtures/README.md`; `scripts/compat_check.sh` hepsini açar |
 | Elligator 2 eşlemesi: RFC 9380 Ek J.4 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |
 | ML-KEM sıkıştırması (FIPS 203), tüm girdiler | `src/stealth.rs` → `compression_matches_fips203_exhaustively` |

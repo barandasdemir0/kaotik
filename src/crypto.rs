@@ -134,7 +134,10 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
 /// zamanlama gürültüsü karıştırılır (bkz. [`crate::entropy`]); biri bozuk ya da arka kapılı olsa
 /// bile diğerleri çıktıyı korur.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    crate::entropy::fill(buf)
+    crate::entropy::fill(buf)?;
+    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+    crate::ctgrind::on_random(buf);
+    Ok(())
 }
 
 pub fn gen_salt() -> Result<[u8; SALT_LEN]> {

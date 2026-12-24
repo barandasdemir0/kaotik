@@ -130,10 +130,17 @@ jobs:
       - name: Use crates.io (fuzz deps are not vendored)
         run: rm .cargo/config.toml
       - run: cargo install cargo-fuzz --locked
+      # Yalnızca bu işin kopyasında: Argon2id'nin maliyeti düşürülür, yoksa parolalı hedefler
+      # dakikada birkaç yüz deneme yapar.
+      - run: fuzz/fast_kdf.sh .
       - name: Fuzz each target for 60s
         run: |
           cd fuzz
-          for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done
+          # Tohum havuzu: her biçimin gerçek örnekleri (tests/fixtures, salt okunur).
+          for t in $(cargo fuzz list); do
+            mkdir -p "corpus/$t"
+            cargo fuzz run "$t" "corpus/$t" ../tests/fixtures -- -max_total_time=60
+          done
 
   # Zamanlama sızıntısı (dudect): S-kutusu, GF(2⁸), Shamir birleştirme, AEAD etiket denetimi.
   # Sabit / rastgele girdi sınıfları arasında Welch t-testi; |t| > 10 üç ölçümde birden → başarısız.
@@ -144,6 +151,81 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
+
+  # Sır izi (ctgrind yöntemi): valgrind gizli baytları izler; bir dal ya da bellek adresi onlara bağlıysa
+  # (izin listesi dışında) başarısız. Bağımlılıkların derlenmiş kodunu da kapsar, gürültüsüzdür.
+  ctgrind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: scripts/ctgrind.sh
+
+  # AddressSanitizer: bağımlılıklar ve C ABI'si dahil bütün testler. `mlock` ASan altında boş bir
+  # işlevdir; onu sınayan test atlanır.
+  asan:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      # `cleanup::leak_path` bilerek serbest bırakmaz (sinyal işleyicisi yolu her an okuyabilir).
+      - run: |
+          echo "leak:leak_path" > "$RUNNER_TEMP/lsan.supp"
+          export LSAN_OPTIONS="suppressions=$RUNNER_TEMP/lsan.supp:print_suppressions=0"
+          export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | head -1)"
+          cargo test --release --offline --features ffi --target x86_64-unknown-linux-gnu -- \
+            --skip dropping_one_buffer_keeps_neighbours_locked
+
+  # Miri: `unsafe` blokların ve C ABI'sinin tanımsız davranış denetimi (yavaş: seçilmiş testler). Hedef
+  # büyük-uçlu s390x: bayt sırası hataları da görülür ve x86'nın `cpuid`'i (Miri desteklemez) gerekmez.
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      # Standart kütüphanenin bağımlılıkları vendored değildir: depo dışında kur.
+      - run: cd "$RUNNER_TEMP" && cargo miri setup --target s390x-unknown-linux-gnu
+      - run: |
+          cargo miri test --offline --features ffi --lib --target s390x-unknown-linux-gnu -- --exact \
+            ffi::tests::ffi_group ffi::tests::ffi_ratchet_session \
+            chaotic::tests::chaos_gen_state_is_wiped_on_drop \
+            memlock::tests::locked_buffer_reads_and_locks \
+            memlock::tests::dropping_one_buffer_keeps_neighbours_locked \
+            shamir::tests::field_axioms
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          # C kaynakları (yalnızca eski PQClean okuyucusu) derlenir ama Miri'de çağrılmaz.
+          CC_s390x_unknown_linux_gnu: cc
+          AR_s390x_unknown_linux_gnu: ar
+          CRATE_CC_NO_DEFAULTS: 1
+
+  # Kaotik koduna hiç dokunmayan ikinci çözücü (yalnızca FORMAT.md), dosya sistemi hataları ve
+  # SIGKILL, rastgele komut dizileri.
+  robustness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y strace swtpm tpm2-tools
+      - run: cargo build --release --offline
+      - name: Independent decoder (FORMAT.md)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install cryptography==50.0.1
+          "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py selftest
+          "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py live target/release/kaotik
+      - name: Fault injection (every 8th fault, random start)
+        run: SAMPLE=8 python3 scripts/fault_inject.py target/release/kaotik
+      - name: Random command sequences
+        run: KAOTIK_SEQ=40 KAOTIK_SEQ_SEED=$GITHUB_RUN_NUMBER cargo test --release --offline --test cli_sequences
 
   # ARM64 (NEON S-kutusu yolu, kaotik altın vektörler, libcrux NEON) qemu altında.
   arm64:
@@ -172,4 +254,4 @@ jobs:
       # Depo klasöründe `cargo install` vendored kaynağa (.cargo/config.toml) takılır: dışarıda kur.
       - name: Install Kani
         run: cd "$RUNNER_TEMP" && cargo install --locked kani-verifier && cargo kani setup
-      - run: cargo kani --output-format terse
+      - run: cargo kani -Z stubbing --features ffi --output-format terse

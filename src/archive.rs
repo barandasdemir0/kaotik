@@ -315,7 +315,7 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         files += 1;
     }
     let mut extra = [0u8; 1];
-    if r.read(&mut extra)? != 0 {
+    if crate::stream::fill(&mut r, &mut extra)? != 0 {
         return Err(bad("trailing data"));
     }
     for (p, t) in dir_times.iter().rev() {

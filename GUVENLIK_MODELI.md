@@ -301,6 +301,14 @@ GF(2⁸) çarpmada t bazen ~7'ye çıkar; ölçülen fark işlem başına ~0,002
 dal yoktur (`cmov`), yani gürültüdür. Bu bir istatistik testidir, kanıt değil; amaç bir gerilemeyi
 CI'da yakalamaktır.
 
+### Sır izi (valgrind)
+`scripts/ctgrind.sh` gizli baytları valgrind'e "tanımsız" bildirir: bir dal ya da bellek adresi onlara
+bağlıysa derlenmiş kodda (bağımlılıklar dahil) yeri gösterilir. KEM (X25519, ML-KEM, HQC), gizli kapsül,
+AEAD, HKDF, Shamir, imza ve kaotik katman kapsanır. İzin verilen yerler tek tek gerekçesiyle
+`scripts/ctgrind.allow` içindedir: açık değerler, zaten görünen kararlar, standardın reddetme
+örneklemesi ve aşağıdaki Fisher–Yates sınırı. x86-64 kodunu, koşulan yollarda sınar; mikromimari
+(güç, spekülatif yürütme) sızıntılarını görmez.
+
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
 - ML-KEM-1024 ve ML-DSA-87 Cryspen **libcrux** ile çalışır (sürüm sabit, `=0.0.13`). ML-KEM'in
@@ -327,8 +335,9 @@ CI'da yakalamaktır.
   bir durumun geri yüklenmesi fark edilmez: depoya yazabilen biri iki kaydın yerini değiştirebilir
   ya da eski kaydı geri koyabilir (alıcı tarafta eski mesaj yeniden açılır). Kayıtları kişiye
   bağlı anahtarlarla ayrı ayrı saklayın ve depoyu yazmaya karşı koruyun.
-- Kaotik katmanın karıştırma ve S-kutusu kurulumu anahtara bağlı bellek erişimi yapar (S-kutusunun
-  kendisi sabit zamanlıdır); bu yalnızca en iç, standart dışı katmanı ilgilendirir.
+- Kaotik katmanın Fisher–Yates karıştırması anahtara bağlı bellek erişimi yapar (S-kutusunun kurulması
+  ve uygulanması sabit zamanlıdır); biçimin parçası olduğundan bayt uyumluluğu bozulmadan kaldırılamaz
+  ve yalnızca en iç, standart dışı katmanı ilgilendirir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
