@@ -6,19 +6,20 @@
 use crate::hybrid::{self, HybridKemPublicKey, HybridKemSecretKey, HybridSigningKey, HybridVerifyingKey};
 use crate::ratchet::{PrekeyBundle, Session};
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 fn js<E: std::fmt::Display>(e: E) -> JsError {
     JsError::new(&e.to_string())
 }
 
-fn key32(k: &[u8]) -> Result<[u8; 32], JsError> {
-    k.try_into().map_err(|_| JsError::new("key must be 32 bytes"))
+fn key32(k: &[u8]) -> Result<Zeroizing<[u8; 32]>, JsError> {
+    k.try_into().map(Zeroizing::new).map_err(|_| JsError::new("key must be 32 bytes"))
 }
 
 /// Gizli + açık anahtar çifti.
 #[wasm_bindgen]
 pub struct KeyPair {
-    secret: Vec<u8>,
+    secret: Zeroizing<Vec<u8>>,
     public: Vec<u8>,
 }
 
@@ -26,7 +27,7 @@ pub struct KeyPair {
 impl KeyPair {
     #[wasm_bindgen(getter)]
     pub fn secret(&self) -> Vec<u8> {
-        self.secret.clone()
+        self.secret.to_vec()
     }
     #[wasm_bindgen(getter)]
     pub fn public(&self) -> Vec<u8> {
@@ -41,12 +42,12 @@ pub fn generate_key() -> Result<Vec<u8>, JsError> {
 
 #[wasm_bindgen]
 pub fn seal(key: &[u8], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, JsError> {
-    hybrid::seal(&key32(key)?, msg, aad).map_err(js)
+    hybrid::seal(&*key32(key)?, msg, aad).map_err(js)
 }
 
 #[wasm_bindgen]
 pub fn open(key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, JsError> {
-    Ok(hybrid::open(&key32(key)?, sealed, aad).map_err(js)?.to_vec())
+    Ok(hybrid::open(&*key32(key)?, sealed, aad).map_err(js)?.to_vec())
 }
 
 #[wasm_bindgen(js_name = hashPassword)]
@@ -62,7 +63,7 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
 #[wasm_bindgen(js_name = kemKeypair)]
 pub fn kem_keypair() -> Result<KeyPair, JsError> {
     let sk = HybridKemSecretKey::generate().map_err(js)?;
-    Ok(KeyPair { public: sk.public_key().to_bytes(), secret: sk.to_bytes().to_vec() })
+    Ok(KeyPair { public: sk.public_key().to_bytes(), secret: sk.to_bytes() })
 }
 
 #[wasm_bindgen(js_name = sealTo)]
@@ -79,7 +80,7 @@ pub fn open_from(secret_key: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>
 #[wasm_bindgen(js_name = signKeypair)]
 pub fn sign_keypair() -> Result<KeyPair, JsError> {
     let sk = HybridSigningKey::generate().map_err(js)?;
-    Ok(KeyPair { public: sk.verifying_key().to_bytes(), secret: sk.to_bytes().to_vec() })
+    Ok(KeyPair { public: sk.verifying_key().to_bytes(), secret: sk.to_bytes() })
 }
 
 #[wasm_bindgen]
@@ -100,7 +101,7 @@ pub fn verify(public_key: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
 pub fn prekey_bundle(identity_secret: &[u8]) -> Result<KeyPair, JsError> {
     let id = HybridSigningKey::from_bytes(identity_secret).map_err(js)?;
     let (bundle, sk) = PrekeyBundle::new(&id).map_err(js)?;
-    Ok(KeyPair { public: bundle.to_bytes(), secret: sk.to_bytes().to_vec() })
+    Ok(KeyPair { public: bundle.to_bytes(), secret: sk.to_bytes() })
 }
 
 /// Paketin sahibinin doğrulama anahtarı (imza geçerliyse). `RatchetSession.initiate` paketin
@@ -156,12 +157,12 @@ impl RatchetSession {
 
     #[wasm_bindgen(js_name = export)]
     pub fn export_state(&self, storage_key: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.inner.export(&key32(storage_key)?).map_err(js)
+        self.inner.export(&*key32(storage_key)?).map_err(js)
     }
 
     #[wasm_bindgen(js_name = import)]
     pub fn import_state(storage_key: &[u8], blob: &[u8]) -> Result<RatchetSession, JsError> {
-        let inner = Session::import(&key32(storage_key)?, blob).map_err(js)?;
+        let inner = Session::import(&*key32(storage_key)?, blob).map_err(js)?;
         Ok(Self { inner, handshake: Vec::new() })
     }
 }
@@ -185,11 +186,11 @@ impl GroupSender {
     }
     #[wasm_bindgen(js_name = export)]
     pub fn export_state(&self, storage_key: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.0.export(&key32(storage_key)?).map_err(js)
+        self.0.export(&*key32(storage_key)?).map_err(js)
     }
     #[wasm_bindgen(js_name = import)]
     pub fn import_state(storage_key: &[u8], blob: &[u8]) -> Result<GroupSender, JsError> {
-        Ok(Self(crate::group::GroupSender::import(&key32(storage_key)?, blob).map_err(js)?))
+        Ok(Self(crate::group::GroupSender::import(&*key32(storage_key)?, blob).map_err(js)?))
     }
 }
 
@@ -208,10 +209,10 @@ impl GroupReceiver {
     }
     #[wasm_bindgen(js_name = export)]
     pub fn export_state(&self, storage_key: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.0.export(&key32(storage_key)?).map_err(js)
+        self.0.export(&*key32(storage_key)?).map_err(js)
     }
     #[wasm_bindgen(js_name = import)]
     pub fn import_state(storage_key: &[u8], blob: &[u8]) -> Result<GroupReceiver, JsError> {
-        Ok(Self(crate::group::GroupReceiver::import(&key32(storage_key)?, blob).map_err(js)?))
+        Ok(Self(crate::group::GroupReceiver::import(&*key32(storage_key)?, blob).map_err(js)?))
     }
 }

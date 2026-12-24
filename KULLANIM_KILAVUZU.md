@@ -241,7 +241,8 @@ başlıkta yazılıdır. Asıl güvenlik §2'deki modlardan gelir.
 
 ### 8.1 Honey decrypt (tuzak çıktı)
 
-Yanlış parola verildiğinde hata yerine sahte ama anlamlı görünen bir çıktı üretilir:
+Yanlış parola verildiğinde (ya da dosya bozuksa) hata yerine sahte ama anlamlı görünen bir çıktı
+üretilir. Kriptografik koruma değildir: metnin kalıbı açık kaynaktadır, bu aracı bilen biri onu tanır.
 
 ```bash
 kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "mavi-kedi-yagmur-kalem-orman" --honey
@@ -316,11 +317,11 @@ kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmu
 kaotik decrypt --input belge.kaos --output belge.txt --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
-Not: durum çalışma dizininde `.kaotik_mutation_state`, her dosyanın tohumu `.kaotik_mutation_history`
-olarak tutulur. Dosyaları başka bir dizinde ya da makinede çözmek için geçmiş dosyası da gerekir;
-silinirse o dosyalar yalnızca tohum (bir önceki şifreli dosyanın SHA-256 özeti) yeniden bulunursa açılır:
-bu 32 baytı `.kaotik_mutation_state` dosyasına yazıp `decrypt --mutating` çalıştırın (geçmişte kaydı
-olmayan dosya için durum dosyasındaki tohum kullanılır).
+Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur ve bu modla üretilen dosyaların
+özet geçmişini içerir. Dosyaları başka bir dizinde ya da makinede çözmek için bu dosya da gerekir; silinirse
+o dosyalar yalnızca tohum (bir önceki şifreli dosyanın SHA-256 özeti) yeniden bulunursa açılır: bu 32 baytı
+`.kaotik_mutation_state` dosyasına yazıp `decrypt --mutating` çalıştırın (geçmişte kaydı olmayan dosya için
+son kayıt kullanılır).
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 

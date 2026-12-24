@@ -1,5 +1,6 @@
 // Çok katmanlı kaotik sistem: tam sayı tabanlı lojistik/henon/lorenz/rossler/tent/cubic benzeri
 // durum geçişleri, çapraz bağlama, bayt permütasyonu ve S-box ile çalışır.
+use crate::crypto::clean_stack;
 use crate::error::Result;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -735,10 +736,12 @@ mod substitute_tests {
 }
 
 fn forward_layer(data: &mut [u8], l: &Layer, salt: &[u8], parallel: bool) -> Result<()> {
-    xor_keystream(data, &l.prk, salt)?;
-    permute(data, &l.fy);
-    ct_substitute(data, &l.sbox, parallel);
-    Ok(())
+    clean_stack(|| {
+        xor_keystream(data, &l.prk, salt)?;
+        permute(data, &l.fy);
+        ct_substitute(data, &l.sbox, parallel);
+        Ok(())
+    })
 }
 
 /// 8 kaotik katmanı uygular; çıktı eski sürümle bayt bayt aynıdır. Katman k+1'in dizisi yalnızca
@@ -749,6 +752,10 @@ pub fn apply_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> 
 
 /// `parallel = false`: tek iş parçacığında (dışarıda zaten parça başına paralellik varken).
 pub(crate) fn apply_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
+    clean_stack(|| apply_all(data, secret, salt, parallel))
+}
+
+fn apply_all(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
     check_len(data.len())?;
     let n = data.len();
     let mut cur = produce_layer(secret, salt, 1, n, None, true, parallel)?;
@@ -839,6 +846,21 @@ pub(crate) fn apply_layers_group<const K: usize>(datas: [&mut [u8]; K], secret: 
     Ok(())
 }
 
+/// Bir katmanı geri alır. Son geri alınan katman düz metni verir: yığın artığı burada silinir.
+fn reverse_layer(data: &mut [u8], l: &mut Layer, salt: &[u8], parallel: bool) -> Result<()> {
+    clean_stack(|| {
+        let inv = Zeroizing::new(inv_sbox(&l.sbox));
+        ct_substitute(data, &inv, parallel);
+        let fy = match l.checkpoints.take() {
+            Some(cps) => regenerate_fy(&cps, data.len(), parallel)?,
+            None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
+        };
+        unpermute(data, &fy);
+        drop(fy);
+        xor_keystream(data, &l.prk, salt)
+    })
+}
+
 /// [`reverse_layers`]'ın gruplu hâli. `budget` (bayt) Fisher–Yates seçimleri içindir; sığmayan
 /// katmanlar kontrol noktalarından yeniden üretilir.
 pub(crate) fn reverse_layers_group<const K: usize>(
@@ -863,16 +885,7 @@ pub(crate) fn reverse_layers_group<const K: usize>(
     }
     for ls in all.iter_mut().rev() {
         for (k, l) in ls.iter_mut().enumerate() {
-            let data = &mut *datas[k];
-            let inv = Zeroizing::new(inv_sbox(&l.sbox));
-            ct_substitute(data, &inv, false);
-            let fy = match l.checkpoints.take() {
-                Some(cps) => regenerate_fy(&cps, n, false)?,
-                None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
-            };
-            unpermute(data, &fy);
-            drop(fy);
-            xor_keystream(data, &l.prk, salts[k])?;
+            reverse_layer(datas[k], l, salts[k], false)?;
         }
     }
     Ok(())
@@ -883,11 +896,11 @@ pub(crate) fn reverse_layers_group<const K: usize>(
 const REVERSE_FY_BUDGET: usize = 512 * 1024 * 1024;
 
 pub fn reverse_chaotic_xor_layers(data: &mut [u8], secret: &[u8], salt: &[u8]) -> Result<()> {
-    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, true)
+    reverse_layers(data, secret, salt, true)
 }
 
 pub(crate) fn reverse_layers(data: &mut [u8], secret: &[u8], salt: &[u8], parallel: bool) -> Result<()> {
-    reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, parallel)
+    clean_stack(|| reverse_with_budget(data, secret, salt, REVERSE_FY_BUDGET, parallel))
 }
 
 fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usize, parallel: bool) -> Result<()> {
@@ -904,15 +917,7 @@ fn reverse_with_budget(data: &mut [u8], secret: &[u8], salt: &[u8], budget: usiz
         layers.push(l);
     }
     for l in layers.iter_mut().rev() {
-        let inv = Zeroizing::new(inv_sbox(&l.sbox));
-        ct_substitute(data, &inv, parallel);
-        let fy = match l.checkpoints.take() {
-            Some(cps) => regenerate_fy(&cps, n, parallel)?,
-            None => std::mem::replace(&mut l.fy, Zeroizing::new(Vec::new())),
-        };
-        unpermute(data, &fy);
-        drop(fy);
-        xor_keystream(data, &l.prk, salt)?;
+        reverse_layer(data, l, salt, parallel)?;
     }
     Ok(())
 }

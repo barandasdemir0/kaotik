@@ -13,7 +13,9 @@
  * derivation (FORMAT.md section 1), so CLI files and kaotik_encrypt_aes
  * output do not open each other unless the caller applies the same transform.
  * Return codes: 0 OK, 1 bad argument, 2 crypto/auth failure, 3 internal panic.
- * kaotik_verify / kaotik_slh_verify / kaotik_verify_password return 1 = valid, 0 = invalid.
+ * On any error every output is left empty ({NULL, 0} / NULL handle), so freeing it is safe.
+ * kaotik_verify / kaotik_slh_verify / kaotik_verify_password return 1 = valid, 0 = invalid or
+ * any error, and nothing else.
  * kaotik_verify_file is different: it returns a return code (0 = valid file structure; the content
  * is not authenticated, only decryption does that).
  */

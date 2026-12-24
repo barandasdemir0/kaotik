@@ -126,7 +126,7 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Orta | Seal v5: HQC `u` vektörünün paritesi her zaman açık anahtardaki `s`'ninkine eşitti → kartı bilen dosyanın kendisine şifrelendiğini rastgele bayttan ayırt edebiliyordu. | `u` yarı olasılıkla tüm-birler vektörüyle çevrilir; çözücü geri çevirir. Eski dosyalar aynen açılır. |
 | Orta | Dosya imzası (`sign`) sertifika iletisiyle başlayan içeriği imzalayabiliyordu → sahte kart sertifikası; ters yönde sertifika imzası dosya imzası diye doğrulanıyordu. | İki yönde de reddedilir. |
 | Orta | 885'ten fazla alıcılı imzalı seal dosyası yazılıyor ama SIG çerçeve sınırı (64 KiB) yüzünden açılamıyordu. | SIG sınırı 128 KiB (1024 alıcı); yazıcı sınırı aşan bağlamı reddeder. |
-| Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_history`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
+| Orta | `--mutating`: durum sonraki şifrelemeyle ilerlediği için eski dosyalar açılamıyordu; `migrate` klasör bilgisini ve imzayı düşürüyordu. | Tohum geçmişi (`.kaotik_mutation_state`); migrate klasörü korur, imzayı yalnızca aynı anahtarla (ya da `--new-signer`) yeniden atar. |
 | Orta | `--mutating` durum/geçmiş dosyalarının okunması sembolik bağı izliyordu: `/dev/zero`'a bağ belleği tüketiyor, FIFO süreci asıyordu. | O_NOFOLLOW + O_NONBLOCK, yalnızca normal dosya, boyut sınırı. |
 | Orta | Parola tahmincisi tek karakter eklenince zayıf kalıbı kabul ediyordu (`AaBbCcDdEeFfGgHhX`); ters kelimeleri ve küçük Unicode alfabelerini (`şçıüöü…`) tanımıyordu. | İç içe dizi koşulu, ters çevirme, alfabe büyüklüğü üst sınırı, kelime/dizi önceliği. |
 | Orta | Zaman kilidi hızı duvar saatiyle ölçülüyordu: meşgul makinede kilit birkaç kat kısa kalıyordu. | İş parçacığı CPU zamanıyla ölçülür. |
@@ -137,6 +137,9 @@ Güvenlik iddiası yalnızca **çekirdeğe** dayanır; geri kalan her şey çeki
 | Düşük | CLI: Kyber gizli anahtar ve çözülmüş çıktılar herkesçe okunur izinle yazılıyordu; chaff/stego/plausible parolayı yalnızca komut satırından alıyordu. | 0600 izin; `KAOTIK_PASSWORD` / `KAOTIK_DECOY_PASSWORD` / `KAOTIK_HIDDEN_PASSWORD`. |
 | Düşük | `passhash::verify_password` kayıttaki parametreleri sınırsız kabul ediyordu (zararlı kayıt → aşırı bellek/süre). | m ≤ 1 GiB, t ≤ 64, p ≤ 16. |
 | Düşük | CLI süreci çökerse bellek (anahtar/düz metin) core dump olarak diske yazılabilirdi; aynı kullanıcının süreçleri belleği okuyabilirdi. | Core dump kapalı; Linux'ta `PR_SET_DUMPABLE=0`. |
+| Orta | Gizli veriden kopyalar bellekte kalıyordu: AES nesnesi ham anahtarı, Kyber kipi ve C arayüzü düz metni, anahtar bölme ana tohumu serbest bırakılan öbekte; ML-KEM/imza tohumları, dosya anahtarı ve küçük dosyanın düz metni yığında. | Uzun ömürlü anahtarlar kutuda taşınır, bağımlılıkların `zeroize` özelliği açık, her gizli işlemden sonra yığın sıfırlanır. `tests/secret_residue.rs` serbest bırakılan her öbeği, `tests/process_memory.rs` sürecin bütün yazılabilir belleğini tarar. |
+| Orta | Kilitli iki anahtar aynı bellek sayfasındaysa birini bırakmak ötekinin kilidini de açıyordu (`munlock` sayaç tutmaz) → anahtar takas dosyasına yazılabilirdi. | Sayfa başına sayaç; kilit son anahtarla birlikte açılır. |
+| Orta | C doğrulama işlevleri iç hatada 3 döndürüyordu: `if (kaotik_verify(...))` bunu "geçerli" sayardı. | Yalnızca kesin geçerlide 1, diğer her durumda 0. |
 | Düşük | `--key-out`: çıktı yerine konduktan sonra gelen sinyal anahtarı siliyordu; aynı-dosya denetimi sabit bağla atlatılıyordu; FFI/wasm genel imza API'si kütüphane içi bağlamları (`kaotik…`) imzalayabiliyordu. | Sinyal kaydı yerine koymadan önce bırakılır; aygıt+inode karşılaştırması; iç bağlamlar reddedilir. |
 | Düşük | Parola tahmincisi çok uzun girdide ikinci dereceden yavaşlıyordu (`--password-file` ile 120 KB ≈ 12 s); `--mutating` durum dosyaları çalışma dizinindeki sembolik bağı izleyip gösterdiği dosyayı eziyordu. | İlk 1024 karakter değerlendirilir; durum dosyaları O_NOFOLLOW ile açılır. |
 | Düşük | CLI çıktıları yerinde yazılıyordu: hata ya da kesilmede yarım düz metin / bozuk hedef kalıyordu. | Geçici dosya + fsync + rename; sonlandırıcı sinyalde geçici dosya silinir, klasör açılırken sinyal bitişe ertelenir. |
@@ -146,7 +149,7 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 - **Dead-man switch:** son kullanma tarihi düz başlıkta ve sistem saatine bağlı; başlık silinerek veya saat
   geri alınarak aşılır.
 - **`--mutating`:** tohum, önceki *şifreli* çıktının SHA-256 özetidir; o dosyayı gören herkes bilir.
-  Çalışma dizinindeki `.kaotik_mutation_history` (0600), `--mutating` ile üretilen her dosyanın özetini
+  Çalışma dizinindeki `.kaotik_mutation_state` (0600), `--mutating` ile üretilen her dosyanın özetini
   ve sırasını tutar: ele geçirilirse hangi dosyanın bu makinede, kaçıncı sırada üretildiğini gösterir.
 - **Zaman kilidi (`timelock-lock`):** RSW bulmacası 2048 bitlik RSA modülüne dayanır; kuantum
   bilgisayar (Shor) N'yi çarpanlarına ayırıp dosyayı hemen açar. Kuantum sonrası değildir.
@@ -340,6 +343,9 @@ AEAD, HKDF, Shamir, imza ve kaotik katman kapsanır. İzin verilen yerler tek te
   ve yalnızca en iç, standart dışı katmanı ilgilendirir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
+- Bellek silme en iyi çabadır: `sha2`, `hmac` ve `hkdf` paketleri özet durumlarını kendileri silmez
+  (yığındakiler işlem sonunda bizim silmemizle gider), yazmaçlar ve işletim sisteminin sayfa
+  kopyaları kapsam dışıdır.
 - `ct_check` istatistiksel bir duman testidir; sabit-zamanın kanıtı değildir.
 - Kaotik katman standart değildir ve kriptanalizden geçmemiştir; güvenlik iddiası ona dayanmaz.
   Zayıf olsa bile sistemi zayıflatamayacak biçimde yerleştirildi:

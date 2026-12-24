@@ -10,6 +10,7 @@
 //! `:`, NUL, aynı yolun iki kez yazılması reddedilir; sembolik bağ hiç oluşturulmaz; izinlerden
 //! setuid/setgid/sticky bitleri atılır. Hedef klasör önceden var olmamalıdır.
 use crate::error::{Error, Result};
+use crate::format::read_array;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -78,18 +79,15 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<Entry>) -> Result<()> {
             return Err(Error::Format(format!("Unsupported file name: {rel}")));
         }
         let md = std::fs::symlink_metadata(it.path())?;
-        let ft = md.file_type();
-        if ft.is_dir() {
-            let (mode, mtime) = (mode_of(&md), mtime_of(&md));
-            out.push(Entry { rel: rel.clone(), abs: it.path(), is_dir: true, mode, mtime, size: 0 });
-            walk(root, &rel, out)?;
-        } else if ft.is_file() {
-            let (mode, mtime) = (mode_of(&md), mtime_of(&md));
-            out.push(Entry { rel, abs: it.path(), is_dir: false, mode, mtime, size: md.len() });
-        } else {
+        let is_dir = md.is_dir();
+        if !is_dir && !md.is_file() {
             // Sembolik bağlar ve özel dosyalar: sessizce atlamak veri kaybı olur, izlemek klasör
             // dışına çıkabilir → açıkça reddet.
             return Err(Error::Format(format!("Symlinks and special files are not supported: {rel}")));
+        }
+        out.push(Entry { rel: rel.clone(), abs: it.path(), is_dir, mode: mode_of(&md), mtime: mtime_of(&md), size: md.len() });
+        if is_dir {
+            walk(root, &rel, out)?;
         }
     }
     Ok(())
@@ -186,7 +184,6 @@ impl Read for DirReader {
     }
 }
 
-/// Arşivdeki yolu güvenli bir göreli yola çevirir; tehlikeli her biçimde `None`.
 /// Windows'un ayrılmış aygıt adı mı (`NUL`, `CON`, `COM1.txt`, `lpt²` …)? Bu adlar her klasörde
 /// aygıtı gösterir: yazılan veri dosyaya değil aygıta gider.
 pub fn is_windows_device_name(name: &str) -> bool {
@@ -198,8 +195,8 @@ pub fn is_windows_device_name(name: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT")
 }
 
-/// Arşivdeki göreli yol güvenli mi: mutlak yol, `..`, ayırıcı, denetim karakteri ve (Windows'ta)
-/// aygıt adı reddedilir. Aygıt adları yalnızca Windows'ta reddedilir: başka sistemlerde sıradan
+/// Arşivdeki yolu güvenli bir göreli yola çevirir; mutlak yol, `..`, ayırıcı, denetim karakteri ve
+/// (Windows'ta) aygıt adı içeren yolda `None`. Aygıt adları yalnızca Windows'ta reddedilir: başka sistemlerde sıradan
 /// dosya adıdır ve oralarda yazılmış arşivler açılmaya devam eder.
 pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
     if p.is_empty() || p.len() > MAX_PATH {
@@ -222,55 +219,49 @@ pub fn safe_rel_path(p: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn bad(m: &str) -> Error {
+    Error::Format(format!("Invalid folder archive: {m}"))
+}
+
 /// Arşivi `dest` klasörüne açar (`dest` var olmamalı). Dönen değer: (klasör, dosya) sayısı.
-/// Hata olursa yarım açılmış `dest` silinir. `dest` önce oluşturulur (varsa hata): yalnızca bu
-/// çağrının oluşturduğu klasör silinir, aynı ada yarışan başka bir işinki değil.
-pub fn extract<R: Read>(r: R, dest: &Path) -> Result<(u64, u64)> {
-    // İzinler açma sürerken de dar tutulur: kökün izni arşivde yoktur ve dosyaların kendi izinleri
-    // ancak tamamlanınca verilir; tek dosya çıktısı gibi başkalarına kapalı başlar.
+/// `dest` yalnızca sahibine açık (0700) oluşturulur. Hata olursa yarım açılmış `dest` silinir.
+pub fn extract<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
+    let has_time = match &read_array(&mut r).map_err(|_| bad("header"))? {
+        MAGIC => true,
+        MAGIC_V1 => false,
+        _ => return Err(bad("header")),
+    };
+    // En baştan 0700: açma sürerken de sonra da içerik diğer kullanıcılara kapalıdır. `dest` varsa
+    // hata: yalnızca bu çağrının oluşturduğu klasör silinir, aynı ada yarışan başka bir işinki değil.
     private_dir(dest)?;
-    let res = extract_inner(r, dest);
+    let res = extract_entries(r, dest, has_time);
     if res.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
     res
 }
 
-fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
-    let bad = |m: &str| Error::Format(format!("Invalid folder archive: {m}"));
-    let mut magic = [0u8; 5];
-    r.read_exact(&mut magic).map_err(|_| bad("header"))?;
-    let has_time = match &magic {
-        m if m == MAGIC => true,
-        m if m == MAGIC_V1 => false,
-        _ => return Err(bad("header")),
-    };
+fn extract_entries<R: Read>(mut r: R, dest: &Path, has_time: bool) -> Result<(u64, u64)> {
+    let cut_off = |_| bad("truncated");
     // Klasör zamanları en sonda, içten dışa ayarlanır (içine dosya yazmak zamanı değiştirir).
     let mut dir_times: Vec<(PathBuf, i64)> = Vec::new();
     let (mut dirs, mut files) = (0u64, 0u64);
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let mut tag = [0u8; 1];
-        r.read_exact(&mut tag).map_err(|_| bad("truncated"))?;
-        if tag[0] == TAG_END {
+        let [tag] = read_array(&mut r).map_err(cut_off)?;
+        if tag == TAG_END {
             break;
         }
-        if tag[0] != TAG_DIR && tag[0] != TAG_FILE {
+        if tag != TAG_DIR && tag != TAG_FILE {
             return Err(bad("unknown entry"));
         }
-        let mut l = [0u8; 2];
-        r.read_exact(&mut l).map_err(|_| bad("truncated"))?;
-        let mut name = vec![0u8; u16::from_be_bytes(l) as usize];
-        r.read_exact(&mut name).map_err(|_| bad("truncated"))?;
+        let mut name = vec![0u8; u16::from_be_bytes(read_array(&mut r).map_err(cut_off)?).into()];
+        r.read_exact(&mut name).map_err(cut_off)?;
         let name = String::from_utf8(name).map_err(|_| bad("path is not UTF-8"))?;
         let rel = safe_rel_path(&name).ok_or_else(|| bad(&format!("unsafe path {name:?}")))?;
-        let mut m = [0u8; 4];
-        r.read_exact(&mut m).map_err(|_| bad("truncated"))?;
-        let mode = u32::from_be_bytes(m) & 0o777;
+        let mode = u32::from_be_bytes(read_array(&mut r).map_err(cut_off)?) & 0o777;
         let mtime = if has_time {
-            let mut t = [0u8; 8];
-            r.read_exact(&mut t).map_err(|_| bad("truncated"))?;
-            Some(i64::from_be_bytes(t))
+            Some(i64::from_be_bytes(read_array(&mut r).map_err(cut_off)?))
         } else {
             None
         };
@@ -281,7 +272,7 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
         if !parent_ok {
             return Err(bad(&format!("missing parent folder for {name:?}")));
         }
-        if tag[0] == TAG_DIR {
+        if tag == TAG_DIR {
             private_dir(&path).map_err(|_| bad(&format!("duplicate or invalid folder {name:?}")))?;
             set_mode(&path, mode | 0o700)?;
             if let Some(t) = mtime {
@@ -290,32 +281,32 @@ fn extract_inner<R: Read>(mut r: R, dest: &Path) -> Result<(u64, u64)> {
             dirs += 1;
             continue;
         }
-        let mut s = [0u8; 8];
-        r.read_exact(&mut s).map_err(|_| bad("truncated"))?;
-        let mut left = u64::from_be_bytes(s);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts
-            .open(&path)
-            .map_err(|_| bad(&format!("duplicate or invalid file {name:?}")))?;
-        while left > 0 {
-            let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            r.read_exact(&mut buf[..n]).map_err(|_| bad("truncated"))?;
-            f.write_all(&buf[..n])?;
-            left -= n as u64;
+        let mut left = u64::from_be_bytes(read_array(&mut r).map_err(cut_off)?);
+        {
+            // Dosyanın kendi izinleri ancak tamamlanınca verilir.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts
+                .open(&path)
+                .map_err(|_| bad(&format!("duplicate or invalid file {name:?}")))?;
+            while left > 0 {
+                let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                r.read_exact(&mut buf[..n]).map_err(cut_off)?;
+                f.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            if let Some(t) = mtime {
+                // Zaman korunamazsa (ör. dosya sistemi desteklemiyor) veri yine de tamdır.
+                let _ = f.set_modified(system_time(t));
+            }
         }
-        if let Some(t) = mtime {
-            // Zaman korunamazsa (ör. dosya sistemi desteklemiyor) veri yine de tamdır.
-            let _ = f.set_modified(system_time(t));
-        }
-        drop(f);
         set_mode(&path, mode)?;
         files += 1;
     }
     let mut extra = [0u8; 1];
-    if crate::stream::fill(&mut r, &mut extra)? != 0 {
+    if crate::format::fill(&mut r, &mut extra)? != 0 {
         return Err(bad("trailing data"));
     }
     for (p, t) in dir_times.iter().rev() {
@@ -430,6 +421,8 @@ mod tests {
         extract(&ar[..], &dst).unwrap();
         let m = std::fs::metadata(dst.join("x")).unwrap().permissions().mode() & 0o7777;
         assert_eq!(m, 0o640);
+        // Açılan klasörün kendisi yalnızca sahibine açıktır.
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
     }

@@ -19,8 +19,9 @@
 //! paylar için onarım verisi yazmaz. `.krep`'in kimliği doğrulanmaz: onarım sonucu yalnızca
 //! `.krep`'teki özete göre denetlenir.
 use crate::error::{Error, Result};
+use crate::format::fill;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 4] = b"KREP";
@@ -154,19 +155,6 @@ fn shard_hash(kind: u8, index: u64, data: &[u8]) -> [u8; HASH] {
     h.finalize()[..HASH].try_into().expect("16")
 }
 
-fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
-}
-
 /// `r`'nin (uzunluğu `len`) onarım verisini `w`'ye yazar. `percent`: eşlik / veri oranı.
 pub fn create<R: Read, W: Write>(mut r: R, len: u64, percent: u8, mut w: W) -> Result<()> {
     let lay = Layout::new(len, percent)?;
@@ -223,15 +211,11 @@ struct Sidecar {
 }
 
 fn parse_header(b: &[u8]) -> Option<Sidecar> {
-    if b.len() < FIXED + 32 {
+    if b.len() < FIXED {
         return None;
     }
-    let lay = parse_layout(&b[..FIXED])?;
-    let n = lay.shards();
-    if lay.k == 0 || n.div_ceil(lay.g) > lay.k {
-        return None;
-    }
-    let (g, m) = (lay.g, lay.m);
+    let lay = parse_layout(b)?;
+    let (n, g, m) = (lay.shards(), lay.g, lay.m);
     let hl = lay.header_len();
     if b.len() < hl {
         return None;
@@ -294,8 +278,11 @@ fn parse_layout(h: &[u8]) -> Option<Layout> {
         m: u16::from_be_bytes(h[19..21].try_into().ok()?) as usize,
         g: u32::from_be_bytes(h[21..25].try_into().ok()?) as usize,
     };
-    let ok = lay.s > 0 && lay.s <= 1 << 20 && lay.g > 0 && lay.m > 0 && lay.k + lay.m <= 255;
-    (ok && lay.checked_header_len().is_some()).then_some(lay)
+    if !(1..=1 << 20).contains(&lay.s) || lay.g == 0 || lay.m == 0 || lay.k + lay.m > 255 {
+        return None;
+    }
+    // Başlık boyu taşmadan hesaplanmalı ve gruplar tüm parçaları taşımalı.
+    (lay.checked_header_len().is_some() && lay.shards().div_ceil(lay.g) <= lay.k).then_some(lay)
 }
 
 /// Baştaki kopya bozuksa: sondaki kopyanın sabit alanlarını sondan geriye tarayarak bul. Sabit
@@ -425,7 +412,7 @@ pub fn repair<R: Read + Seek, S: Read + Seek, W: Write>(mut data: R, mut sidecar
         }
         Ok(b)
     };
-    let mut fixed: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut fixed: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     if !whole_ok {
         for grp in 0..lay.g {
             let members: Vec<usize> = lay.members(grp).collect();
@@ -504,6 +491,62 @@ mod tests {
         let mut sc = Vec::new();
         create(Cursor::new(d), d.len() as u64, pct, &mut sc).unwrap();
         sc
+    }
+
+    /// Alanları verilen, özeti doğru (yani yalnızca alan denetimlerinin reddedebileceği) başlık.
+    fn forge(ver: u8, len: u64, s: u32, k: u16, m: u16, g: u32) -> Vec<u8> {
+        let mut h = [&MAGIC[..], &[ver]].concat();
+        h.extend_from_slice(&len.to_be_bytes());
+        h.extend_from_slice(&s.to_be_bytes());
+        h.extend_from_slice(&k.to_be_bytes());
+        h.extend_from_slice(&m.to_be_bytes());
+        h.extend_from_slice(&g.to_be_bytes());
+        h.extend_from_slice(&[0x11; 32]);
+        let n = if s == 0 { 1 } else { len.div_ceil(s as u64).max(1) as usize };
+        let hashes = (n + g as usize * m as usize).min(1 << 16);
+        h.resize(h.len() + hashes * HASH, 0x22);
+        let check: [u8; 32] = Sha256::digest(&h).into();
+        h.extend_from_slice(&check);
+        h
+    }
+
+    #[test]
+    fn header_fields_are_validated_even_with_a_valid_checksum() {
+        let ok = |b: &[u8]| parse_header(b).is_some();
+        assert!(ok(&forge(VERSION, 10_000, 4096, 3, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 1 << 20, 1, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 4096, 254, 1, 1)));
+        assert!(ok(&forge(VERSION, 1, 4096, 3, 1, 1)));
+        let mut trailing = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        trailing.extend_from_slice(&[0; 100]);
+        assert!(ok(&trailing));
+        assert!(!ok(&forge(VERSION + 1, 10_000, 4096, 3, 1, 1)));
+        let mut magic = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        magic[0] ^= 1;
+        assert!(!ok(&magic));
+        assert!(!ok(&forge(VERSION, 10_000, 0, 3, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, (1 << 20) + 1, 1, 1, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 3, 1, 0)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 3, 0, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 0, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, 4096, 255, 1, 1)));
+        assert!(!ok(&forge(VERSION, 1, 4096, 254, 2, 1)));
+        assert!(!ok(&forge(VERSION, 10_000, 4096, 2, 1, 1)));
+        // Kesik başlıklar panik yapmadan reddedilir.
+        let full = forge(VERSION, 10_000, 4096, 3, 1, 1);
+        assert!(!ok(&full[..full.len() - 1]));
+        for n in 0..FIXED + 32 {
+            assert!(!ok(&full[..n]));
+        }
+    }
+
+    #[test]
+    fn create_rejects_size_mismatch() {
+        let d = data(10);
+        let mut out = Vec::new();
+        assert!(create(Cursor::new(&d), 9, 10, &mut out).is_err());
+        assert!(create(Cursor::new(&d), 11, 10, &mut out).is_err());
+        assert!(create(Cursor::new(&d), 10, 10, &mut out).is_ok());
     }
 
     /// Kuyruktan başlık arama dosyanın yalnızca arka yarısını okur (başlık yarıdan uzun olamaz);
@@ -706,6 +749,140 @@ mod tests {
                 assert_eq!(out, d, "lost {a},{b}");
             }
         }
+    }
+
+    #[test]
+    fn layout_prefilter_rejects_each_bad_field() {
+        let lay = |b: &[u8]| parse_layout(&b[..FIXED]).map(|l| (l.len, l.s, l.k, l.m, l.g));
+        assert_eq!(lay(&forge(VERSION, 10_000, 4096, 3, 1, 1)), Some((10_000, 4096, 3, 1, 1)));
+        assert!(lay(&forge(VERSION, 1, 1 << 20, 254, 1, 7)).is_some());
+        assert!(lay(&forge(VERSION, 1, 1, 200, 55, 1)).is_some());
+        for (i, x) in [(0, 1u8), (3, 0x80)] {
+            let mut b = forge(VERSION, 10_000, 4096, 3, 1, 1);
+            b[i] ^= x;
+            assert!(lay(&b).is_none(), "magic byte {i}");
+        }
+        assert!(lay(&forge(VERSION + 1, 10_000, 4096, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 0, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, (1 << 20) + 1, 3, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 3, 1, 0)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 3, 0, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 200, 56, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 1, 255, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 0, 1, 1)).is_none());
+        assert!(lay(&forge(VERSION, 10_000, 4096, 2, 1, 1)).is_none()); // 3 parça, 2 kişilik tek grup
+        // Parça sayısı üst sınırı: dev uzunluk başlık boyu hesabını taşıramaz.
+        let mut big = forge(VERSION, 1, 1, 200, 1, u32::MAX);
+        big[5..13].copy_from_slice(&(u32::MAX as u64).to_be_bytes());
+        assert!(lay(&big).is_some());
+        for len in [1 << 32, u64::MAX] {
+            big[5..13].copy_from_slice(&len.to_be_bytes());
+            assert!(lay(&big).is_none(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn either_header_copy_alone_is_enough() {
+        let d = data(300_000);
+        let sc = make(&d, 10);
+        let hl = Layout::new(d.len() as u64, 10).unwrap().header_len();
+        let works = |sc: &[u8]| {
+            let mut out = Vec::new();
+            repair(Cursor::new(&d), Cursor::new(sc), &mut out).is_ok_and(|n| n == 0) && out == d
+        };
+        assert!(works(&sc));
+        // Baştaki kopyanın sabit alanları bozuk → yalnızca sondaki konumundan bulunabilir.
+        let mut head = sc.clone();
+        head[0] ^= 1;
+        assert!(works(&head));
+        let mut head = sc.clone();
+        head[13] ^= 0x40;
+        assert!(works(&head));
+        // Sondaki kopya bozuk → baştaki kullanılır.
+        let mut tail = sc.clone();
+        let t = tail.len();
+        tail[t - 1] ^= 1;
+        assert!(works(&tail));
+        let mut tail = sc.clone();
+        tail[t - hl] ^= 1;
+        assert!(works(&tail));
+        // Baştaki kopya kesik (sidecar sabit alandan kısa) → hata, çökme yok.
+        assert!(!works(&sc[..FIXED - 1]));
+        // İkisi de bozuk → hata.
+        let mut both = sc.clone();
+        both[0] ^= 1;
+        both[t - 1] ^= 1;
+        assert!(!works(&both));
+    }
+
+    #[test]
+    fn check_counts_parity_damage_and_group_limits() {
+        let d = data(4096 * 6);
+        let sc = make(&d, 34);
+        let lay = Layout::new(d.len() as u64, 34).unwrap();
+        assert_eq!((lay.k, lay.m, lay.g, lay.s), (6, 3, 1, 4096), "{lay:?}");
+        let hl = lay.header_len();
+        let rep = check(Cursor::new(&d), Cursor::new(&sc)).unwrap();
+        assert_eq!((rep.shards, rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (6, 0, 0, 0));
+        assert!(rep.intact && !rep.size_mismatch);
+        // Tam boyda ama içeriği bozuk eşlik parçası sayılır.
+        let mut sc1 = sc.clone();
+        sc1[hl + 4096 + 9] ^= 1;
+        let rep = check(Cursor::new(&d), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (0, 1, 0), "{rep:?}");
+        assert!(rep.intact);
+        // 2 kayıp, 2 sağlam eşlik: sınırda, onarılabilir.
+        let mut bad = d.clone();
+        bad[0] ^= 1;
+        bad[3 * 4096] ^= 1;
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (2, 1, 0), "{rep:?}");
+        let mut out = Vec::new();
+        assert_eq!(repair(Cursor::new(&bad), Cursor::new(&sc1), &mut out).unwrap(), 2);
+        assert_eq!(out, d);
+        // 3 kayıp, 2 sağlam eşlik: onarılamaz.
+        bad[5 * 4096] ^= 1;
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.bad_parity, rep.unrepairable_groups), (3, 1, 1), "{rep:?}");
+        // Boy uyuşmazlığı iki yönde de bildirilir.
+        for f in [&d[..d.len() - 1], &[&d[..], &[0][..]].concat()[..]] {
+            let rep = check(Cursor::new(f), Cursor::new(&sc)).unwrap();
+            assert!(rep.size_mismatch && !rep.intact, "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn check_reads_the_parity_of_each_group() {
+        let d = data(3_000_000);
+        let sc = make(&d, 5);
+        let lay = Layout::new(d.len() as u64, 5).unwrap();
+        assert_eq!((lay.g, lay.m), (4, 10));
+        let mut sc1 = sc.clone();
+        let p = 2 * lay.m + 3;
+        sc1[lay.header_len() + p * lay.s] ^= 1;
+        let rep = check(Cursor::new(&d), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_parity, rep.unrepairable_groups), (1, 0), "{rep:?}");
+        // Grup 2'de m kayıp: bozuk eşlikle onarılamaz; diğer gruplar etkilenmez.
+        let members: Vec<usize> = lay.members(2).take(lay.m).collect();
+        let mut bad = d.clone();
+        for &t in &members {
+            bad[t * lay.s] ^= 1;
+        }
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc1)).unwrap();
+        assert_eq!((rep.bad_data, rep.unrepairable_groups), (lay.m, 1), "{rep:?}");
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc)).unwrap();
+        assert_eq!(rep.unrepairable_groups, 0, "{rep:?}");
+    }
+
+    #[test]
+    fn repair_ignores_bytes_appended_after_the_file() {
+        let d = data(4096 * 5 + 100);
+        let sc = make(&d, 34);
+        let mut bad = [&d[..], &[0xee; 5000][..]].concat();
+        bad[7] ^= 1;
+        let mut out = Vec::new();
+        repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap();
+        assert_eq!(out, d);
     }
 }
 

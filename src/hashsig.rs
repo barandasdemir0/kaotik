@@ -4,7 +4,7 @@
 //! Bu yüzden on yıllar ölçeğinde en muhafazakâr seçenektir. Bedeli: imza ~29 KiB ve imzalama yavaştır.
 //! Önerilen kullanım: uzun ömürlü **kök kimlik** anahtarı (cihaz/kimlik anahtarlarını imzalamak,
 //! yazılım sürümleri, arşiv belgeleri) — her sohbet mesajı için değil.
-use crate::crypto::random_bytes;
+use crate::crypto::{clean_stack, random_bytes};
 use crate::error::{Error, Result};
 use slh_dsa::Shake256s;
 use zeroize::Zeroizing;
@@ -13,7 +13,8 @@ pub const SECRET_LEN: usize = 128;
 pub const PUBLIC_LEN: usize = 64;
 pub const SIGNATURE_LEN: usize = 29792;
 
-pub struct SlhSigningKey(slh_dsa::SigningKey<Shake256s>);
+/// Kutudadır: taşınırken yığında kopya bırakmaz.
+pub struct SlhSigningKey(Box<slh_dsa::SigningKey<Shake256s>>);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SlhVerifyingKey(Vec<u8>);
@@ -22,15 +23,15 @@ impl SlhSigningKey {
     pub fn generate() -> Result<Self> {
         let mut seeds = Zeroizing::new([0u8; 96]);
         random_bytes(&mut seeds[..])?;
-        Ok(Self(slh_dsa::SigningKey::<Shake256s>::slh_keygen_internal(
-            &seeds[..32],
-            &seeds[32..64],
-            &seeds[64..],
-        )))
+        Ok(clean_stack(|| {
+            let (sk, rest) = seeds.split_at(32);
+            let (prf, pk) = rest.split_at(32);
+            Self(Box::new(slh_dsa::SigningKey::<Shake256s>::slh_keygen_internal(sk, prf, pk)))
+        }))
     }
 
     pub fn verifying_key(&self) -> SlhVerifyingKey {
-        let vk: &slh_dsa::VerifyingKey<Shake256s> = self.0.as_ref();
+        let vk: &slh_dsa::VerifyingKey<Shake256s> = (*self.0).as_ref();
         SlhVerifyingKey(vk.to_vec())
     }
 
@@ -39,8 +40,7 @@ impl SlhSigningKey {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        slh_dsa::SigningKey::<Shake256s>::try_from(b)
-            .map(Self)
+        clean_stack(|| slh_dsa::SigningKey::<Shake256s>::try_from(b).map(|k| Self(Box::new(k))))
             .map_err(|_| Error::Format("Invalid SLH-DSA secret key".into()))
     }
 
@@ -48,8 +48,7 @@ impl SlhSigningKey {
     pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
         let mut rnd = [0u8; 32];
         random_bytes(&mut rnd)?;
-        self.0
-            .try_sign_with_context(msg, ctx, Some(&rnd))
+        clean_stack(|| self.0.try_sign_with_context(msg, ctx, Some(&rnd)))
             .map(|s| s.to_vec())
             .map_err(|_| Error::Format("Context too long".into()))
     }

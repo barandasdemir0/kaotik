@@ -1,6 +1,5 @@
 //! Kripto ilkelleri: PBKDF2, Argon2id, HKDF, AES-256-GCM, nonce/salt üretimi, secure_zero.
 use crate::error::{Error, Result};
-use std::ptr::write_volatile;
 
 const PBKDF2_ITERATIONS: u32 = 500_000;
 pub const SALT_LEN: usize = 32;
@@ -20,12 +19,12 @@ pub fn derive_key_pbkdf2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
 
 /// Argon2id ile anahtar türetme: 64 MiB bellek, 3 geçiş, 1 şerit (OWASP alt sınırının üstünde).
 pub fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
-    use argon2::{Algorithm, Argon2, ParamsBuilder, Version};
-    let params = ParamsBuilder::new()
-        .m_cost(65536) // 64 MiB
-        .t_cost(3)
-        .build()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    argon2id(password, salt, 65536, 3, 1)
+}
+
+fn argon2id(password: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<[u8; KEY_LEN]> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params = Params::new(m_kib, t, p, None).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut key = [0u8; KEY_LEN];
     argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
     Ok(key)
@@ -51,16 +50,7 @@ pub const STRONG_M_KIB: u32 = 2 * 1024 * 1024;
 
 /// Güçlü profille anahtar türetme ([`STRONG_M_KIB`]).
 pub fn derive_key_argon2_strong(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN]> {
-    use argon2::{Algorithm, Argon2, ParamsBuilder, Version};
-    let params = ParamsBuilder::new()
-        .m_cost(STRONG_M_KIB)
-        .t_cost(1)
-        .p_cost(4)
-        .build()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    let mut key = [0u8; KEY_LEN];
-    argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password.as_bytes(), salt, &mut key)?;
-    Ok(key)
+    argon2id(password, salt, STRONG_M_KIB, 1, 4)
 }
 
 /// kdf: 0 = PBKDF2, 1 = Argon2id. Eski dosyalar için geri uyumlu.
@@ -84,27 +74,11 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], length: usize, salt: Option<&[u8]>) 
 }
 
 pub fn aes_gcm_encrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::{
-        aead::{Aead, KeyInit},
-        Aes256Gcm,
-    };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    let ciphertext = cipher
-        .encrypt(nonce.into(), plaintext)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    Ok(ciphertext)
+    aes_gcm_encrypt_aad(key, nonce, plaintext, &[])
 }
 
 pub fn aes_gcm_decrypt(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    use aes_gcm::{
-        aead::{Aead, KeyInit},
-        Aes256Gcm,
-    };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    let plaintext = cipher
-        .decrypt(nonce.into(), ciphertext)
-        .map_err(|_| Error::Crypto("Decryption failed".into()))?;
-    Ok(plaintext)
+    aes_gcm_decrypt_aad(key, nonce, ciphertext, &[])
 }
 
 /// AES-256-GCM, ek doğrulanmış veri (AAD) ile.
@@ -113,9 +87,7 @@ pub fn aes_gcm_encrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plainte
         aead::{Aead, KeyInit, Payload},
         Aes256Gcm,
     };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    cipher
-        .encrypt(nonce.into(), Payload { msg: plaintext, aad })
+    clean_stack(|| Aes256Gcm::new(key.into()).encrypt(nonce.into(), Payload { msg: plaintext, aad }))
         .map_err(|e| Error::Crypto(e.to_string()))
 }
 
@@ -124,9 +96,7 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
         aead::{Aead, KeyInit, Payload},
         Aes256Gcm,
     };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Crypto("Invalid key".into()))?;
-    cipher
-        .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
+    clean_stack(|| Aes256Gcm::new(key.into()).decrypt(nonce.into(), Payload { msg: ciphertext, aad }))
         .map_err(|_| Error::Crypto("Decryption failed".into()))
 }
 
@@ -134,7 +104,7 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
 /// zamanlama gürültüsü karıştırılır (bkz. [`crate::entropy`]); biri bozuk ya da arka kapılı olsa
 /// bile diğerleri çıktıyı korur.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    crate::entropy::fill(buf)?;
+    clean_stack(|| crate::entropy::fill(buf))?;
     #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
     crate::ctgrind::on_random(buf);
     Ok(())
@@ -162,9 +132,112 @@ pub fn nonce_for_chunk(base_nonce: &[u8; NONCE_LEN], chunk_index: u32) -> [u8; N
     n
 }
 
-/// Sıfırlar hassas bellek; optimizer'ın silmeyi kaldırmasını önlemek için volatile yazım.
+/// Sıfırlar hassas bellek; derleyici bu yazımı eleyemez (`zeroize`).
 pub fn secure_zero(buf: &mut [u8]) {
-    for b in buf {
-        unsafe { write_volatile(b, 0u8) };
+    zeroize::Zeroize::zeroize(buf);
+}
+
+/// [`clean_stack`]'in sıfırladığı derinlik: ölçülen en derin artığın (~21 KiB) üç katı.
+const STACK_WIPE: usize = 64 * 1024;
+
+/// `f`'yi çalıştırır; kullandığı yığın bölgesini önce ve sonra sıfırlar. Bir anahtar değer olarak
+/// döndürüldükçe ya da yazmaçlar taştıkça derleyici yığında kopyalar bırakır; `Zeroizing` yalnızca
+/// son sahibini siler, bu kopyaları göremez (libsodium'daki karşılığı `sodium_stackzero`).
+/// Önceden silinmesi öbek içindir: yığında kurulup öbeğe taşınan bir yapı (std kanalı, `Vec` öğesi)
+/// dolgu boşluklarında çağıranın artığını da taşır ve onu orada kimse silmez.
+pub(crate) fn clean_stack<T>(f: impl FnOnce() -> T) -> T {
+    #[inline(never)]
+    fn run<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    /// `run` ile aynı yerden çağrılır: çerçeveleri üst üste oturur.
+    #[inline(never)]
+    fn wipe() {
+        std::hint::black_box(&mut [0u8; STACK_WIPE]);
+    }
+    wipe();
+    let r = run(f);
+    wipe();
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Eski (v2/v3 PBKDF2) dosyaların anahtarı: PBKDF2-HMAC-SHA512, 500 000 tur (bağımsız hesap).
+    #[test]
+    fn pbkdf2_known_answer() {
+        let salt: Vec<u8> = (0..32).collect();
+        let want = hex("c4b908415530655fe3797f90fb5f28e8881e50e9014741c90b0aed96b9bb93f6");
+        assert_eq!(derive_key("kaotik", &salt, KDF_PBKDF2).unwrap().to_vec(), want);
+        assert!(matches!(derive_key("kaotik", &salt, 2), Err(Error::Format(_))));
+    }
+
+    /// RFC 5869 A.1 ve aynı girdiyle tuzsuz hâl.
+    #[test]
+    fn hkdf_rfc5869() {
+        let ikm = [0x0b; 22];
+        let salt: Vec<u8> = (0..13).collect();
+        let info: Vec<u8> = (0xf0..0xfa).collect();
+        assert_eq!(
+            hkdf_expand(&ikm, &info, 42, Some(&salt)).unwrap(),
+            hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        );
+        assert_eq!(
+            hkdf_expand(&ikm, &info, 42, None).unwrap(),
+            hex("abbafb13f5c1bc489d4203135817956dd521b39e3bd61d1cc85cef884d1f8e2e2ca9c19f23df620dd394")
+        );
+    }
+
+    #[test]
+    fn strong_profile_is_two_gib() {
+        assert_eq!(STRONG_M_KIB, 2_097_152);
+    }
+
+    /// Başvuru Argon2 kütüphanesi (C) ve OpenSSL'den bağımsız yanıtlar.
+    #[test]
+    fn argon2id_and_aes_gcm_known_answers() {
+        let salt: Vec<u8> = (0..32).collect();
+        let normal = hex("7d79a88d5638d46b80a1575abb817fbd63103e04715cfab956091506b290677d");
+        assert_eq!(derive_key("kaotik", &salt, KDF_ARGON2).unwrap().to_vec(), normal);
+        let strong = hex("435906e79b927276794972d45faba857e26b4878f1a25f38ebecb69eccd4d18d");
+        assert_eq!(derive_key_argon2_strong("kaotik", &salt).unwrap().to_vec(), strong);
+        let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);
+        let ct = hex("4ee9e1e0d7167bb5a8e69068c22739f09fd3a05f3d");
+        assert_eq!(aes_gcm_encrypt(&k, &n, b"ileti").unwrap(), ct);
+        assert_eq!(aes_gcm_decrypt(&k, &n, &ct).unwrap(), b"ileti");
+        assert!(aes_gcm_decrypt(&k, &n, &ct[1..]).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_aad_roundtrip_and_binding() {
+        let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);
+        let ct = aes_gcm_encrypt_aad(&k, &n, b"ileti", b"baslik").unwrap();
+        assert_eq!(ct.len(), 5 + TAG_LEN);
+        assert_eq!(aes_gcm_decrypt_aad(&k, &n, &ct, b"baslik").unwrap(), b"ileti");
+        assert!(aes_gcm_decrypt_aad(&k, &n, &ct, b"baslij").is_err());
+        assert_ne!(ct, aes_gcm_encrypt_aad(&k, &n, b"ileti", b"").unwrap());
+    }
+
+    #[test]
+    fn nonces_are_fresh_and_chunk_nonces_xor_the_index() {
+        assert_ne!(gen_nonce().unwrap(), gen_nonce().unwrap());
+        let base = [0xaa; NONCE_LEN];
+        let n = nonce_for_chunk(&base, 0x0102_0304);
+        assert_eq!(n[..8], [0xaa; 8]);
+        assert_eq!(n[8..], [0xaa ^ 4, 0xaa ^ 3, 0xaa ^ 2, 0xaa ^ 1]);
+        assert_eq!(nonce_for_chunk(&base, 0), base);
+    }
+
+    #[test]
+    fn secure_zero_clears() {
+        let mut b = [0x5a; 33];
+        secure_zero(&mut b);
+        assert_eq!(b, [0; 33]);
     }
 }

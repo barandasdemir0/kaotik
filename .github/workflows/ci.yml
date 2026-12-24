@@ -79,6 +79,10 @@ jobs:
           components: clippy
       - name: Clippy (warnings are errors)
         run: cargo clippy --offline --features ffi --all-targets -- -D warnings
+      - name: OS keyring feature (in-process store)
+        run: |
+          cargo clippy --offline --features keyring --all-targets -- -D warnings
+          cargo test --release --offline --features keyring --lib keystore
 
   reproducible:
     runs-on: ubuntu-latest
@@ -163,7 +167,8 @@ jobs:
       - run: scripts/ctgrind.sh
 
   # AddressSanitizer: bağımlılıklar ve C ABI'si dahil bütün testler. `mlock` ASan altında boş bir
-  # işlevdir; onu sınayan test atlanır.
+  # işlevdir; onu sınayan testler atlanır. Bütün süreç belleğini tarayan test de: ASan'ın gölge belleği
+  # terabaytlarcadır.
   asan:
     runs-on: ubuntu-latest
     env:
@@ -181,7 +186,8 @@ jobs:
           export LSAN_OPTIONS="suppressions=$RUNNER_TEMP/lsan.supp:print_suppressions=0"
           export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | head -1)"
           cargo test --release --offline --features ffi --target x86_64-unknown-linux-gnu -- \
-            --skip dropping_one_buffer_keeps_neighbours_locked
+            --skip dropping_one_buffer_keeps \
+            --skip nothing_secret_stays_in_the_process
 
   # Miri: `unsafe` blokların ve C ABI'sinin tanımsız davranış denetimi (yavaş: seçilmiş testler). Hedef
   # büyük-uçlu s390x: bayt sırası hataları da görülür ve x86'nın `cpuid`'i (Miri desteklemez) gerekmez.
@@ -196,7 +202,7 @@ jobs:
       - run: cd "$RUNNER_TEMP" && cargo miri setup --target s390x-unknown-linux-gnu
       - run: |
           cargo miri test --offline --features ffi --lib --target s390x-unknown-linux-gnu -- --exact \
-            ffi::tests::ffi_group ffi::tests::ffi_ratchet_session \
+            ffi::tests::ffi_group \
             chaotic::tests::chaos_gen_state_is_wiped_on_drop \
             memlock::tests::locked_buffer_reads_and_locks \
             memlock::tests::dropping_one_buffer_keeps_neighbours_locked \
@@ -237,9 +243,10 @@ jobs:
           targets: aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
       # libcrux ML-KEM / ML-DSA NEON yolu: resmî vektörler ve hibrit KEM / imza.
+      # secret_residue: yığın çerçeveleri mimariye göre değişir, bellek artığı da öyle.
       - run: |
           cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade hybrid selftest
-          cargo test --release --offline --test kat --target aarch64-unknown-linux-gnu
+          cargo test --release --offline --test kat --test secret_residue --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu

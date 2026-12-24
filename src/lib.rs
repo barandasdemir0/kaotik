@@ -74,20 +74,8 @@ pub use format::{
 };
 
 use std::io::{Read, Write};
-use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
-/// wasm32-unknown-unknown'da saat/uyku yok; zamanlama tamponu orada devre dışı.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Copy)]
-struct Instant;
-#[cfg(target_arch = "wasm32")]
-impl Instant {
-    fn now() -> Self {
-        Instant
-    }
-}
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// AES streaming: blok boyutu (64 KiB); büyük dosyalar bellekte tutulmaz.
@@ -102,22 +90,21 @@ const KAOTIK_PAD_BLOCK: usize = 256;
 const KAOTIK_PAD_EXTRA_MAX_BLOCKS: usize = 8;
 /// Kaotik dolgu üst sınırı: len-prefix + hizalama + ekstra bloklar.
 const MAX_KAOTIK_PADDING_OVERHEAD: usize = 8 + (KAOTIK_PAD_BLOCK - 1) + KAOTIK_PAD_EXTRA_MAX_BLOCKS * KAOTIK_PAD_BLOCK;
+/// v9 gövde tavanı: en büyük dolgulu düz metin ve iki etiket.
+const MAX_V9_BODY: usize = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
 /// Yan-kanal zaman farkını azaltmak için minimum decrypt süresi.
+#[cfg(not(target_arch = "wasm32"))]
 const MIN_DECRYPT_DURATION: Duration = Duration::from_millis(120);
 
-#[inline]
-fn enforce_min_decrypt_duration(start: Instant) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (start, MIN_DECRYPT_DURATION);
-    }
+/// `f`'yi çalıştırır; başarılı ya da başarısız, en az [`MIN_DECRYPT_DURATION`] sürer (yalnızca kalan
+/// süre beklenir). wasm32'de saat ve uyku yoktur: orada doğrudan çalışır.
+fn with_min_duration<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-    let elapsed = start.elapsed();
-    if elapsed < MIN_DECRYPT_DURATION {
-        std::thread::sleep(MIN_DECRYPT_DURATION - elapsed);
-    }
-    }
+    let start = std::time::Instant::now();
+    let result = crypto::clean_stack(f);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::sleep(MIN_DECRYPT_DURATION.saturating_sub(start.elapsed()));
+    result
 }
 
 /// Eski (v5/v9) dolgu biçimi: yalnızca eski dosyaları üreten testlerde.
@@ -144,18 +131,11 @@ fn apply_random_padding(plain: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-fn remove_random_padding(padded: &[u8]) -> Result<Vec<u8>> {
-    if padded.len() < 8 {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    let mut len_bytes = [0u8; 8];
-    len_bytes.copy_from_slice(&padded[..8]);
-    let real_len = u64::from_le_bytes(len_bytes) as usize;
-    let payload = &padded[8..];
-    if real_len > payload.len() {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    Ok(payload[..real_len].to_vec())
+fn remove_random_padding(padded: &[u8]) -> Result<&[u8]> {
+    let split = padded.split_first_chunk::<8>();
+    split
+        .and_then(|(len, body)| body.get(..usize::try_from(u64::from_le_bytes(*len)).ok()?))
+        .ok_or_else(|| Error::Crypto("Decryption failed".into()))
 }
 
 /// Kaotik mod (v12): her 1 MiB'lık parça 8 kaotik katman + XChaCha20-Poly1305 + AES-256-GCM'den
@@ -232,20 +212,11 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
     password: &str,
     strong: bool,
 ) -> Result<Option<frame::FrameInfo>> {
-    let start = Instant::now();
-    let result = (|| {
+    with_min_duration(|| {
         password::check_decrypt_password(password)?;
         // Etiket yoksa: v12 gizli biçim (dosyanın tamamı rastgele görünür).
         let mut head = [0u8; 7];
-        let mut got = 0;
-        while got < head.len() {
-            match reader.read(&mut head[got..]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let got = format::fill(&mut reader, &mut head)?;
         if got < 4 || &head[..4] != format::MAGIC {
             let r = std::io::Cursor::new(&head[..got]).chain(&mut reader);
             return cascade::decrypt_stealth(r, &mut writer, password, strong).map(Some);
@@ -254,30 +225,22 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
             return Err(Error::Format("Truncated header".into()));
         }
         let version = u16::from_le_bytes([head[4], head[5]]);
-        let format_byte = head[6];
-        if format_byte != format::FORMAT_KAOTIK {
+        if head[6] != format::FORMAT_KAOTIK {
             return Err(Error::Format("Not a Kaotik format file".into()));
         }
-        if version == format::VERSION_KAOTIK_STREAM || version == format::VERSION_KAOTIK_FRAMED {
-            return cascade::decrypt_stream(&mut reader, &mut writer, password, version);
-        }
-        if version > format::VERSION_KAOTIK_FRAMED {
-            return Err(Error::Format("Unsupported kaotik version".into()));
-        }
-        // Etiketli eski kaotik dosyalar yalnızca v2, v3 ve v5 olarak yazıldı; başlık bu biçimlerde
-        // doğrulanmadığından başka bir sürüm numarası bozulma ya da oynama demektir.
-        if !matches!(
-            version,
-            format::VERSION_LEGACY | format::VERSION_CURRENT | format::VERSION_KAOTIK_PADDED | format::VERSION_KAOTIK_CASCADE
-        ) {
-            return Err(Error::Format("Unsupported kaotik version".into()));
-        }
-        if version == format::VERSION_KAOTIK_CASCADE {
-            let max_body = MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + cascade::OVERHEAD;
-            let padded = cascade::decrypt_v9(&mut reader, password, max_body)?;
-            let plain = Zeroizing::new(remove_random_padding(&padded)?);
-            writer.write_all(&plain)?;
-            return Ok(None);
+        match version {
+            format::VERSION_KAOTIK_STREAM | format::VERSION_KAOTIK_FRAMED => {
+                return cascade::decrypt_stream(&mut reader, &mut writer, password, version);
+            }
+            format::VERSION_KAOTIK_CASCADE => {
+                let padded = cascade::decrypt_v9(&mut reader, password, MAX_V9_BODY)?;
+                writer.write_all(remove_random_padding(&padded)?)?;
+                return Ok(None);
+            }
+            // Etiketli eski dosyalar yalnızca bu üç sürümle yazıldı. Başlık bu biçimlerde
+            // doğrulanmadığından başka bir sürüm numarası bozulma ya da oynama demektir.
+            format::VERSION_LEGACY | format::VERSION_CURRENT | format::VERSION_KAOTIK_PADDED => {}
+            _ => return Err(Error::Format("Unsupported kaotik version".into())),
         }
         // Eski biçimler (v2/v3/v5): kaotik katman parolayla anahtarlanır; yalnızca okunur.
         // Bellek tüketimi saldırısına karşı okuma sınırı (sınır + 1: aşım tespit edilsin).
@@ -287,28 +250,18 @@ fn decrypt_kaotik_profile<R: Read, W: Write>(
         if ciphertext_with_tag.len() > MAX_KAOTIK_SIZE + MAX_KAOTIK_PADDING_OVERHEAD + 32 {
             return Err(Error::Format("Kaotik ciphertext too large".into()));
         }
-        let mut key = crypto::derive_key(password, &salt, kdf)?;
+        let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
         let mut padded_plain = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
         chaotic::reverse_chaotic_xor_layers(&mut padded_plain, password.as_bytes(), &salt)?;
-        let mut final_plain = if version >= format::VERSION_KAOTIK_PADDED {
-            Zeroizing::new(remove_random_padding(&padded_plain)?)
-        } else {
-            Zeroizing::new(padded_plain.to_vec())
-        };
-        writer.write_all(&final_plain)?;
-        crypto::secure_zero(final_plain.as_mut_slice());
-        crypto::secure_zero(padded_plain.as_mut_slice());
-        crypto::secure_zero(&mut key);
+        let padded = version >= format::VERSION_KAOTIK_PADDED;
+        writer.write_all(if padded { remove_random_padding(&padded_plain)? } else { &padded_plain })?;
         Ok(None)
-    })();
-    enforce_min_decrypt_duration(start);
-    result
+    })
 }
 
 fn read_at<R: Read + std::io::Seek>(r: &mut R, ofs: u64, buf: &mut [u8]) -> Result<()> {
     r.seek(std::io::SeekFrom::Start(ofs))?;
-    r.read_exact(buf)?;
-    Ok(())
+    Ok(r.read_exact(buf)?)
 }
 
 /// Konumlanabilir girdiden kaotik dosya çözer; v12 gizli dosyalarda **inkâr edilebilir** iki yarılı
@@ -352,44 +305,36 @@ fn decrypt_seekable_profile<R: Read + std::io::Seek, W: Write>(
     } {
         return decrypt_kaotik_profile(r, w, password, strong);
     }
-    let start = Instant::now();
-    let result = (|| {
+    with_min_duration(|| {
         password::check_decrypt_password(password)?;
         let bad = || Error::Crypto("Decryption failed".into());
         let salt_len = format::SALT_LEN as u64;
-        let mut salt = [0u8; format::SALT_LEN];
         if total < salt_len {
             return Err(bad());
         }
+        // Adaylar: tek parça dosya; ya da inkâr edilebilir dosyanın iki eşit yarısı.
         // Profil dosyada yazmaz: çağıran bilir (parola gibi). Kendiliğinden güçlü profil denenmez:
         // her yanlış parolada 2 GiB ayırmak küçük cihazlarda süreci öldürebilir.
-        {
-            read_at(&mut r, start_pos, &mut salt)?;
-            let p0 = cascade::StealthProbe::with_profile(password, salt, strong)?;
-            // 1) Tek parça dosya.
-            if p0.last_record_ok(total, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
-                r.seek(SeekFrom::Start(start_pos + salt_len))?;
-                return p0.decrypt((&mut r).take(total - salt_len), &mut w);
-            }
-            // 2) İnkâr edilebilir dosya: iki eşit yarı.
-            if total % 2 == 0 && total / 2 >= salt_len + cascade::OVERHEAD as u64 {
-                let half = total / 2;
-                if p0.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + o, b))? {
-                    r.seek(SeekFrom::Start(start_pos + salt_len))?;
-                    return p0.decrypt((&mut r).take(half - salt_len), &mut w);
-                }
-                read_at(&mut r, start_pos + half, &mut salt)?;
-                let p1 = cascade::StealthProbe::with_profile(password, salt, strong)?;
-                if p1.last_record_ok(half, &mut |o, b| read_at(&mut r, start_pos + half + o, b))? {
-                    r.seek(SeekFrom::Start(start_pos + half + salt_len))?;
-                    return p1.decrypt((&mut r).take(half - salt_len), &mut w);
+        let half = total / 2;
+        let candidates: &[(u64, &[u64])] = if total % 2 == 0 && half >= salt_len + cascade::OVERHEAD as u64 {
+            &[(0, &[total, half]), (half, &[half])]
+        } else {
+            &[(0, &[total])]
+        };
+        for &(ofs, lengths) in candidates {
+            let base = start_pos + ofs;
+            let mut salt = [0u8; format::SALT_LEN];
+            read_at(&mut r, base, &mut salt)?;
+            let probe = cascade::StealthProbe::with_profile(password, salt, strong)?;
+            for &len in lengths {
+                if probe.last_record_ok(len, &mut |o, b| read_at(&mut r, base + o, b))? {
+                    r.seek(SeekFrom::Start(base + salt_len))?;
+                    return probe.decrypt((&mut r).take(len - salt_len), &mut w).map(Some);
                 }
             }
         }
         Err(bad())
-    })();
-    enforce_min_decrypt_duration(start);
-    result.map(Some)
+    })
 }
 
 struct Counting<W> {
@@ -456,8 +401,7 @@ pub fn encrypt_deniable<R1: Read, R2: Read, W: Write>(
             }
         }
     }
-    w.flush()?;
-    Ok(())
+    Ok(w.flush()?)
 }
 
 /// Eski Kyber modu: Kyber-768 (NIST 3. tur; FIPS 203 öncesi). Paylaşılan gizlilik AES anahtarı olur; gizli anahtar `secret_key_out`'a parola ile şifrelenmiş yazılır.
@@ -469,47 +413,22 @@ pub fn encrypt_kyber<R: Read, W: Write>(
     secret_key_out: &mut dyn Write,
 ) -> Result<()> {
     validate_password(password)?;
-    let mut kp = nist_kyber::generate_keypair()?;
-    let (mut ss, kem_ct) = nist_kyber::encapsulate(&kp.public_key)?;
-    if ss.len() < 32 {
-        crypto::secure_zero(ss.as_mut_slice());
-        return Err(Error::Crypto("Kyber shared secret too short".into()));
-    }
-    let mut aes_key: [u8; 32] = ss[..32]
-        .try_into()
-        .map_err(|_| Error::Crypto("Kyber shared secret too short".into()))?;
+    let kp = nist_kyber::generate_keypair()?;
+    let (ss, kem_ct) = nist_kyber::encapsulate(&kp.public_key)?;
+    let ss = Zeroizing::new(ss);
+    let aes_key = ss.first_chunk::<32>().ok_or_else(|| Error::Crypto("Kyber shared secret too short".into()))?;
     let nonce = crypto::gen_nonce()?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader.read_to_end(&mut plaintext)?;
-    let ciphertext_with_tag = crypto::aes_gcm_encrypt(&aes_key, &nonce, &plaintext)?;
-    crypto::secure_zero(plaintext.as_mut_slice());
+    let plaintext = format::read_secret(&mut reader)?;
+    let ciphertext_with_tag = crypto::aes_gcm_encrypt(aes_key, &nonce, &plaintext)?;
+    drop(plaintext);
     format::write_header(&mut writer, format::VERSION_LEGACY, format::FORMAT_KYBER)?;
     format::write_kyber_payload(&mut writer, &kem_ct, &nonce, &ciphertext_with_tag)?;
     let key_salt = crypto::gen_salt()?;
     let key_nonce = crypto::gen_nonce()?;
     let kdf = crypto::KDF_ARGON2;
-    let mut key_file_key = crypto::derive_key(password, &key_salt, kdf)?;
+    let key_file_key = Zeroizing::new(crypto::derive_key(password, &key_salt, kdf)?);
     let encrypted_sk = crypto::aes_gcm_encrypt(&key_file_key, &key_nonce, &kp.secret_key)?;
-    format::write_encrypted_secret_key(secret_key_out, 3, &key_salt, kdf, &key_nonce, &encrypted_sk)?;
-    crypto::secure_zero(ss.as_mut_slice());
-    crypto::secure_zero(&mut aes_key);
-    crypto::secure_zero(kp.secret_key.as_mut_slice());
-    crypto::secure_zero(&mut key_file_key);
-    Ok(())
-}
-
-/// Okuyucudan tampon dolana veya akış bitene kadar okur (kısa okumalara dayanıklı).
-fn fill_buf<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(n)
+    format::write_encrypted_secret_key(secret_key_out, 3, &key_salt, kdf, &key_nonce, &encrypted_sk)
 }
 
 /// v8 başlığı: MAGIC(4) + sürüm(2) + format(1) + salt(32) + kdf(1) + taban nonce(12).
@@ -525,28 +444,16 @@ fn aes_chunk_aad(header: &[u8; AES_HDR_LEN], index: u32, last: bool) -> [u8; AES
 }
 
 fn aes_stream_header(salt: &[u8; format::SALT_LEN], kdf: u8, base_nonce: &[u8; format::NONCE_LEN]) -> [u8; AES_HDR_LEN] {
-    let mut h = [0u8; AES_HDR_LEN];
-    h[..4].copy_from_slice(format::MAGIC);
-    h[4..6].copy_from_slice(&format::VERSION_AES_STREAM.to_le_bytes());
-    h[6] = format::FORMAT_AES;
-    h[7..7 + format::SALT_LEN].copy_from_slice(salt);
-    h[7 + format::SALT_LEN] = kdf;
-    h[8 + format::SALT_LEN..].copy_from_slice(base_nonce);
-    h
+    let version = format::VERSION_AES_STREAM.to_le_bytes();
+    let h = [&format::MAGIC[..], &version, &[format::FORMAT_AES], salt, &[kdf], base_nonce].concat();
+    h.try_into().expect("AES_HDR_LEN")
 }
 
-/// AES v8 parçası (tampon yeniden kullanılır, bırakılırken sıfırlanır).
-struct AesChunk {
-    buf: Zeroizing<Vec<u8>>,
-    len: usize,
-    index: u32,
-    last: bool,
-}
+const AES_RECORD: usize = AES_CHUNK_SIZE + crypto::TAG_LEN;
 
-fn aes_chunks(n: usize) -> Vec<AesChunk> {
-    (0..n)
-        .map(|_| AesChunk { buf: Zeroizing::new(vec![0u8; AES_CHUNK_SIZE + crypto::TAG_LEN]), len: 0, index: 0, last: false })
-        .collect()
+/// Toplu iş: çekirdek başına parçalar, tampon boyu, parça no sınırı.
+fn aes_plan() -> (usize, usize, u64) {
+    (par::batch_len(), AES_RECORD, u64::from(u32::MAX) - 1)
 }
 
 fn aes_cipher(key: &[u8; crypto::KEY_LEN]) -> aes_gcm::Aes256Gcm {
@@ -558,9 +465,13 @@ fn aes_cipher(key: &[u8; crypto::KEY_LEN]) -> aes_gcm::Aes256Gcm {
 /// Format v8: başlık ve parça sırası AAD ile doğrulanır; son parça işaretlidir, böylece dosya
 /// sonunun kesilmesi, parça eklenmesi/yer değiştirmesi ve başlık (KDF) değişikliği tespit edilir.
 /// Parçalar çekirdeklere dağıtılıp yerinde şifrelenir; çıktı sıralıdır.
-pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
-    use aes_gcm::aead::AeadInPlace;
+pub fn encrypt_aes<R: Read, W: Write>(reader: R, writer: W, password: &str) -> Result<()> {
     validate_password(password)?;
+    crypto::clean_stack(|| encrypt_aes_chunks(reader, writer, password))
+}
+
+fn encrypt_aes_chunks<R: Read, W: Write>(reader: R, mut writer: W, password: &str) -> Result<()> {
+    use aes_gcm::aead::AeadInPlace;
     let salt = crypto::gen_salt()?;
     let base_nonce = crypto::gen_nonce()?;
     let kdf = crypto::KDF_ARGON2;
@@ -568,50 +479,32 @@ pub fn encrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
     let cipher = aes_cipher(&key);
     let header = aes_stream_header(&salt, kdf, &base_nonce);
     writer.write_all(&header)?;
-    let mut batch = aes_chunks(par::batch_len());
-    let mut look = Zeroizing::new(vec![0u8; AES_CHUNK_SIZE + crypto::TAG_LEN]);
-    let mut look_len = fill_buf(&mut reader, &mut look[..AES_CHUNK_SIZE])?;
-    let mut index: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() {
-            let c = &mut batch[n];
-            std::mem::swap(&mut c.buf, &mut look);
-            c.len = look_len;
-            look_len = if c.len == AES_CHUNK_SIZE { fill_buf(&mut reader, &mut look[..AES_CHUNK_SIZE])? } else { 0 };
-            c.last = look_len == 0;
-            c.index = index;
-            n += 1;
-            if c.last {
-                done = true;
-                break;
-            }
-            index = index
-                .checked_add(1)
-                .filter(|i| *i < u32::MAX)
-                .ok_or_else(|| Error::Format("Too many chunks".into()))?;
-        }
-        par::for_each_mut(&mut batch[..n], |c| {
-            let nonce = crypto::nonce_for_chunk(&base_nonce, c.index);
-            let (msg, tag_slot) = c.buf.split_at_mut(c.len);
-            let tag = cipher
-                .encrypt_in_place_detached((&nonce).into(), &aes_chunk_aad(&header, c.index, c.last), msg)
-                .map_err(|_| Error::Crypto("Encryption failed".into()))?;
-            tag_slot[..crypto::TAG_LEN].copy_from_slice(&tag);
-            Ok(())
-        })?;
-        for c in &batch[..n] {
-            writer.write_all(&((c.len + crypto::TAG_LEN) as u32).to_le_bytes())?;
-            writer.write_all(&c.buf[..c.len + crypto::TAG_LEN])?;
-        }
-        if done {
-            break;
-        }
-    }
+    let seal = |c: &mut par::Chunk| {
+        let nonce = crypto::nonce_for_chunk(&base_nonce, c.index as u32);
+        let (msg, tag_slot) = c.buf.split_at_mut(c.len);
+        let tag = cipher
+            .encrypt_in_place_detached((&nonce).into(), &aes_chunk_aad(&header, c.index as u32, c.last), msg)
+            .map_err(|_| Error::Crypto("Encryption failed".into()))?;
+        tag_slot[..crypto::TAG_LEN].copy_from_slice(&tag);
+        c.len += crypto::TAG_LEN;
+        Ok(())
+    };
+    par::run_chunks(
+        aes_plan(),
+        par::read_ahead(reader, AES_CHUNK_SIZE, AES_RECORD)?,
+        |b| par::for_each_mut(b, seal),
+        |c| {
+            writer.write_all(&(c.len as u32).to_le_bytes())?;
+            Ok(writer.write_all(&c.buf[..c.len])?)
+        },
+    )?;
     writer.write_all(&0u32.to_le_bytes())?;
-    writer.flush()?;
-    Ok(())
+    Ok(writer.flush()?)
+}
+
+/// Parça uzunluk alanı (LE).
+fn read_len<R: Read>(r: &mut R) -> Result<usize> {
+    Ok(u32::from_le_bytes(format::read_array(r)?) as usize)
 }
 
 /// AES v8 gövdesini çözer (başlık okunmuş olarak). Son parça, arkasından sonlandırıcı (0)
@@ -626,74 +519,40 @@ fn decrypt_aes_v8<R: Read, W: Write>(
     use aes_gcm::aead::AeadInPlace;
     let bad = || Error::Crypto("Decryption failed".into());
     let cipher = aes_cipher(key);
-    let read_u32 = |r: &mut R| -> Result<usize> {
-        let mut b = [0u8; 4];
-        r.read_exact(&mut b)?;
-        Ok(u32::from_le_bytes(b) as usize)
+    let open = |c: &mut par::Chunk| {
+        let nonce = crypto::nonce_for_chunk(base_nonce, c.index as u32);
+        let aad = aes_chunk_aad(header, c.index as u32, c.last);
+        let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - crypto::TAG_LEN);
+        cipher
+            .decrypt_in_place_detached((&nonce).into(), &aad, msg, aes_gcm::Tag::from_slice(tag))
+            .map_err(|_| bad())?;
+        c.len -= crypto::TAG_LEN;
+        Ok(())
     };
-    let mut batch = aes_chunks(par::batch_len());
-    let mut next = read_u32(reader)?;
-    let mut index: u32 = 0;
-    loop {
-        let mut n = 0;
-        let mut done = false;
-        while n < batch.len() {
-            let len = next;
-            if !(crypto::TAG_LEN..=AES_CHUNK_SIZE + crypto::TAG_LEN).contains(&len) {
+    let mut next = read_len(reader)?;
+    par::run_chunks(
+        aes_plan(),
+        |c| {
+            c.len = next;
+            if !(crypto::TAG_LEN..=AES_RECORD).contains(&c.len) {
                 return Err(bad());
             }
-            let c = &mut batch[n];
-            reader.read_exact(&mut c.buf[..len])?;
-            next = read_u32(reader)?;
-            c.len = len;
+            reader.read_exact(&mut c.buf[..c.len])?;
+            next = read_len(reader)?;
             c.last = next == 0;
-            c.index = index;
-            if !c.last && len != AES_CHUNK_SIZE + crypto::TAG_LEN {
-                return Err(bad());
-            }
-            n += 1;
-            if c.last {
-                done = true;
-                break;
-            }
-            index = index
-                .checked_add(1)
-                .filter(|i| *i < u32::MAX)
-                .ok_or_else(|| Error::Format("Too many chunks".into()))?;
-        }
-        par::for_each_mut(&mut batch[..n], |c| {
-            let nonce = crypto::nonce_for_chunk(base_nonce, c.index);
-            let (msg, tag) = c.buf[..c.len].split_at_mut(c.len - crypto::TAG_LEN);
-            cipher
-                .decrypt_in_place_detached(
-                    (&nonce).into(),
-                    &aes_chunk_aad(header, c.index, c.last),
-                    msg,
-                    aes_gcm::Tag::from_slice(tag),
-                )
-                .map_err(|_| bad())
-        })?;
-        if done {
-            // Sonlandırıcıdan sonra veri olmamalı (ekleme saldırısı). Çıktı yazılmadan önce denetlenir.
-            let mut extra = [0u8; 1];
-            if fill_buf(reader, &mut extra)? != 0 {
-                return Err(bad());
-            }
-        }
-        for c in &batch[..n] {
-            writer.write_all(&c.buf[..c.len - crypto::TAG_LEN])?;
-        }
-        if done {
-            writer.flush()?;
-            return Ok(());
-        }
-    }
+            // Son olmayan her parça tam boydadır; sonlandırıcıdan sonra veri olamaz (ekleme saldırısı).
+            let ok = if c.last { format::fill(reader, &mut [0u8; 1])? == 0 } else { c.len == AES_RECORD };
+            ok.then_some(()).ok_or_else(bad)
+        },
+        |b| par::for_each_mut(b, open),
+        |c| Ok(writer.write_all(&c.buf[..c.len])?),
+    )?;
+    Ok(writer.flush()?)
 }
 
 /// AES modu dosyasını çözer. v8 (güncel), v4 (chunked) ve v3 (tek blok) desteklenir.
 pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &str) -> Result<()> {
-    let start = Instant::now();
-    let result = (|| {
+    with_min_duration(|| {
         password::check_decrypt_password(password)?;
         let (version, format_byte) = format::read_header(&mut reader)?;
         if format_byte != format::FORMAT_AES {
@@ -718,9 +577,7 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
             let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
             let mut chunk_index: u32 = 0;
             loop {
-                let mut len_buf = [0u8; 4];
-                reader.read_exact(&mut len_buf)?;
-                let len = u32::from_le_bytes(len_buf) as usize;
+                let len = read_len(&mut reader)?;
                 if len == 0 {
                     break;
                 }
@@ -740,13 +597,10 @@ pub fn decrypt_aes<R: Read, W: Write>(mut reader: R, mut writer: W, password: &s
         } else {
             let (salt, kdf, nonce, ciphertext_with_tag) = format::read_kaotik_payload(&mut reader, version)?;
             let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
-            let plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?);
-            writer.write_all(&plaintext)?;
+            writer.write_all(&Zeroizing::new(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext_with_tag)?))?;
         }
         Ok(())
-    })();
-    enforce_min_decrypt_duration(start);
-    result
+    })
 }
 
 /// Kyber mod dosyasını çözer. Gizli anahtar `key_file_reader`'dan parola ile açılır; KEM decapsulate sonrası AES ile çözülür.
@@ -757,150 +611,105 @@ pub fn decrypt_kyber<R: Read, W: Write>(
     password: &str,
     key_file_reader: &mut dyn Read,
 ) -> Result<()> {
-    let start = Instant::now();
-    let result = (|| {
+    with_min_duration(|| {
         password::check_decrypt_password(password)?;
         // Anahtar dosyası birkaç KiB'tır; büyük/zararlı dosyada belleği şişirmemek için sınırla.
         let mut key_file = Vec::new();
         key_file_reader.take(64 * 1024).read_to_end(&mut key_file)?;
-        let unlock = |bytes: &[u8]| -> Result<Zeroizing<Vec<u8>>> {
-            let (_key_ver, key_salt, key_kdf, key_nonce, encrypted_sk) =
-                format::read_encrypted_secret_key(&mut &bytes[..])?;
-            let key_file_key = Zeroizing::new(crypto::derive_key(password, &key_salt, key_kdf)?);
-            Ok(Zeroizing::new(crypto::aes_gcm_decrypt(&key_file_key, &key_nonce, &encrypted_sk)?))
+        let unlock = |(_, salt, kdf, nonce, encrypted_sk): format::EncryptedSecretKeyPayload| {
+            let key = Zeroizing::new(crypto::derive_key(password, &salt, kdf)?);
+            crypto::aes_gcm_decrypt(&key, &nonce, &encrypted_sk).map(Zeroizing::new)
         };
         // v2 dosyada sürüm baytı yoktur, ilk bayt tuzdur: tuzu 3 ile başlayan v2 dosya (1/256) önce
         // v3 sanılır; o yorum açmazsa v2 olarak da denenir.
-        let mut sk_bytes = match unlock(&key_file) {
-            Ok(sk) => sk,
-            Err(e) if key_file.first() == Some(&3) => {
-                format::read_encrypted_secret_key_v2(&mut &key_file[..]).and_then(|p| {
-                    let key = Zeroizing::new(crypto::derive_key(password, &p.1, p.2)?);
-                    Ok(Zeroizing::new(crypto::aes_gcm_decrypt(&key, &p.3, &p.4)?))
-                }).map_err(|_| e)?
+        let sk_bytes = format::read_encrypted_secret_key(&mut &key_file[..]).and_then(unlock).or_else(|e| {
+            if key_file.first() != Some(&3) {
+                return Err(e);
             }
-            Err(e) => return Err(e),
-        };
+            format::read_encrypted_secret_key_v2(&mut &key_file[..]).and_then(unlock).map_err(|_| e)
+        })?;
         let (_version, format_byte) = format::read_header(&mut reader)?;
         if format_byte != format::FORMAT_KYBER {
-            crypto::secure_zero(sk_bytes.as_mut_slice());
             return Err(Error::Format("Not a Kyber format file".into()));
         }
         let (kem_ct, nonce, ciphertext_with_tag) = format::read_kyber_payload(&mut reader)?;
-        let mut ss = Zeroizing::new(nist_kyber::decapsulate(&kem_ct, &sk_bytes)?);
-        crypto::secure_zero(sk_bytes.as_mut_slice());
-        if ss.len() < 32 {
-            crypto::secure_zero(ss.as_mut_slice());
-            return Err(Error::Crypto("Decryption failed".into()));
-        }
-        let mut aes_key: [u8; 32] = ss[..32]
-            .try_into()
-            .map_err(|_| Error::Crypto("Decryption failed".into()))?;
-        let mut plaintext = Zeroizing::new(crypto::aes_gcm_decrypt(&aes_key, &nonce, &ciphertext_with_tag)?);
-        writer.write_all(&plaintext)?;
-        crypto::secure_zero(plaintext.as_mut_slice());
-        crypto::secure_zero(ss.as_mut_slice());
-        crypto::secure_zero(&mut aes_key);
+        let ss = Zeroizing::new(nist_kyber::decapsulate(&kem_ct, &sk_bytes)?);
+        drop(sk_bytes);
+        let aes_key = ss.first_chunk::<32>().ok_or_else(|| Error::Crypto("Decryption failed".into()))?;
+        writer.write_all(&Zeroizing::new(crypto::aes_gcm_decrypt(aes_key, &nonce, &ciphertext_with_tag)?))?;
         Ok(())
-    })();
-    enforce_min_decrypt_duration(start);
-    result
+    })
 }
 
 /// Dosya **yapısını** doğrular (header + payload öneki). Parola veya içeriği çözmez: başarı,
 /// dosyanın sağlam ya da gerçek olduğunu göstermez (bunu yalnızca çözme doğrular).
 pub fn verify_file<R: Read>(mut reader: R) -> Result<()> {
     let (version, format_byte) = format::read_header(&mut reader)?;
-    match format_byte {
-        format::FORMAT_KAOTIK
-            if version == format::VERSION_KAOTIK_STREAM || version == format::VERSION_KAOTIK_FRAMED =>
-        {
+    match (format_byte, version) {
+        (format::FORMAT_KAOTIK, format::VERSION_KAOTIK_STREAM | format::VERSION_KAOTIK_FRAMED) => {
             cascade::verify_stream(&mut reader, version)?;
         }
-        format::FORMAT_KAOTIK if version >= format::VERSION_KAOTIK_CASCADE => {
-            if version != format::VERSION_KAOTIK_CASCADE {
-                return Err(Error::Format("Unsupported kaotik version".into()));
-            }
-            let mut rest = [0u8; cascade::HEADER_LEN - 7 + cascade::OVERHEAD];
-            reader.read_exact(&mut rest)?;
+        (format::FORMAT_KAOTIK, format::VERSION_KAOTIK_CASCADE) => {
+            let rest: [u8; cascade::HEADER_LEN - 7 + cascade::OVERHEAD] = format::read_array(&mut reader)?;
             if rest[format::SALT_LEN] != crypto::KDF_ARGON2 {
                 return Err(Error::Format("Unsupported KDF for kaotik v9".into()));
             }
         }
-        format::FORMAT_KAOTIK => {
-            let mut salt = [0u8; format::SALT_LEN];
-            reader.read_exact(&mut salt)?;
-            if version >= format::VERSION_CURRENT {
-                let mut kdf = [0u8; 1];
-                reader.read_exact(&mut kdf)?;
-            }
-            let mut nonce = [0u8; format::NONCE_LEN];
-            reader.read_exact(&mut nonce)?;
+        (format::FORMAT_KAOTIK, format::VERSION_KAOTIK_CASCADE..) => {
+            return Err(Error::Format("Unsupported kaotik version".into()));
         }
-        format::FORMAT_AES if version == format::VERSION_AES_STREAM => {
-            // Çözücünün kuralları: her parça etiket..tam boy, sondan öncekiler tam boy, ardından 0
-            // sonlandırıcı ve dosya sonu.
-            let _ = format::read_aes_chunked_start(&mut reader)?;
-            let bad = || Error::Format("Invalid AES stream structure".into());
-            let mut prev_full = true;
-            let mut buf = vec![0u8; AES_CHUNK_SIZE + crypto::TAG_LEN];
-            loop {
-                let mut len_buf = [0u8; 4];
-                reader.read_exact(&mut len_buf)?;
-                let len = u32::from_le_bytes(len_buf) as usize;
-                if len == 0 {
-                    break;
-                }
-                if !prev_full || !(crypto::TAG_LEN..=AES_CHUNK_SIZE + crypto::TAG_LEN).contains(&len) {
-                    return Err(bad());
-                }
-                prev_full = len == AES_CHUNK_SIZE + crypto::TAG_LEN;
-                reader.read_exact(&mut buf[..len])?;
-            }
-            let mut extra = [0u8; 1];
-            if fill_buf(&mut reader, &mut extra)? != 0 {
-                return Err(bad());
+        (format::FORMAT_KAOTIK | format::FORMAT_AES, _) => {
+            format::read_start(&mut reader, version)?;
+            if format_byte == format::FORMAT_AES && version >= format::VERSION_AES_CHUNKED {
+                verify_aes_chunks(&mut reader, version == format::VERSION_AES_STREAM)?;
             }
         }
-        format::FORMAT_AES => {
-            if version >= format::VERSION_AES_CHUNKED {
-                let _ = format::read_aes_chunked_start(&mut reader)?;
-                loop {
-                    let mut len_buf = [0u8; 4];
-                    reader.read_exact(&mut len_buf)?;
-                    let len = u32::from_le_bytes(len_buf) as usize;
-                    if len == 0 {
-                        break;
-                    }
-                    if len > MAX_AES_CHUNK_SIZE {
-                        return Err(Error::Format("Chunk size exceeds limit".into()));
-                    }
-                    let mut skip = vec![0u8; len];
-                    reader.read_exact(&mut skip)?;
-                }
-            } else {
-                let mut salt = [0u8; format::SALT_LEN];
-                reader.read_exact(&mut salt)?;
-                let mut kdf = [0u8; 1];
-                reader.read_exact(&mut kdf)?;
-                let mut nonce = [0u8; format::NONCE_LEN];
-                reader.read_exact(&mut nonce)?;
-            }
-        }
-        format::FORMAT_KYBER => {
-            let (_, _, _) = format::read_kyber_payload(&mut reader)?;
+        (format::FORMAT_KYBER, _) => {
+            format::read_kyber_payload(&mut reader)?;
         }
         _ => return Err(Error::Format("Unknown format byte".into())),
     }
     Ok(())
 }
 
+/// AES parça düzeni. v8'de son parça dışındaki her parça tam boydur, en az bir parça vardır ve
+/// sonlandırıcıdan sonra veri olamaz (çözücünün kuralları). v4 bunları denetlemez.
+fn verify_aes_chunks<R: Read>(reader: &mut R, v8: bool) -> Result<()> {
+    let bad = || Error::Format("Malformed AES chunk layout".into());
+    let mut prev = None;
+    let mut skip = Vec::new();
+    loop {
+        let len = read_len(reader)?;
+        if len == 0 {
+            let ok = !v8 || (prev.is_some() && format::fill(reader, &mut [0u8; 1])? == 0);
+            return ok.then_some(()).ok_or_else(bad);
+        }
+        if len > MAX_AES_CHUNK_SIZE {
+            return Err(Error::Format("Chunk size exceeds limit".into()));
+        }
+        if v8 && (!(crypto::TAG_LEN..=AES_RECORD).contains(&len) || prev.is_some_and(|p| p != AES_RECORD)) {
+            return Err(bad());
+        }
+        prev = Some(len);
+        skip.resize(len, 0);
+        reader.read_exact(&mut skip)?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parça numarası nonce'ta 32 bittir: sınır, sayacın hiç başa dönmemesini sağlar. Değeri büyütmek
+    /// aynı anahtarla nonce tekrarı, küçültmek var olan büyük dosyaların reddi demektir.
+    #[test]
+    fn aes_chunk_numbers_stop_before_the_nonce_counter_wraps() {
+        assert_eq!(aes_plan().2, 0xFFFF_FFFE);
+    }
     use crate::chaotic;
     use crate::crypto::SALT_LEN;
     use std::io::Cursor;
+    use std::time::Instant;
 
     const TEST_PASSWORD: &str = "kX9#vL2qT!m8Rz4$wP7n";
 
@@ -1344,7 +1153,7 @@ mod tests {
             f
         };
         for (lens, ok) in [
-            (&[][..], true),
+            (&[][..], false),
             (&[tag][..], true),
             (&[tag + 1][..], true),
             (&[full][..], true),
@@ -1472,6 +1281,34 @@ mod tests {
         let mut dec = Vec::new();
         let err = decrypt_aes(Cursor::new(&cipher), &mut dec, TEST_PASSWORD).unwrap_err();
         assert!(matches!(err, Error::Format(_)));
+    }
+
+    /// v8 yapısal denetimi çözücüyle aynı düzeni ister.
+    #[test]
+    fn verify_file_checks_the_v8_layout() {
+        let mut ct = Vec::new();
+        encrypt_aes(&b"veri"[..], &mut ct, TEST_PASSWORD).unwrap();
+        let head = ct.len() - 4 - (4 + 4 + crypto::TAG_LEN);
+        let full = AES_CHUNK_SIZE + crypto::TAG_LEN;
+        let layout = |version: u16, lens: &[usize], tail: &[u8]| {
+            let mut f = ct[..head].to_vec();
+            f[4..6].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(format::read_header(&mut &f[..]).unwrap(), (version, format::FORMAT_AES));
+            for &n in lens {
+                f.extend_from_slice(&(n as u32).to_le_bytes());
+                f.resize(f.len() + n, 0);
+            }
+            verify_file(&[&f[..], &[0; 4], tail].concat()[..]).is_ok()
+        };
+        assert!(verify_file(&ct[..]).is_ok());
+        for good in [&[crypto::TAG_LEN][..], &[full], &[full, 20], &[full, full]] {
+            assert!(layout(8, good, b""), "{good:?}");
+            assert!(!layout(8, good, b"x"), "{good:?} + fazla bayt");
+        }
+        for bad in [&[][..], &[15], &[full + 1], &[20, 20], &[20, full]] {
+            assert!(!layout(8, bad, b""), "{bad:?}");
+            assert!(layout(4, bad, b"x"), "v4 {bad:?}");
+        }
     }
 
     #[test]
@@ -1633,7 +1470,7 @@ mod tests {
     }
 
     /// CLI'ın parola dönüşümü (sabit test dosyaları CLI ile üretildi).
-    fn fixture_password() -> String {
+    pub(crate) fn fixture_password() -> String {
         use sha2::{Digest, Sha256};
         let hex: String = Sha256::digest(TEST_PASSWORD.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         format!("{TEST_PASSWORD}|CTX:{}A1!", &hex[..16])
@@ -1748,8 +1585,18 @@ mod tests {
         assert!(t.elapsed() >= MIN_DECRYPT_DURATION, "{:?}", t.elapsed());
     }
 
-    /// Eski biçimlerde (v5, v9) okuma tavanı 256 MiB civarındadır: daha uzun bir gövde sonuna kadar
-    /// belleğe okunmaz, tavanda kesilip "too large" ile reddedilir (bellek tüketimi koruması).
+    /// Dolgu tavanı tam tutar: hizalama en kötü boyda, rastgele ek blok en çokken aşılmaz, erişilir.
+    #[test]
+    fn padding_overhead_limit_is_exact() {
+        let text = [0u8; KAOTIK_PAD_BLOCK - 7]; // uzunluk alanıyla bloğu bir bayt taşar
+        let most = (0..500).map(|_| apply_random_padding(&text).unwrap().len() - text.len()).max();
+        assert_eq!(most, Some(MAX_KAOTIK_PADDING_OVERHEAD));
+        assert_eq!(MAX_KAOTIK_PADDING_OVERHEAD, 2311);
+    }
+
+    /// Eski biçimlerde (v5, v9) okuma tavanı en büyük geçerli dosyadır (256 MiB metin, 2311 bayt dolgu,
+    /// etiketler): daha uzun bir gövde sonuna kadar belleğe okunmaz, tavanda kesilip "too large" ile
+    /// reddedilir (bellek tüketimi koruması). Sayılar bilerek sabitlerden bağımsız yazılıdır.
     #[test]
     fn legacy_bodies_over_the_read_cap_are_cut_off() {
         struct Count<R>(R, u64);
@@ -1761,7 +1608,11 @@ mod tests {
             }
         }
         let body = (MAX_KAOTIK_SIZE + (8 << 20)) as u64;
-        for version in [format::VERSION_KAOTIK_PADDED, format::VERSION_KAOTIK_CASCADE] {
+        let largest = (256u64 << 20) + 2311;
+        for (version, read) in [
+            (format::VERSION_KAOTIK_PADDED, 7 + largest + 32 + 64 + 1),
+            (format::VERSION_KAOTIK_CASCADE, 7 + (32 + 1 + 24 + 12) + largest + 32 + 1),
+        ] {
             let mut head = Vec::new();
             format::write_header(&mut head, version, format::FORMAT_KAOTIK).unwrap();
             head.extend_from_slice(&[0u8; 32]);
@@ -1769,7 +1620,7 @@ mod tests {
             let mut r = Count(Cursor::new(head.clone()).chain(std::io::repeat(0).take(body)), 0);
             let e = decrypt_kaotik(&mut r, &mut Vec::new(), TEST_PASSWORD).unwrap_err().to_string();
             assert!(e.contains("too large"), "v{version}: {e}");
-            assert!(r.1 < head.len() as u64 + body - (4 << 20), "v{version}: {} bayt okundu", r.1);
+            assert_eq!(r.1, read, "v{version}");
         }
     }
 
@@ -1796,19 +1647,23 @@ mod tests {
         assert!(!e.contains("Truncated header"), "{e}");
     }
 
-    /// Tampon yalnızca kalan süre kadar uyur: 100 ms önce başlamış bir işlem ~20 ms bekler,
-    /// süresi dolmuş olan hiç beklemez.
+    /// Tampon yalnızca kalan süre kadar uyur: 100 ms süren işlem ~20 ms bekler, 300 ms
+    /// süren hiç beklemez. Meşgul makinede her uyku uzayabilir: üst sınıra denemelerin en kısası bakar.
     #[test]
     fn min_decrypt_duration_sleeps_only_the_remainder() {
-        let start = Instant::now().checked_sub(Duration::from_millis(100)).unwrap();
-        let t = Instant::now();
-        enforce_min_decrypt_duration(start);
-        assert!(start.elapsed() >= MIN_DECRYPT_DURATION);
-        assert!(t.elapsed() < Duration::from_millis(150), "{:?}", t.elapsed());
-        let start = Instant::now().checked_sub(Duration::from_millis(500)).unwrap();
-        let t = Instant::now();
-        enforce_min_decrypt_duration(start);
-        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        for (work, max) in [(100, 200), (300, 380)] {
+            let run = || {
+                let t = Instant::now();
+                let slow = || {
+                    std::thread::sleep(Duration::from_millis(work));
+                    Ok(())
+                };
+                with_min_duration(slow).unwrap();
+                assert!(t.elapsed() >= MIN_DECRYPT_DURATION);
+                t.elapsed()
+            };
+            assert!((0..50).any(|_| run() < Duration::from_millis(max)), "{work}");
+        }
     }
 
     /// Konumlanabilir çözme: etiketli eski dosya doğru yola gider; okuyucu dosyanın başında değil

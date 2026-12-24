@@ -59,19 +59,19 @@ pub fn encode(data: &[u8]) -> Result<Vec<&'static str>> {
 /// ilk 4 harf (en az 4) olarak verilebilir; büyük/küçük harf önemsiz.
 pub fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>> {
     let list = words();
-    // Sözcük sıra numaraları ve küçük harfe çevrilmiş sözcükler anahtarın kendisidir: sıfırlanır.
-    let mut idx = Zeroizing::new(Vec::new());
+    // Kelime numaraları da anahtarın kendisidir: tam boyda ayrılır, bırakılırken silinir.
+    let mut idx = Zeroizing::new(Vec::with_capacity(text.split_whitespace().count()));
     for w in text.split_whitespace() {
         // "1." gibi numaraları atla (yazdırılan listeden kopyalama kolaylığı).
         if w.trim_end_matches(['.', ')', ':']).chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
         let w = Zeroizing::new(w.to_ascii_lowercase());
-        let found = list.iter().position(|x| *x == w.as_str()).or_else(|| {
-            let m: Vec<_> = (0..list.len()).filter(|&i| w.len() >= 4 && list[i].starts_with(w.as_str())).collect();
+        let found = list.iter().position(|x| *x == *w).or_else(|| {
+            let m: Vec<_> = (0..list.len()).filter(|&i| w.len() >= 4 && list[i].starts_with(&*w)).collect();
             (m.len() == 1).then(|| m[0])
         });
-        idx.push(found.ok_or_else(|| Error::Format(format!("Unknown word: {}", w.as_str())))?);
+        idx.push(found.ok_or_else(|| Error::Format(format!("Unknown word: {}", *w)))?);
     }
     let total = idx.len() * 11;
     // total = ENT + ENT/32 → ENT = total * 32 / 33
@@ -104,10 +104,7 @@ fn share_check(payload: &[u8]) -> [u8; 4] {
 
 /// Yükü `n` kâğıt payına böler; herhangi `k` tanesi yeter. Her pay ayrı bir kelime satırıdır.
 pub fn split(payload: &[u8; PAYLOAD_LEN], k: u8, n: u8) -> Result<Vec<String>> {
-    let check = share_check(payload);
-    let mut secret = Zeroizing::new(Vec::with_capacity(PAYLOAD_LEN + check.len()));
-    secret.extend_from_slice(payload);
-    secret.extend_from_slice(&check);
+    let secret = Zeroizing::new([&payload[..], &share_check(payload)].concat());
     let mut set = [0u8; 2];
     crate::crypto::random_bytes(&mut set)?;
     crate::shamir::split(&secret, k, n)?

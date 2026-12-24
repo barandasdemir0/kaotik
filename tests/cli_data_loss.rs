@@ -193,7 +193,7 @@ fn ignored_options_are_refused_before_any_output() {
 mod unix {
     use super::*;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -259,12 +259,10 @@ mod unix {
         let d = &t.0;
         std::fs::write(d.join("a"), "x").unwrap();
         std::fs::write(d.join("v1"), "kurbanin dosyasi").unwrap();
-        std::fs::write(d.join("v2"), "kurban").unwrap();
         std::os::unix::fs::symlink("v1", d.join(".kaotik_mutation_state")).unwrap();
-        std::os::unix::fs::symlink("v2", d.join(".kaotik_mutation_history")).unwrap();
-        fails(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"], "mutation state could not be saved");
+        fails(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"], ".kaotik_mutation_state");
+        assert!(!d.join("a.kao").exists());
         assert_eq!(std::fs::read_to_string(d.join("v1")).unwrap(), "kurbanin dosyasi");
-        assert_eq!(std::fs::read_to_string(d.join("v2")).unwrap(), "kurban");
     }
 
     #[test]
@@ -324,7 +322,6 @@ mod unix {
         let d = &t.0;
         std::fs::write(d.join("a"), "x").unwrap();
         std::os::unix::fs::symlink("/dev/zero", d.join(".kaotik_mutation_state")).unwrap();
-        std::os::unix::fs::symlink("/dev/zero", d.join(".kaotik_mutation_history")).unwrap();
         let t0 = std::time::Instant::now();
         let _ = run(d, &["encrypt", "-i", "a", "-o", "a.kao", "--mutating"]);
         let _ = run(d, &["decrypt", "-i", "a.kao", "-o", "b", "--mutating"]);
@@ -337,12 +334,17 @@ mod unix {
         let d = &t.0;
         mkfifo(&d.join("in"));
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            let mut c = Command::new(env!("CARGO_BIN_EXE_kaotik"))
-                .current_dir(d)
-                .env("KAOTIK_PASSWORD", PW)
-                .args(["encrypt", "-m", "aes", "-i", "in", "-o", "out"])
-                .spawn()
-                .unwrap();
+            let mut c = Command::new(env!("CARGO_BIN_EXE_kaotik"));
+            c.current_dir(d).env("KAOTIK_PASSWORD", PW).args(["encrypt", "-m", "aes", "-i", "in", "-o", "out"]);
+            // Testler arka planda (`&`, nohup) koşuyorsa sinyal yok sayılmış miras kalır; program buna uyar.
+            // SAFETY: exec'ten önce yalnızca async-signal-safe `signal` çağrılır.
+            unsafe {
+                c.pre_exec(move || {
+                    libc::signal(sig, libc::SIG_DFL);
+                    Ok(())
+                })
+            };
+            let mut c = c.spawn().unwrap();
             // Yazma ucu açık kalır: süreç, geçici dosyası açıkken girdi bekler.
             let _w = std::fs::OpenOptions::new().write(true).open(d.join("in")).unwrap();
             let tmp = || std::fs::read_dir(d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".kaotik-tmp"));

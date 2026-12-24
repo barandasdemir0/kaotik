@@ -12,6 +12,7 @@
 //! saldırılarını ekonomik olmaktan çıkarır.
 use crate::error::{Error, Result};
 use std::sync::LazyLock;
+use zeroize::Zeroizing;
 
 /// En kısa parola uzunluğu (karakter).
 pub const MIN_LENGTH: usize = 16;
@@ -137,44 +138,25 @@ fn char_pool_bits(c: char) -> f64 {
     pool.log2()
 }
 
-/// `s[i..]` başındaki en uzun sözlük kelimesi (leetspeak çözülmüş); (uzunluk, leet_kullanıldı).
-fn match_word(raw: &[char], norm: &[char], i: usize) -> Option<(usize, bool)> {
-    let mut best: Option<(usize, bool)> = None;
-    for wl in DICTIONARY.iter() {
-        if norm[i..].starts_with(wl) {
-            let leet = raw[i..i + wl.len()].iter().any(|c| !c.is_alphabetic());
-            if best.is_none_or(|(l, _)| wl.len() > l) {
-                best = Some((wl.len(), leet));
-            }
-        }
-    }
-    best
+/// `norm` (leetspeak çözülmüş) başındaki en uzun sözlük kelimesinin uzunluğu.
+fn match_word(norm: &[char]) -> Option<usize> {
+    DICTIONARY.iter().filter(|w| norm.starts_with(w)).map(Vec::len).max()
 }
 
-/// `s[i..]` başında 19xx / 20xx yılı.
-fn match_year(raw: &[char], i: usize) -> bool {
-    if i + 4 > raw.len() || !raw[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let y: u32 = raw[i..i + 4].iter().collect::<String>().parse().unwrap_or(0);
-    (1900..=2099).contains(&y)
+/// Baştaki 19xx / 20xx yılı.
+fn match_year(raw: &[char]) -> bool {
+    matches!(raw, ['1', '9', a, b, ..] | ['2', '0', a, b, ..] if a.is_ascii_digit() && b.is_ascii_digit())
 }
 
-/// `s[i..]` başında (≥3) klavye/alfabe dizisi, ileri veya geri; uzunluk.
-fn match_sequence(lower: &[char], i: usize) -> usize {
+/// Baştaki klavye/alfabe dizisinin (ileri veya geri) uzunluğu.
+fn match_sequence(lower: &[char]) -> usize {
     let mut best = 0;
     for seq in SEQUENCES {
         let fwd: Vec<char> = seq.chars().collect();
-        let rev: Vec<char> = fwd.iter().rev().copied().collect();
-        for s in [&fwd, &rev] {
+        let rev: Vec<char> = seq.chars().rev().collect();
+        for s in [fwd, rev] {
             for start in 0..s.len() {
-                let mut n = 0;
-                while i + n < lower.len() && start + n < s.len() && lower[i + n] == s[start + n] {
-                    n += 1;
-                }
-                if n >= 3 && n > best {
-                    best = n;
-                }
+                best = best.max(s[start..].iter().zip(lower).take_while(|(a, b)| a == b).count());
             }
         }
     }
@@ -364,7 +346,7 @@ fn passphrase_bits(raw: &[char]) -> Option<f64> {
             n if n == w.len() => 1.0,
             _ => return None,
         };
-        bits += estimate_core(&w.iter().collect::<String>()).min(WORD_BITS + caps);
+        bits += estimate_core(w).min(WORD_BITS + caps);
     }
     Some(bits)
 }
@@ -372,17 +354,9 @@ fn passphrase_bits(raw: &[char]) -> Option<f64> {
 const COPY_WINDOW: usize = 256;
 const MAX_ESTIMATED: usize = 1024;
 
-/// `s[i..]` başında aynı karakterin tekrarı (≥3); uzunluk.
-fn match_repeat(chars: &[char], i: usize) -> usize {
-    let mut n = 1;
-    while i + n < chars.len() && chars[i + n] == chars[i] {
-        n += 1;
-    }
-    if n >= 3 {
-        n
-    } else {
-        0
-    }
+/// Baştaki karakterin art arda kaç kez geçtiği.
+fn match_repeat(chars: &[char]) -> usize {
+    chars.iter().take_while(|c| **c == chars[0]).count()
 }
 
 /// `i`'den başlayan ve son [`COPY_WINDOW`] karakter içinde de geçen en uzun dizgenin uzunluğu.
@@ -402,10 +376,23 @@ fn longest_earlier_copy(s: &[char], i: usize) -> Option<usize> {
 /// tekrarı bölüp tanınmasını engelleyebilir); çok uzun girdide (`--password-file` ile büyük dosya)
 /// süre sabit kalır. 1024 karakterlik parolanın gücü pratikte eşiğin çok üstündedir.
 pub fn estimate_bits(password: &str) -> f64 {
-    let raw: Vec<char> = password.chars().take(MAX_ESTIMATED).collect();
-    let password = &raw.iter().collect::<String>();
-    let mut best = estimate_core(password);
-    let lower: Vec<char> = raw.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    estimate_chars(&copy(password.len().min(MAX_ESTIMATED), password.chars().take(MAX_ESTIMATED)))
+}
+
+/// Parolanın (dönüştürülmüş) kopyası: düşerken silinir, tek ayırma olduğu için büyürken iz bırakmaz.
+fn copy(max: usize, chars: impl Iterator<Item = char>) -> Zeroizing<Vec<char>> {
+    let mut v = Zeroizing::new(Vec::with_capacity(max));
+    v.extend(chars.take(max));
+    v
+}
+
+fn lowercase(raw: &[char]) -> Zeroizing<Vec<char>> {
+    copy(raw.len(), raw.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)))
+}
+
+fn estimate_chars(raw: &[char]) -> f64 {
+    let mut best = estimate_core(raw);
+    let lower = lowercase(raw);
     // Eşit uzunlukta yinelemeler: ilk karakterler + log2(k) + (büyük/küçük değişiyorsa) 1 bit.
     let runs: Vec<(usize, usize)> = lower.chunk_by(|a, b| a == b).scan(0, |at, r| {
         let s = *at;
@@ -415,7 +402,7 @@ pub fn estimate_bits(password: &str) -> f64 {
     .collect();
     if let Some(&(_, k)) = runs.first() {
         if k >= 2 && runs.len() >= 3 && runs.iter().all(|&(_, n)| n == k) {
-            let head: String = runs.iter().map(|&(s, _)| raw[s]).collect();
+            let head = copy(runs.len(), runs.iter().map(|&(s, _)| raw[s]));
             let case_mix = runs.iter().any(|&(s, n)| raw[s..s + n].iter().any(|&c| c != raw[s]));
             best = best.min(estimate_core(&head) + (k as f64).log2() + if case_mix { 1.0 } else { 0.0 });
         }
@@ -424,9 +411,9 @@ pub fn estimate_bits(password: &str) -> f64 {
     // (rastgele maliyetinin yarısından ucuz): rastgele yarı tam bedelini öder; ikisi de rastgeleyse
     // bölmek sahte kalıplar doğuracağından denenmez.
     if raw.len() >= 6 {
-        let even: String = raw.iter().step_by(2).collect();
-        let odd: String = raw.iter().skip(1).step_by(2).collect();
-        let random = |h: &str| h.chars().map(char_pool_bits).sum::<f64>();
+        let every_other = |from: usize| copy(raw.len(), raw.iter().copied().skip(from).step_by(2));
+        let (even, odd) = (every_other(0), every_other(1));
+        let random = |h: &[char]| h.iter().copied().map(char_pool_bits).sum::<f64>();
         let (e, o) = (estimate_core(&even), estimate_core(&odd));
         if e < random(&even) / 2.0 || o < random(&odd) / 2.0 {
             best = best.min(e + o + 1.0);
@@ -437,21 +424,20 @@ pub fn estimate_bits(password: &str) -> f64 {
     let n = raw.len();
     if n >= 8 {
         let h = n / 2;
-        let first: String = raw[..h].iter().collect();
         let (second, middle) = if n.is_multiple_of(2) { (&raw[h..], 0.0) } else { (&raw[h + 1..], char_pool_bits(raw[h])) };
         if let Some(c) = derived_cost(&raw[..h], second) {
-            best = best.min(estimate_core(&first) + c + middle);
+            best = best.min(estimate_core(&raw[..h]) + c + middle);
         }
     }
-    if let Some(b) = passphrase_bits(&raw) {
+    if let Some(b) = passphrase_bits(raw) {
         best = best.min(b);
     }
     // Ters çevrilmiş parola ("drowssaP"): sözlük kurallarının ilk denediklerinden.
-    let reversed: String = raw.iter().rev().collect();
+    let reversed = copy(raw.len(), raw.iter().rev().copied());
     best = best.min(estimate_core(&reversed) + 1.0);
     // Üst sınır: bulunan karakter sınıflarının birleşimi kadar alfabeden rastgele seçim. Küçük bir
     // alfabeyle ("çğıöşü" ya da birkaç emoji) yazılmış parolayı karakter başına 6 bit saymasın.
-    best.min(raw.len() as f64 * alphabet_size(&raw).log2())
+    best.min(raw.len() as f64 * alphabet_size(raw).log2())
 }
 
 /// Parolada görülen karakter sınıflarının toplam büyüklüğü. ASCII dışı ve Türkçe olmayan
@@ -471,14 +457,13 @@ fn alphabet_size(raw: &[char]) -> f64 {
             n += size;
         }
     }
-    let mut other: Vec<char> = raw.iter().copied().filter(|&c| !c.is_ascii() && !TR.contains(c)).collect();
+    let mut other = copy(raw.len(), raw.iter().copied().filter(|&c| !c.is_ascii() && !TR.contains(c)));
     other.sort_unstable();
     other.dedup();
     (n + other.len() as f64).max(2.0)
 }
 
-fn estimate_core(password: &str) -> f64 {
-    let raw: Vec<char> = password.chars().collect();
+fn estimate_core(raw: &[char]) -> f64 {
     if raw.is_empty() {
         return 0.0;
     }
@@ -486,16 +471,16 @@ fn estimate_core(password: &str) -> f64 {
     for block in 1..=raw.len() / 2 {
         if raw.len().is_multiple_of(block) && raw.chunks(block).all(|c| c == &raw[..block]) {
             let reps = (raw.len() / block) as f64;
-            return estimate_bits(&raw[..block].iter().collect::<String>()) + reps.log2();
+            return estimate_chars(&raw[..block]) + reps.log2();
         }
     }
-    let lower: Vec<char> = raw.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
-    let norm: Vec<char> = lower.iter().map(|&c| deleet(c)).collect();
+    let lower = lowercase(raw);
+    let norm = copy(raw.len(), lower.iter().map(|&c| deleet(c)));
 
     let mixed_case = raw.iter().any(|c| c.is_ascii_lowercase());
     let mut bits = 0.0;
     let mut i = 0;
-    let mut seen_tokens: Vec<Vec<char>> = Vec::new();
+    let mut seen_tokens: Vec<&[char]> = Vec::new();
     while i < raw.len() {
         let caps = |len: usize| -> f64 {
             let up = raw[i..i + len].iter().filter(|c| c.is_uppercase()).count();
@@ -507,9 +492,9 @@ fn estimate_core(password: &str) -> f64 {
             }
         };
         // Kelime, aynı yerden başlayan daha uzun klavye/alfabe dizisinin önüne geçmez ("qwertyui").
-        let cst = match_constant(&raw, i).max(match_counting(&raw, i));
-        let phone = match_phone(&raw, i);
-        let date = match_date(&raw, i);
+        let cst = match_constant(raw, i).max(match_counting(raw, i));
+        let phone = match_phone(raw, i);
+        let date = match_date(raw, i);
         let (len, cost) = if cst > 0 && cst >= phone && cst >= date {
             (cst, 4.0 + (cst as f64).log2())
         } else if date > 0 && date >= phone {
@@ -518,14 +503,15 @@ fn estimate_core(password: &str) -> f64 {
         } else if phone > 0 {
             // Operatör kodu (~6 bit) + 7 rakam.
             (phone, 6.0 + 7.0 * 10f64.log2())
-        } else if let Some((len, leet)) = match_word(&raw, &norm, i).filter(|&(wl, _)| wl >= match_sequence(&lower, i)) {
+        } else if let Some(len) = match_word(&norm[i..]).filter(|&n| n >= match_sequence(&lower[i..])) {
+            let leet = raw[i..i + len].iter().any(|c| !c.is_alphabetic());
             (len, 11.0 + caps(len) + if leet { 1.0 } else { 0.0 })
-        } else if match_year(&raw, i) {
+        } else if match_year(&raw[i..]) {
             (4, 7.0)
         } else {
-            let seq = match_sequence(&lower, i);
+            let seq = match_sequence(&lower[i..]);
             // Tekrar büyük/küçük harfe duyarlı: "VvV" rastgele parolada tekrar sayılmaz.
-            let rep = match_repeat(&raw, i);
+            let rep = match_repeat(&raw[i..]);
             let step = match_step(&lower, i);
             if seq >= rep && seq >= step && seq >= 3 {
                 (seq, 4.0 + (seq as f64).log2() + caps(seq))
@@ -547,7 +533,7 @@ fn estimate_core(password: &str) -> f64 {
             _ => (len, cost),
         };
         // Aynı parçayı ikinci kez kullanmak neredeyse bedavadır ("Kedi123Kedi123").
-        let token: Vec<char> = lower[i..i + len].to_vec();
+        let token = &lower[i..i + len];
         if len >= 3 && seen_tokens.contains(&token) {
             bits += 2.0;
         } else {
@@ -569,7 +555,7 @@ pub fn validate_password(password: &str) -> Result<()> {
     if password.chars().count() < MIN_LENGTH {
         return Err(Error::Password("Password must be at least 16 characters".into()));
     }
-    let lowered = password.to_lowercase();
+    let lowered = Zeroizing::new(password.to_lowercase());
     if WEAK_PASSWORDS.contains(&lowered.as_str()) {
         return Err(Error::Password("Password is in weak password list".into()));
     }
@@ -710,6 +696,96 @@ mod tests {
         ] {
             assert!(validate_password(p).is_ok(), "{p} ~{:.0} bits", estimate_bits(p));
         }
+    }
+
+    fn bits_eq(p: &str, want: f64) {
+        let got = estimate_bits(p);
+        assert!((got - want).abs() < 1e-9, "{p}: {got} != {want}");
+    }
+
+    #[test]
+    fn pattern_costs_are_exact() {
+        let l26 = 26f64.log2();
+        // Kelime: 11 bit; baş harf / tamamen büyük +1; karışık büyük harf log2(n+1)+1; leet +1.
+        bits_eq("pass", 11.0);
+        bits_eq("Pass", 12.0);
+        bits_eq("PASS", 12.0);
+        bits_eq("paSs", 13.0);
+        bits_eq("PaSs", 12.0 + 3f64.log2());
+        bits_eq("p4ss", 12.0);
+        // En uzun kelime seçilir ("admin" değil).
+        bits_eq("administrator", 11.0);
+        bits_eq("1999", 7.0);
+        // Dizi: 4 + log2(uzunluk) (+ büyük harf); ileri ve geri.
+        bits_eq("bcdefg", 4.0 + 6f64.log2());
+        bits_eq("gfedcb", 4.0 + 6f64.log2());
+        bits_eq("Bcdefg", 5.0 + 6f64.log2());
+        // Tekrar: havuz + log2(tekrar); iki harf dizi sayılmaz.
+        bits_eq("aaab", l26 + 3f64.log2() + l26);
+        bits_eq("ab", 2.0 * l26);
+        // Tümüyle tekrar eden blok.
+        bits_eq("abab", 2.0 * l26 + 1.0);
+        // Aynı parçanın ikinci kullanımı 2 bit.
+        bits_eq("abcqabc", 4.0 + 3f64.log2() + l26 + 2.0);
+    }
+
+    #[test]
+    fn whole_password_transforms_cost_exactly() {
+        let l26 = 26f64.log2();
+        // Her karakter aynı sayıda yinelenmiş: ilk karakterler + log2(k), harf boyu değişiyorsa +1.
+        bits_eq("qqmmzz", 3.0 * l26 + 1.0);
+        bits_eq("QqMmZz", 3.0 * l26 + 2.0);
+        // İki öbek yetmez: iki ayrı tekrar sayılır.
+        bits_eq("qqqmmm", 2.0 * (l26 + 3f64.log2()));
+        // Ayna: ilk yarı + 1; tek uzunlukta ortadaki karakter de ödenir.
+        bits_eq("qmzrkvtxxtvkrzmq", 8.0 * l26 + 1.0);
+        bits_eq("qmzrkvtxpxtvkrzmq", 9.0 * l26 + 1.0);
+        // Telefon: işletmeci kodu 6 bit + 7 rakam.
+        bits_eq("05327391846", 6.0 + 7.0 * 10f64.log2());
+        // Ayırıcılı sözcükler: her biri en çok WORD_BITS, büyük harfle +1.
+        let words: Vec<char> = "Qmzrkv-xtqwzp-VKRZMQ".chars().collect();
+        assert!((passphrase_bits(&words).unwrap() - (33f64.log2() + 3.0 * WORD_BITS + 2.0)).abs() < 1e-9);
+        // Alfabe: Türkçe harfler tek sınıf; diğer ASCII dışı karakterlerin yalnızca farklı olanları.
+        assert_eq!(alphabet_size(&['a', 'é', 'ß', 'é']), 28.0);
+        assert_eq!(alphabet_size(&['a', 'ç', 'ş']), 38.0);
+    }
+
+    #[test]
+    fn every_leet_and_turkish_substitution_is_undone() {
+        for (leet, plain) in [
+            ("l0ve", "love"),
+            ("adm1n", "admin"),
+            ("adm!n", "admin"),
+            ("s3cret", "secret"),
+            ("pa55", "pass"),
+            ("pa$$", "pass"),
+            ("7est", "test"),
+            ("8atman", "batman"),
+            ("9oogle", "google"),
+        ] {
+            bits_eq(leet, estimate_bits(plain) + 1.0);
+        }
+        for (tr, plain) in [
+            ("gızli", "gizli"),
+            ("şifre", "sifre"),
+            ("ğuclu", "guclu"),
+            ("güclu", "guclu"),
+            ("yönetici", "yonetici"),
+            ("guçlu", "guclu"),
+        ] {
+            bits_eq(tr, estimate_bits(plain));
+        }
+    }
+
+    #[test]
+    fn strength_threshold_is_inclusive() {
+        // 5 kelime (55) + 2 baş harf (2) + yıl (7) = tam 64 bit; bir baş harf eksik: 63.
+        let p = "DragonMonkeyhellosecretwinter1999";
+        bits_eq(p, MIN_STRENGTH_BITS);
+        assert!(validate_password(p).is_ok());
+        let q = "Dragonmonkeyhellosecretwinter1999";
+        assert!(estimate_bits(q) < MIN_STRENGTH_BITS);
+        assert!(validate_password(q).is_err());
     }
 
     #[test]

@@ -18,8 +18,7 @@ s = open(f, encoding="utf-8").read()
 open(f, "w", encoding="utf-8").write(s.replace(a, b))
 PY
 }
-sub src/crypto.rs '.m_cost(65536) // 64 MiB' '.m_cost(64)'
-sub src/crypto.rs '.t_cost(3)' '.t_cost(1)'
+sub src/crypto.rs 'argon2id(password, salt, 65536, 3, 1)' 'argon2id(password, salt, 64, 1, 1)'
 sub src/crypto.rs 'pub const STRONG_M_KIB: u32 = 2 * 1024 * 1024;' 'pub const STRONG_M_KIB: u32 = 64;'
 sub src/lib.rs 'const MIN_DECRYPT_DURATION: Duration = Duration::from_millis(120);' 'const MIN_DECRYPT_DURATION: Duration = Duration::from_millis(0);'
 echo "fast KDF: $1"

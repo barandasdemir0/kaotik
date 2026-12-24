@@ -35,6 +35,10 @@ path = "tests/cli_yubikey.rs"
 required-features = ["extras"]
 
 [[test]]
+name = "cli_files"
+path = "tests/cli_files.rs"
+required-features = ["extras"]
+[[test]]
 name = "cli_pipe"
 path = "tests/cli_pipe.rs"
 required-features = ["extras"]
@@ -60,7 +64,15 @@ keyring = ["dep:keyring"]
 
 [dependencies]
 getrandom = "0.2"
-aes-gcm = "0.10"
+# zeroize: şifre nesneleri düşerken anahtarlarını siler (AES'in ilk iki tur anahtarı ham anahtarın kendisidir).
+# Özellik her pakette ayrı açılır: `aes-gcm` kendi alt paketlerininkini açmaz (tests/secret_residue.rs denetler).
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", features = ["zeroize"] }
+ctr = { version = "0.9", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+polyval = { version = "0.6", features = ["zeroize"] }
+poly1305 = { version = "0.9", features = ["zeroize"] }
+digest = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.10"
 pbkdf2 = "0.12"
 hkdf = "0.12"
@@ -78,7 +90,7 @@ libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["m
 x25519-dalek = "3.0.0"
 curve25519-dalek = "5.1.0"   # Elligator 2 için kirli geçici anahtar (EIGHT_TORSION)
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
-chacha20poly1305 = "0.11.0"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }   # sürüm adayı: tam sürüm sabit
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"], optional = true }
 wasm-bindgen = { version = "0.2.100", optional = true }

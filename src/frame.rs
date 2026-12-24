@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::signfile::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256, Sha512};
 use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
 
 pub const KIND_DATA: u8 = 0;
 pub const KIND_SIG: u8 = 1;
@@ -88,6 +89,14 @@ fn take32<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (f, r) = b[4..].split_at(n);
     *b = r;
     Some(f)
+}
+
+/// Okuyucunun reddedeceği META/SIG çerçevesi hiç yazılmaz (açılamayan dosya üretilmez).
+fn check_small(len: usize, max: u64) -> io::Result<()> {
+    if len as u64 > max {
+        return Err(io::Error::other("frame: metadata or signature context too large"));
+    }
+    Ok(())
 }
 
 fn hdr(kind: u8, len: u64) -> [u8; FRAME_HDR] {
@@ -172,7 +181,8 @@ pub struct FrameReader<'a, R> {
     inner: R,
     opts: FrameOptions<'a>,
     stage: Stage,
-    buf: Vec<u8>,
+    /// Düz metin taşır: bırakılırken sıfırlanır, tam boyda ayrılır ki büyüyüp kopya bırakmasın.
+    buf: Zeroizing<Vec<u8>>,
     pos: usize,
     emitted: u64,
     pad_left: u64,
@@ -181,7 +191,8 @@ pub struct FrameReader<'a, R> {
 
 impl<'a, R: Read> FrameReader<'a, R> {
     pub fn new(inner: R, opts: FrameOptions<'a>) -> Self {
-        Self { inner, opts, stage: Stage::Meta, buf: Vec::new(), pos: 0, emitted: 0, pad_left: 0, hasher: Sha512::new() }
+        let buf = Zeroizing::new(Vec::with_capacity(FRAME_HDR + DATA_FRAME));
+        Self { inner, opts, stage: Stage::Meta, buf, pos: 0, emitted: 0, pad_left: 0, hasher: Sha512::new() }
     }
 
     /// Sıradaki çıktı parçasını `buf`'a hazırlar.
@@ -192,10 +203,7 @@ impl<'a, R: Read> FrameReader<'a, R> {
             match self.stage {
                 Stage::Meta => {
                     if let Some(m) = &self.opts.meta {
-                        // Okuyucunun reddedeceği dosya hiç yazılmaz.
-                        if m.len() as u64 > MAX_SMALL_FRAME {
-                            return Err(io::Error::other("frame: metadata too large"));
-                        }
+                        check_small(m.len(), MAX_SMALL_FRAME)?;
                         self.buf.extend_from_slice(&hdr(KIND_META, m.len() as u64));
                         self.buf.extend_from_slice(m);
                     }
@@ -203,15 +211,7 @@ impl<'a, R: Read> FrameReader<'a, R> {
                 }
                 Stage::Data => {
                     self.buf.resize(FRAME_HDR + DATA_FRAME, 0);
-                    let mut n = 0;
-                    while n < DATA_FRAME {
-                        match self.inner.read(&mut self.buf[FRAME_HDR + n..]) {
-                            Ok(0) => break,
-                            Ok(k) => n += k,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    let n = crate::format::fill(&mut self.inner, &mut self.buf[FRAME_HDR..])?;
                     if n == 0 {
                         self.buf.clear();
                         self.stage = Stage::Sig;
@@ -231,9 +231,7 @@ impl<'a, R: Read> FrameReader<'a, R> {
                         put32(&mut p, &sk.verifying_key().to_bytes());
                         put32(&mut p, &self.opts.ctx);
                         put32(&mut p, &sig);
-                        if p.len() as u64 > MAX_SIG_FRAME {
-                            return Err(io::Error::other("frame: signed context too large"));
-                        }
+                        check_small(p.len(), MAX_SIG_FRAME)?;
                         self.buf.extend_from_slice(&hdr(KIND_SIG, p.len() as u64));
                         self.buf.extend_from_slice(&p);
                     }
@@ -687,10 +685,21 @@ mod tests {
         let max = MAX_SMALL_FRAME as usize;
         let at = frame(b"x", FrameOptions { meta: Some(vec![0; max]), ..Default::default() });
         assert_eq!(parse(&at).unwrap().1.meta.map(|m| m.len()), Some(max));
+        // Bir fazlasını yazıcı da okuyucu da reddeder.
+        let mut out = Vec::new();
         let over = FrameOptions { meta: Some(vec![0; max + 1]), ..Default::default() };
+        assert!(FrameReader::new(&b"x"[..], over).read_to_end(&mut out).is_err());
+        let mut forged = hdr(KIND_META, max as u64 + 1).to_vec();
+        forged.resize(FRAME_HDR + max + 1, 0);
+        forged.extend_from_slice(&hdr(KIND_END, 0));
+        assert!(parse(&forged).is_err());
+        let sk = SigningKey::generate().unwrap();
+        // En kalabalık alıcı listesi (alıcı başına 32 bayt) imza çerçevesine sığar.
+        let ctx = vec![7u8; crate::keyfile::MAX_RECIPIENTS * 32];
+        let most = frame(b"x", FrameOptions { signer: Some(&sk), ctx: ctx.clone(), ..Default::default() });
+        assert_eq!(parse(&most).unwrap().1.ctx, ctx);
+        let over = FrameOptions { signer: Some(&sk), ctx: vec![7; MAX_SIG_FRAME as usize], ..Default::default() };
         assert!(FrameReader::new(&b"x"[..], over).read_to_end(&mut Vec::new()).is_err());
-        let over = [&hdr(KIND_META, max as u64 + 1)[..], &vec![0; max + 1], &hdr(KIND_END, 0)].concat();
-        assert!(parse(&over).is_err());
     }
 
     #[test]
