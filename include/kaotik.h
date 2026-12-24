@@ -9,6 +9,8 @@
  * outputs reject the same KaotikBuf for both (return 1).
  * Input lengths must not exceed PTRDIFF_MAX. A session or group handle must not be used from two
  * threads at the same time (different handles are independent).
+ * Stack: signing and sessions need up to 340 KiB, everything else less. Give threads with small
+ * stacks (musl default: 128 KiB) at least 512 KiB. Chips: see embedded/README.md.
  * Password files: the kaotik CLI extends the password with a context suffix before key
  * derivation (FORMAT.md section 1), so CLI files and kaotik_encrypt_aes
  * output do not open each other unless the caller applies the same transform.

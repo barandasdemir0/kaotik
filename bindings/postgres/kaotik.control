@@ -1,0 +1,4 @@
+comment = 'Kaotik: encrypted columns (XChaCha20-Poly1305, X25519 + ML-KEM-1024) and Argon2id password hashes'
+default_version = '0.1'
+module_pathname = '$libdir/kaotik_pg'
+relocatable = true

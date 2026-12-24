@@ -760,7 +760,7 @@ mod tests {
         // Parça sayısı üst sınırı: dev uzunluk başlık boyu hesabını taşıramaz.
         let mut big = forge(VERSION, 1, 1, 200, 1, u32::MAX);
         big[5..13].copy_from_slice(&(u32::MAX as u64).to_be_bytes());
-        assert!(lay(&big).is_some());
+        assert_eq!(lay(&big).is_some(), cfg!(target_pointer_width = "64"), "header would not fit in memory");
         for len in [1 << 32, u64::MAX] {
             big[5..13].copy_from_slice(&len.to_be_bytes());
             assert!(lay(&big).is_none(), "len {len}");

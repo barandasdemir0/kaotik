@@ -12,7 +12,6 @@
 //! anahtar zincirine koy; uygulama verilerini (ratchet oturumları, kimlik anahtarları) bu
 //! anahtarla `seal` et. Yedek/taşıma için `lock` ile parolalı kopya çıkar.
 use crate::error::{Error, Result};
-use crate::crypto::clean_stack;
 use crate::hybrid::{self, secret_box, SecretBox};
 use zeroize::Zeroizing;
 
@@ -60,7 +59,7 @@ fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<SecretBox<32>> {
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| Error::Crypto(e.to_string()))?;
     let mut key = secret_box(&[0; 32]);
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    clean_stack(|| crate::crypto::argon2id_into(&argon, password, salt, &mut key[..]))?;
+    crate::crypto::argon2id_into(&argon, password, salt, &mut key[..])?;
     Ok(key)
 }
 

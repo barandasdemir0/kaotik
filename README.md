@@ -153,7 +153,8 @@ scripts/compat_check.sh target/release/kaotik          # eski biçimler hâlâ a
 ```
 
 CI (`.github/workflows/ci.yml`) her değişiklikte şunları çalıştırır: Windows/macOS/Linux testleri,
-ARM64 (qemu), yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
+ARM64 ve 32 bit ARM (qemu), sanal Android telefon ve iPhone, sanal Cortex-M4 ve RISC-V çip, SQLite ve
+PostgreSQL eklentileri, yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
 wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş akışının kuru koşusu.
 
 Çevrimdışı derleme ve bağımlılık bütünlüğü: [OFFLINE_BUILD.md](OFFLINE_BUILD.md).
@@ -165,6 +166,9 @@ wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş ak
 | Rust | `kaotik::{hybrid, stream, keystore, passhash, hashsig, ratchet, group}` |
 | C / C++ / Go / Swift / C# | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
 | Python | [`bindings/python/kaotik.py`](bindings/python/kaotik.py) (ctypes, ek bağımlılık yok) |
+| SQLite, PostgreSQL | Şifreli sütun ve parola özeti SQL içinden: [`bindings/sqlite`](bindings/sqlite/README.md), [`bindings/postgres`](bindings/postgres/README.md) |
+| Android, iOS | `cargo build --release --features ffi --lib --target aarch64-linux-android` / `aarch64-apple-ios` → C arayüzü; testler sanal telefonda çalışır |
+| ESP32-C3, Raspberry Pi Pico, STM32 … | İşletim sistemsiz çipler için çekirdek: [`embedded/README.md`](embedded/README.md) |
 | WebAssembly | `--features wasm`, bkz. [`bindings/js/README.md`](bindings/js/README.md) |
 
 ## Belgeler
