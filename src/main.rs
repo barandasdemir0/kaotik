@@ -609,6 +609,7 @@ enum Commands {
         strong_kdf: bool,
         /// Gizli anahtarı dosya yerine işletim sisteminin anahtar zincirine koy
         /// (macOS Keychain / Windows Credential Manager / Linux keyutils). `--features keyring` gerekir.
+        /// Linux keyutils yeniden başlatmada silinebilir; --protect ile parolalı <ad>.key de yazılır.
         #[arg(long)]
         keyring: Option<String>,
         /// Gizli anahtarı tek dosya yerine Shamir paylarına böl: "K/N" (örn. 3/5 → 5 pay, herhangi 3'ü
@@ -3095,10 +3096,7 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     tpm::seal_v2(&km.to_bytes(), pin.as_deref().map(|s| s.as_str()), pcrs, lock_params(strong_kdf))?
                 };
                 write_new_private(&key_path, &blob)?;
-                eprintln!(
-                    "Secret key: {key_path} (sealed to this machine's TPM; useless elsewhere)\n\
-                     Make a paper backup now: kaotik paper-backup --key {key_path}"
-                );
+                eprintln!("Secret key: {key_path} (sealed to this machine's TPM; useless elsewhere)");
                 return write_public_card(&km, &pub_path);
             }
             if let Some(slot) = yubikey {
@@ -3148,8 +3146,6 @@ fn dispatch(cli: Cli, state_dir: &std::path::Path) -> kaotik::Result<()> {
                     let key_path = format!("{output}.key");
                     write_new_private(&key_path, &secret_out)?;
                     eprintln!("Password-protected backup: {key_path}");
-                } else {
-                    eprintln!("Tip: keep a backup with `keygen --protect` (Linux keyutils may not survive reboot).");
                 }
             } else {
                 let key_path = format!("{output}.key");
