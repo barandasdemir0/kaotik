@@ -168,7 +168,8 @@ jobs:
 
   # AddressSanitizer: bağımlılıklar ve C ABI'si dahil bütün testler. `mlock` ASan altında boş bir
   # işlevdir; onu sınayan testler atlanır. Bütün süreç belleğini tarayan test de: ASan'ın gölge belleği
-  # terabaytlarcadır.
+  # terabaytlarcadır. Yığın artığı derlemeye bağlıdır: `password_files_leave_nothing` yalnızca yayın
+  # derlemesinde (`test` işi) anlamlıdır.
   asan:
     runs-on: ubuntu-latest
     env:
@@ -187,7 +188,7 @@ jobs:
           export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | head -1)"
           cargo test --release --offline --features ffi --target x86_64-unknown-linux-gnu -- \
             --skip dropping_one_buffer_keeps \
-            --skip nothing_secret_stays_in_the_process
+            --skip nothing_secret_stays_in_the_process --skip password_files_leave_nothing
 
   # Miri: `unsafe` blokların ve C ABI'sinin tanımsız davranış denetimi (yavaş: seçilmiş testler). Hedef
   # büyük-uçlu s390x: bayt sırası hataları da görülür ve x86'nın `cpuid`'i (Miri desteklemez) gerekmez.
