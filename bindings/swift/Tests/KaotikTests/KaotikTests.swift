@@ -33,7 +33,7 @@ final class KaotikTests: XCTestCase {
         XCTAssertTrue(Kaotik.verifyPassword(pw, hash: hash))
         XCTAssertFalse(Kaotik.verifyPassword(pw + "x", hash: hash))
         XCTAssertEqual(try Kaotik.decrypt(v["password_file"]!, password: pw), msg)
-        XCTAssertThrowsError(try Kaotik.open(key: v["key"]!, sealed: v["sealed"]!)) { XCTAssertEqual($0 as? KaotikError, KaotikError(code: 2)) }
+        XCTAssertThrowsError(try Kaotik.open(key: v["key"]!, sealed: v["sealed"]!)) { XCTAssertEqual(($0 as? KaotikError)?.code, 2) }
     }
 
     func testRoundTrips() throws {
@@ -43,7 +43,7 @@ final class KaotikTests: XCTestCase {
         XCTAssertNotEqual(key, try Kaotik.generateKey())
         XCTAssertEqual(try Kaotik.open(key: key, sealed: try Kaotik.seal(key: key, message: msg, aad: aad), aad: aad), msg)
         XCTAssertEqual(try Kaotik.open(key: key, sealed: try Kaotik.seal(key: key, message: Data())), Data())
-        XCTAssertThrowsError(try Kaotik.seal(key: Data("short".utf8), message: msg)) { XCTAssertEqual($0 as? KaotikError, KaotikError(code: 1)) }
+        XCTAssertThrowsError(try Kaotik.seal(key: Data("short".utf8), message: msg)) { XCTAssertEqual(($0 as? KaotikError)?.code, 1) }
         let kem = try Kaotik.kemKeypair()
         XCTAssertEqual(try Kaotik.openFrom(secretKey: kem.secret, sealed: try Kaotik.sealTo(publicKey: kem.publicKey, message: msg, aad: aad), aad: aad), msg)
         let sig = try Kaotik.signKeypair()
