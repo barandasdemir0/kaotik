@@ -188,8 +188,9 @@ mod tests {
             f()
         }
         let area = (here() - DEPTH)..(here() - 4096);
-        // SAFETY: aşağıdaki yığın bu iş parçacığının (8 MiB) ve kullanılmıyor.
-        area.clone().for_each(|p| unsafe { (p as *mut u8).write_volatile(0xa5) });
+        // SAFETY: aşağıdaki yığın bu iş parçacığının (8 MiB) ve kullanılmıyor. Yukarıdan aşağı: Windows
+        // yığını ancak sırayla dokunulunca büyütür.
+        area.clone().rev().for_each(|p| unsafe { (p as *mut u8).write_volatile(0xa5) });
         std::hint::black_box(run(f));
         area.filter(|&p| !matches!(unsafe { (p as *const u8).read_volatile() }, 0xa5 | 0)).count()
     }

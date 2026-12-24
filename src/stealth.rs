@@ -324,15 +324,15 @@ fn divmod_small(n: &mut [u32], d: u32) -> u32 {
     rem as u32
 }
 
-/// n = n·m + a; taşma olursa `false`.
-fn mul_add_small(n: &mut [u32], m: u32, a: u32) -> bool {
+/// n = n·m + a; sonuç uzuvlara sığmalıdır.
+fn mul_add_small(n: &mut [u32], m: u32, a: u32) {
     let mut c = a as u64;
     for limb in n.iter_mut() {
         let s = *limb as u64 * m as u64 + c;
         *limb = s as u32;
         c = s >> 32;
     }
-    c == 0
+    debug_assert_eq!(c, 0);
 }
 
 /// Rastgele sayıyla tekdüze bir tam sayı (0..n) seçer.
@@ -399,11 +399,11 @@ pub(crate) fn kemeleon_encode(ct: &[u8]) -> Result<Vec<u8>> {
         for _ in 0..N_COEFF {
             divmod_small(&mut n, Q);
         }
-        let mut ok = true;
+        // Sonuç 2^15112 + qⁿ'den küçüktür: uzuvlardan (15136 bit) taşmaz, 1889 baytı aşarsa yeniden denenir.
         for &xi in xs.iter().rev() {
-            ok &= mul_add_small(&mut n, Q, xi);
+            mul_add_small(&mut n, Q, xi);
         }
-        if let (true, Some(out)) = (ok, limbs_to_bytes(&n)) {
+        if let Some(out) = limbs_to_bytes(&n) {
             return Ok(out);
         }
     }

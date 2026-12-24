@@ -31,8 +31,7 @@ pub mod password;
 /// `hybrid`, `stealth` ve `hashsig` işletim sistemsiz çiplerde de derlenir (`embedded/`): std'nin orada
 /// bulunmayan adlarını buradan alırlar.
 mod prelude {
-    pub use std::prelude::rust_2021::*;
-    pub use std::sync::OnceLock;
+    pub use std::{boxed::Box, sync::OnceLock, vec, vec::Vec};
     /// Panik C'ye taşmaz (çipte panik zaten durdurur).
     #[cfg(feature = "ffi")]
     pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {

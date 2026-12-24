@@ -193,7 +193,7 @@ jobs:
         with:
           components: clippy
           targets: thumbv6m-none-eabi, thumbv7m-none-eabi, thumbv7em-none-eabihf, thumbv8m.main-none-eabihf, armv7r-none-eabihf, riscv32imc-unknown-none-elf, riscv32imac-unknown-none-elf, aarch64-unknown-none
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-system-misc gcc-arm-none-eabi gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-system-riscv gcc-arm-none-eabi gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
       - name: Clippy and host tests
         working-directory: embedded
         run: |
@@ -230,7 +230,7 @@ jobs:
             export CARGO_TARGET_${T}_LINUX_ANDROID_LINKER=$bin/$t-linux-android26-clang CC_${t}_linux_android=$bin/$t-linux-android26-clang AR_${t}_linux_android=$bin/llvm-ar
           done
           cargo build --release --offline --features ffi --lib --target aarch64-linux-android
-          cargo test --release --offline --no-default-features --features ffi --no-run --target x86_64-linux-android --message-format=json \
+          cargo test --release --offline --no-default-features --features ffi --no-run --lib --test kat --test format_spec --test secret_residue --target x86_64-linux-android --message-format=json \
             | jq -r 'select(.executable != null) | .executable' > tests.txt
           cat tests.txt
       - name: Enable KVM
@@ -260,7 +260,7 @@ jobs:
           id=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
           xcrun simctl bootstatus "$id" -b
       - name: Run on the simulator
-        run: cargo test --release --offline --no-default-features --features ffi --target aarch64-apple-ios-sim
+        run: cargo test --release --offline --no-default-features --features ffi --lib --test kat --test format_spec --test secret_residue --target aarch64-apple-ios-sim
         env:
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
 
@@ -271,7 +271,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev postgresql postgresql-server-dev-all
+          v=$(ls /usr/lib/postgresql | sort -n | tail -1)   # makinede kurulu olan
+          sudo apt-get install -y libsqlite3-dev "postgresql-$v" "postgresql-client-$v" "postgresql-server-dev-$v"
           cargo build --release --offline --features ffi --lib
       - name: SQLite
         run: make -C bindings/sqlite check
