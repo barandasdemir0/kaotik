@@ -57,19 +57,15 @@ fn rs_remainder(data: &[u8], div: &[u8]) -> Vec<u8> {
 
 /// Sürümdeki veri+RS modülü sayısı (bit).
 fn raw_modules(v: usize) -> usize {
-    let mut r = (16 * v + 128) * v + 64;
-    if v >= 2 {
-        let na = v / 7 + 2;
-        r -= (25 * na - 10) * na - 55;
-    }
-    r
+    // Hizalama deseni (sürüm ≥ 2, bu aralıkta tek tane) 25 modül kaplar.
+    (16 * v + 128) * v + 64 - if v >= 2 { 25 } else { 0 }
 }
 
 fn data_capacity(v: usize) -> usize {
     raw_modules(v) / 8 - BLOCKS[v - 1] * ECC_PER_BLOCK[v - 1]
 }
 
-/// ISO 18004 Tablo 10 formülleri, standarttaki yazımıyla.
+/// ISO 18004 Tablo 10 formülleri.
 #[allow(clippy::manual_is_multiple_of)]
 fn mask_bit(m: u8, x: usize, y: usize) -> bool {
     match m {
@@ -79,8 +75,8 @@ fn mask_bit(m: u8, x: usize, y: usize) -> bool {
         3 => (x + y) % 3 == 0,
         4 => (x / 3 + y / 2) % 2 == 0,
         5 => x * y % 2 + x * y % 3 == 0,
-        6 => (x * y % 2 + x * y % 3) % 2 == 0,
-        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+        6 => (x * y + x * y % 3) % 2 == 0,
+        _ => (x + y + x * y % 3) % 2 == 0,
     }
 }
 
@@ -93,7 +89,7 @@ impl Qr {
     /// `mask` verilirse o maske kullanılır (test için).
     pub fn encode_with(data: &[u8], mask: Option<u8>) -> Result<Self> {
         let v = (1..=6)
-            .find(|&v| 4 + 8 + data.len() * 8 <= data_capacity(v) * 8)
+            .find(|&v| data.len() + 2 <= data_capacity(v))
             .ok_or_else(|| Error::Format("Too much data for the built-in QR encoder".into()))?;
         let codewords = Self::codewords(data, v);
         let size = 17 + 4 * v;
@@ -119,57 +115,21 @@ impl Qr {
 
     fn codewords(data: &[u8], v: usize) -> Vec<u8> {
         let cap = data_capacity(v);
-        let mut bits: Vec<bool> = Vec::with_capacity(cap * 8);
-        let push = |val: u32, n: usize, bits: &mut Vec<bool>| {
-            for i in (0..n).rev() {
-                bits.push((val >> i) & 1 == 1);
-            }
-        };
-        push(0b0100, 4, &mut bits);
-        push(data.len() as u32, 8, &mut bits);
-        for &b in data {
-            push(b as u32, 8, &mut bits);
+        // Kip (4 bit: 0100) || uzunluk (8 bit) || veri || bitiş (4 bit: 0000), sonra dolgu baytları.
+        let mut bytes = vec![0x40u8];
+        for b in std::iter::once(data.len() as u8).chain(data.iter().copied()) {
+            *bytes.last_mut().expect("not empty") |= b >> 4;
+            bytes.push(b << 4);
         }
-        let term = (cap * 8 - bits.len()).min(4);
-        push(0, term, &mut bits);
-        let pad = (8 - bits.len() % 8) % 8;
-        push(0, pad, &mut bits);
-        let mut bytes: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b as u8)).collect();
-        for p in [0xECu8, 0x11].iter().cycle() {
-            if bytes.len() >= cap {
-                break;
-            }
-            bytes.push(*p);
-        }
-        // Bloklara böl, her bloğa RS ekle, iç içe diz.
-        let nb = BLOCKS[v - 1];
-        let ecc = ECC_PER_BLOCK[v - 1];
-        let raw = raw_modules(v) / 8;
-        let short_len = raw / nb - ecc;
-        let n_short = nb - raw % nb;
-        let div = rs_divisor(ecc);
-        let mut blocks: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(nb);
-        let mut off = 0;
-        for i in 0..nb {
-            let len = short_len + usize::from(i >= n_short);
-            let d = &bytes[off..off + len];
-            off += len;
-            blocks.push((d, rs_remainder(d, &div)));
-        }
-        let mut out = Vec::with_capacity(raw);
-        for i in 0..=short_len {
-            for (d, _) in &blocks {
-                if i < d.len() {
-                    out.push(d[i]);
-                }
-            }
-        }
-        for i in 0..ecc {
-            for (_, e) in &blocks {
-                out.push(e[i]);
-            }
-        }
-        out
+        bytes.extend([0xECu8, 0x11].iter().cycle().take(cap - bytes.len()));
+        // Bloklara böl (bu sürümlerde hepsi eşit boyda), her bloğa RS ekle, iç içe diz.
+        let len = cap / BLOCKS[v - 1];
+        let div = rs_divisor(ECC_PER_BLOCK[v - 1]);
+        let blocks: Vec<&[u8]> = bytes.chunks(len).collect();
+        let eccs: Vec<Vec<u8>> = blocks.iter().map(|d| rs_remainder(d, &div)).collect();
+        let data_part = (0..len).flat_map(|i| blocks.iter().map(move |d| d[i]));
+        let ecc_part = (0..div.len()).flat_map(|i| eccs.iter().map(move |e| e[i]));
+        data_part.chain(ecc_part).collect()
     }
 
     fn set_fn(&mut self, x: usize, y: usize, dark: bool) {
@@ -189,21 +149,20 @@ impl Qr {
             self.set_fn(i, 6, i % 2 == 0);
         }
         for (cx, cy) in [(3, 3), (s - 4, 3), (3, s - 4)] {
-            for dy in -4i32..=4 {
-                for dx in -4i32..=4 {
-                    let (x, y) = (cx as i32 + dx, cy as i32 + dy);
-                    if (0..s as i32).contains(&x) && (0..s as i32).contains(&y) {
-                        let d = dx.abs().max(dy.abs());
-                        self.set_fn(x as usize, y as usize, d != 2 && d != 4);
+            for y in 0..s {
+                for x in 0..s {
+                    let d = x.abs_diff(cx).max(y.abs_diff(cy));
+                    if d <= 4 {
+                        self.set_fn(x, y, d != 2 && d != 4);
                     }
                 }
             }
         }
         if v >= 2 {
             let c = s - 7;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    self.set_fn((c as i32 + dx) as usize, (c as i32 + dy) as usize, dx.abs().max(dy.abs()) != 1);
+            for y in c - 2..=c + 2 {
+                for x in c - 2..=c + 2 {
+                    self.set_fn(x, y, x.abs_diff(c).max(y.abs_diff(c)) != 1);
                 }
             }
         }
@@ -280,16 +239,12 @@ impl Qr {
         let line = |get: &dyn Fn(usize) -> bool, p: &mut u32| {
             let mut run = 1;
             for i in 1..s {
-                if get(i) == get(i - 1) {
-                    run += 1;
-                    if run == 5 {
-                        *p += 3;
-                    } else if run > 5 {
-                        *p += 1;
-                    }
-                } else {
-                    run = 1;
-                }
+                run = if get(i) == get(i - 1) { run + 1 } else { 1 };
+                *p += match run {
+                    ..5 => 0,
+                    5 => 3,
+                    _ => 1,
+                };
             }
             const PAT: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
             for st in 0..s.saturating_sub(10) {
@@ -333,7 +288,7 @@ impl Qr {
         for y in (0..n).step_by(2) {
             for x in 0..n {
                 let top = light(x, y);
-                let bot = y + 1 >= n || light(x, y + 1);
+                let bot = light(x, y + 1); // `n` tektir: son satırın altı karenin dışı, yani açık
                 out.push(match (top, bot) {
                     (true, true) => '█',
                     (true, false) => '▀',
@@ -368,6 +323,84 @@ mod tests {
         assert_eq!(ecc, [0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55]);
     }
 
+    fn digest(qrs: &[Qr]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for q in qrs {
+            h.update(q.modules.iter().map(|&d| d as u8).collect::<Vec<_>>());
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Her sürüm × her maske, tam dolu ve dolgulu veriyle: bütün modüller iki bağımsız kodlayıcının
+    /// (Python `qrcodegen` ve `qrcode`) ürettiğiyle aynıdır; tek modül değişse özet değişir.
+    #[test]
+    fn every_version_and_mask_matches_an_independent_encoder() {
+        let mut all = Vec::new();
+        for (v, n) in [14usize, 26, 42, 62, 84, 106].into_iter().enumerate() {
+            let data: Vec<u8> = (0..n).map(|i| (i * 73 + (v + 1) * 11 + 5) as u8).collect();
+            all.extend((0..8).map(|m| Qr::encode_with(&data, Some(m)).unwrap()));
+            all.push(Qr::encode_with(&data[..n - 3], Some(0)).unwrap());
+        }
+        assert_eq!(digest(&all), "90fef91a7e62bbb5ee19ea8c14e62d3497633f0e78c2a9922319663fa3981a02");
+        // Maske seçimi dahil.
+        let fp = Qr::encode(b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789").unwrap();
+        assert_eq!(digest(&[fp]), "d2157fe9798a89e7db04834a099b1ebe441cf6f8ef1cec58ce4dd5e6cedef279");
+    }
+
+    /// Ceza puanları Python `qrcode` paketininkilerle (`util.lost_point`) aynıdır; en düşüğü seçilir.
+    #[test]
+    fn penalties_match_an_independent_encoder() {
+        let want = [
+            [364, 404, 311, 571, 421, 433, 509, 599],
+            [487, 588, 463, 565, 655, 609, 532, 595],
+            [738, 732, 537, 697, 557, 632, 578, 674],
+            [802, 895, 734, 904, 807, 763, 863, 779],
+            [1128, 915, 1144, 1047, 1010, 1117, 980, 1088],
+            [1272, 1209, 1286, 1234, 1138, 1225, 1181, 1418],
+        ];
+        for ((v, n), want) in [14usize, 26, 42, 62, 84, 106].into_iter().enumerate().zip(want) {
+            let data: Vec<u8> = (0..n).map(|i| (i * 73 + (v + 1) * 11 + 5) as u8).collect();
+            let with = |m| Qr::encode_with(&data, Some(m)).unwrap();
+            assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|m| with(m).penalty()), want, "v{}", v + 1);
+            let best = (0..8).min_by_key(|&m| want[m as usize]).unwrap();
+            assert!(Qr::encode(&data).unwrap().modules == with(best).modules, "v{}", v + 1);
+        }
+        // Koyu oranı %50'den uzak kareler: tümü koyu, tümü açık, dörtte üçü koyu sütunlar.
+        let draw = |f: fn(usize) -> bool| Qr { size: 21, modules: (0..441).map(|i| f(i % 21)).collect(), function: vec![] };
+        assert_eq!([|_| true, |_| false, |x| x % 4 != 3].map(|f| draw(f).penalty()), [2098, 2098, 1049]);
+    }
+
+    /// Terminal çizimi geri okununca kare aynen, çevresinde 4 modül açık kenarla çıkar.
+    #[test]
+    fn terminal_drawing_reads_back() {
+        for n in [14usize, 39, 106] {
+            let q = Qr::encode(&vec![b'k'; n]).unwrap();
+            let side = q.size + 8;
+            let mut rows: Vec<Vec<bool>> = Vec::new(); // true: açık
+            for line in q.to_terminal().lines() {
+                let halves = |c| match c {
+                    '█' => (true, true),
+                    '▀' => (true, false),
+                    '▄' => (false, true),
+                    ' ' => (false, false),
+                    c => panic!("{c:?}"),
+                };
+                let (top, bottom): (Vec<_>, Vec<_>) = line.chars().map(halves).unzip();
+                assert_eq!(top.len(), side);
+                rows.extend([top, bottom]);
+            }
+            // Kenar tektir: son satırın alt yarısı fazladandır ve açıktır.
+            assert_eq!(rows.len(), side + 1);
+            for (y, row) in rows.iter().enumerate() {
+                for (x, &light) in row.iter().enumerate() {
+                    let inside = (4..side - 4).contains(&x) && (4..side - 4).contains(&y);
+                    assert_eq!(light, !(inside && q.get(x - 4, y - 4)), "({x}, {y})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn fingerprint_fits_and_renders() {
         let fp = b"ABCD-EF01-2345-6789-ABCD-EF01-2345-6789";
@@ -375,7 +408,6 @@ mod tests {
         assert_eq!(q.size, 29); // sürüm 3
         // Bulucu desenin köşesi koyu, ayıracı açık.
         assert!(q.get(0, 0) && !q.get(7, 0) && q.get(6, 6));
-        assert!(q.to_terminal().lines().count() > 10);
         assert!(Qr::encode(&[0u8; 107]).is_err());
     }
 }

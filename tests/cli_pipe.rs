@@ -22,3 +22,12 @@ fn closed_stdout_pipe_does_not_panic() {
     assert!(!err.contains("panicked"), "stderr: {err}");
     assert_eq!(status.signal(), Some(libc::SIGPIPE), "status: {status:?}");
 }
+
+/// Kapanan borudan başka her yazma hatası bildirilir: dolu diskte yarım kalan çıktı başarı sayılmaz.
+#[cfg(target_os = "linux")]
+#[test]
+fn other_write_errors_are_reported() {
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kaotik"));
+    assert!(!c.args(["completions", "bash"]).stdout(full).stderr(Stdio::null()).status().unwrap().success());
+}

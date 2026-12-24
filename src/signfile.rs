@@ -77,12 +77,10 @@ impl SigningKey {
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut v = Zeroizing::new(Vec::new());
-        v.extend_from_slice(SEC_MAGIC);
-        v.push(VERSION);
-        put(&mut v, &self.hybrid.to_bytes());
-        put(&mut v, &self.slh.to_bytes());
-        v
+        let (hybrid, slh) = (self.hybrid.to_bytes(), self.slh.to_bytes());
+        // Tek ayırma: büyüyen tampon, gizli baytların silinmemiş kopyalarını bırakırdı.
+        let len = |b: &[u8]| (b.len() as u32).to_be_bytes();
+        Zeroizing::new([&SEC_MAGIC[..], &[VERSION], &len(&hybrid), &hybrid, &len(&slh), &slh].concat())
     }
 
     /// Parolayla kilitliyse (`KKEY`) `password` gerekir.
@@ -155,7 +153,7 @@ impl VerifyingKey {
     /// İnsan tarafından karşılaştırılabilir parmak izi (yayınlarken duyurmak için).
     pub fn fingerprint(&self) -> String {
         let d = Sha256::new().chain_update(b"kaotik-sign-fingerprint-v1").chain_update(self.to_bytes()).finalize();
-        d[..16].chunks(2).map(|c| format!("{:02X}{:02X}", c[0], c[1])).collect::<Vec<_>>().join("-")
+        crate::keyfile::hex_groups(&d)
     }
 }
 
@@ -200,6 +198,76 @@ mod tests {
         assert!(foreign.verify(&data[..], &sig).is_err());
         assert!(VerifyingKey::from_bytes(&sig).is_err());
         assert_eq!(vk.fingerprint(), sk.verifying_key().fingerprint());
+    }
+
+    #[test]
+    fn parse_core_bounds() {
+        let ok = |b: &[u8]| parse_core(b, SIG_MAGIC).map(|(a, c)| (a.to_vec(), c.to_vec()));
+        let mut v = b"KSIG\x01".to_vec();
+        put(&mut v, b"ab");
+        put(&mut v, b"");
+        assert_eq!(ok(&v), Some((b"ab".to_vec(), Vec::new())));
+        // Boş iki alan: son uzunluk alanı tam 4 bayt.
+        assert_eq!(ok(b"KSIG\x01\0\0\0\0\0\0\0\0"), Some((Vec::new(), Vec::new())));
+        // Kısa girdi, yanlış etiket, yanlış sürüm.
+        for n in 0..v.len() {
+            assert_eq!(ok(&v[..n]), None, "prefix {n}");
+        }
+        let mut m = v.clone();
+        m[0] = b'X';
+        assert_eq!(ok(&m), None);
+        let mut m = v.clone();
+        m[4] = 2;
+        assert_eq!(ok(&m), None);
+        // Alan uzunluğu kalan baytı bir aşar.
+        let mut m = b"KSIG\x01\0\0\0\x03ab".to_vec();
+        assert_eq!(ok(&m), None);
+        m.push(b'c');
+        assert_eq!(ok(&m), None); // ikinci alan eksik
+        m.extend_from_slice(&[0, 0, 0, 0, 9]);
+        assert_eq!(ok(&m), None); // fazla bayt
+    }
+
+    #[test]
+    fn locked_signing_key_needs_its_password() {
+        let sk = SigningKey::generate().unwrap();
+        let p = crate::keystore::KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 };
+        let locked = crate::keystore::lock("kilit", &sk.to_bytes(), p).unwrap();
+        assert!(matches!(SigningKey::from_bytes(&locked, None).err().unwrap(), Error::Password(_)));
+        assert!(SigningKey::from_bytes(&locked, Some("yanlis")).is_err());
+        let back = SigningKey::from_bytes(&locked, Some("kilit")).unwrap();
+        assert_eq!(back.verifying_key().to_bytes(), sk.verifying_key().to_bytes());
+        assert!(SigningKey::from_bytes(b"KKE", None).is_err());
+    }
+
+    #[test]
+    fn fingerprint_shape() {
+        let a = SigningKey::generate().unwrap().verifying_key().fingerprint();
+        let b = SigningKey::generate().unwrap().verifying_key().fingerprint();
+        assert_ne!(a, b);
+        let groups: Vec<&str> = a.split('-').collect();
+        assert_eq!(groups.len(), 8);
+        assert!(groups.iter().all(|g| g.len() == 4 && g.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())));
+    }
+
+    #[test]
+    fn digest_retries_interrupts_and_reports_errors() {
+        struct R(u8, std::io::ErrorKind);
+        impl Read for R {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(self.1.into()),
+                    2 => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        assert_eq!(digest(R(0, std::io::ErrorKind::Interrupted)).unwrap(), digest(&b"abc"[..]).unwrap());
+        assert!(digest(R(0, std::io::ErrorKind::Other)).is_err());
     }
 }
 

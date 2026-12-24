@@ -231,7 +231,8 @@ başlıkta yazılıdır. Asıl güvenlik §2'deki modlardan gelir.
 
 ### 8.1 Honey decrypt (tuzak çıktı)
 
-Yanlış parola verildiğinde hata yerine sahte ama anlamlı görünen bir çıktı üretilir:
+Yanlış parola verildiğinde (ya da dosya bozuksa) hata yerine sahte ama anlamlı görünen bir çıktı
+üretilir. Kriptografik koruma değildir: metnin kalıbı açık kaynaktadır, bu aracı bilen biri onu tanır.
 
 ```bash
 kaotik decrypt --input belge.kaos --output acik.txt --mode kaotik --password "mavi-kedi-yagmur-kalem-orman" --honey
@@ -298,7 +299,14 @@ Her başarılı şifrelemeden sonra yerel durum özeti güncellenir; sonraki iş
 kaotik encrypt --input belge.txt --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman" --mutating
 ```
 
-Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur.
+Çözerken de `--mutating` verilir:
+
+```bash
+kaotik decrypt --input belge.kaos --output belge.txt --password "mavi-kedi-yagmur-kalem-orman" --mutating
+```
+
+Not: durum dosyası çalışma dizininde `.kaotik_mutation_state` olarak tutulur ve bu modla üretilen dosyaların
+özet geçmişini içerir. Dosyalar aynı dizinden, bu durum dosyasıyla birlikte çözülür.
 
 ### 8.7 İnkâr edilebilir dosya (iki parola, iki içerik)
 
@@ -402,8 +410,8 @@ dosyalar en az 256 bayt). İstemezseniz `seal --no-pad`.
 ```bash
 kaotik rekey -i arsiv.kpq -o arsiv2.kpq --key eski.key --to yeni.pub --to ekip.pub
 ```
-v3 dosyada yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
-bellekte (diske düz metin yazmadan) v3'e çevrilir.
+v3 ve sonrası dosyalarda yalnızca başlık yeniden yazılır (GiB'larca dosya anında); imza korunur. v1/v2 dosyalar
+bellekte (diske düz metin yazmadan) güncel biçime çevrilir.
 
 ### Klasör şifreleme
 ```bash

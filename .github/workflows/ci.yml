@@ -63,6 +63,10 @@ jobs:
           components: clippy
       - name: Clippy (warnings are errors)
         run: cargo clippy --offline --features ffi --all-targets -- -D warnings
+      - name: OS keyring feature (in-process store)
+        run: |
+          cargo clippy --offline --features keyring --all-targets -- -D warnings
+          cargo test --release --offline --features keyring --lib keystore
 
   reproducible:
     runs-on: ubuntu-latest
@@ -139,9 +143,10 @@ jobs:
           targets: aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu
       # libcrux ML-KEM / ML-DSA NEON yolu: resmî vektörler ve hibrit KEM / imza.
+      # secret_residue: yığın çerçeveleri mimariye göre değişir, bellek artığı da öyle.
       - run: |
           cargo test --release --offline --lib --target aarch64-unknown-linux-gnu -- chaotic substitute group_tests cascade hybrid selftest
-          cargo test --release --offline --test kat --target aarch64-unknown-linux-gnu
+          cargo test --release --offline --test kat --test secret_residue --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu

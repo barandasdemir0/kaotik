@@ -10,10 +10,12 @@
 //! anahtar zincirine koy; uygulama verilerini (ratchet oturumları, kimlik anahtarları) bu
 //! anahtarla `seal` et. Yedek/taşıma için `lock` ile parolalı kopya çıkar.
 use crate::error::{Error, Result};
-use crate::hybrid;
+use crate::crypto::clean_stack;
+use crate::hybrid::{self, secret_box, SecretBox};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KKEY";
+const STREAM_MAGIC: &[u8; 4] = b"KSPW";
 const VERSION: u8 = 1;
 const SALT_LEN: usize = 32;
 const HEADER_LEN: usize = 4 + 1 + SALT_LEN + 12;
@@ -47,96 +49,88 @@ impl KdfParams {
     }
 }
 
-fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+fn derive(password: &[u8], salt: &[u8], p: KdfParams) -> Result<SecretBox<32>> {
     use argon2::{Algorithm, Argon2, Params, Version};
     // Zararlı dosyanın aşırı bellek istemesini engelle (en fazla 4 GiB, 64 geçiş).
     if p.m_cost_kib > 4 * 1024 * 1024 || p.t_cost > 64 || p.p_cost == 0 || p.p_cost > 16 {
         return Err(Error::Format("Unsupported KDF parameters".into()));
     }
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| Error::Crypto(e.to_string()))?;
-    let mut key = Zeroizing::new([0u8; 32]);
-    crate::crypto::argon2id_into(&Argon2::new(Algorithm::Argon2id, Version::V0x13, params), password, salt, &mut key[..])?;
+    let mut key = secret_box(&[0; 32]);
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    clean_stack(|| crate::crypto::argon2id_into(&argon, password, salt, &mut key[..]))?;
     Ok(key)
+}
+
+/// Yeni kutunun başlığı (`magic || sürüm || tuz || parametreler`) ve parolanın anahtarı.
+fn new_box(magic: &[u8; 4], password: &str, p: KdfParams) -> Result<(Vec<u8>, SecretBox<32>)> {
+    if password.is_empty() {
+        return Err(Error::Password("Empty password".into()));
+    }
+    let mut salt = [0u8; SALT_LEN];
+    crate::crypto::random_bytes(&mut salt)?;
+    let cost = [p.m_cost_kib, p.t_cost, p.p_cost].map(u32::to_be_bytes);
+    let hdr = [magic, &[VERSION][..], &salt, cost.as_flattened()].concat();
+    Ok((hdr, derive(password.as_bytes(), &salt, p)?))
+}
+
+/// Başlıktaki Argon2id parametreleri (`hdr` en az [`HEADER_LEN`] bayt).
+fn read_params(hdr: &[u8]) -> KdfParams {
+    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..][..4].try_into().expect("4"));
+    KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) }
+}
+
+/// Var olan kutunun başlığından anahtarı türetir.
+fn box_key(magic: &[u8; 4], password: &str, hdr: &[u8]) -> Result<SecretBox<32>> {
+    if &hdr[..4] != magic || hdr[4] != VERSION {
+        return Err(bad());
+    }
+    derive(password.as_bytes(), &hdr[5..5 + SALT_LEN], read_params(hdr))
+}
+
+fn bad() -> Error {
+    Error::Crypto("Decryption failed".into())
 }
 
 /// Gizli veriyi parolayla kilitler.
 pub fn lock(password: &str, secret: &[u8], params: KdfParams) -> Result<Vec<u8>> {
-    if password.is_empty() {
-        return Err(Error::Password("Empty password".into()));
-    }
-    let mut salt = [0u8; SALT_LEN];
-    crate::crypto::random_bytes(&mut salt)?;
-    let mut hdr = Vec::with_capacity(HEADER_LEN);
-    hdr.extend_from_slice(MAGIC);
-    hdr.push(VERSION);
-    hdr.extend_from_slice(&salt);
-    for v in [params.m_cost_kib, params.t_cost, params.p_cost] {
-        hdr.extend_from_slice(&v.to_be_bytes());
-    }
-    let key = derive(password.as_bytes(), &salt, params)?;
+    let (hdr, key) = new_box(MAGIC, password, params)?;
     let body = hybrid::seal(&key, secret, &hdr)?;
-    hdr.extend_from_slice(&body);
-    Ok(hdr)
+    Ok([hdr, body].concat())
 }
 
 /// `lock` çıktısını açar. Yanlış parola veya değiştirilmiş dosya → hata.
 pub fn unlock(password: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let bad = || Error::Crypto("Decryption failed".into());
-    if blob.len() < HEADER_LEN + hybrid::SEAL_OVERHEAD || &blob[..4] != MAGIC || blob[4] != VERSION {
+    if blob.len() < HEADER_LEN + hybrid::SEAL_OVERHEAD {
         return Err(bad());
     }
     let (hdr, body) = blob.split_at(HEADER_LEN);
-    let salt = &hdr[5..5 + SALT_LEN];
-    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().expect("4"));
-    let params = KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-    let key = derive(password.as_bytes(), salt, params)?;
-    hybrid::open(&key, body, hdr).map_err(|_| bad())
+    hybrid::open(&*box_key(MAGIC, password, hdr)?, body, hdr).map_err(|_| bad())
 }
 
-/// Parolayla akış şifreleme (sınırsız boyut): `KKEY başlığı (gövdesiz) || seal_stream`.
+/// Parolayla akış şifreleme (sınırsız boyut): `KSPW başlığı (gövdesiz) || seal_stream`.
 pub fn lock_stream<R: std::io::Read, W: std::io::Write>(password: &str, params: KdfParams, r: R, mut w: W) -> Result<()> {
-    if password.is_empty() {
-        return Err(Error::Password("Empty password".into()));
-    }
-    let mut salt = [0u8; SALT_LEN];
-    crate::crypto::random_bytes(&mut salt)?;
-    let mut hdr = Vec::with_capacity(HEADER_LEN);
-    hdr.extend_from_slice(b"KSPW");
-    hdr.push(VERSION);
-    hdr.extend_from_slice(&salt);
-    for v in [params.m_cost_kib, params.t_cost, params.p_cost] {
-        hdr.extend_from_slice(&v.to_be_bytes());
-    }
-    let key = derive(password.as_bytes(), &salt, params)?;
+    let (hdr, key) = new_box(STREAM_MAGIC, password, params)?;
     w.write_all(&hdr)?;
     crate::stream::seal_stream(&key, &hdr, r, w)
 }
 
 pub fn unlock_stream<R: std::io::Read, W: std::io::Write>(password: &str, mut r: R, w: W) -> Result<()> {
     let mut hdr = [0u8; HEADER_LEN];
-    r.read_exact(&mut hdr).map_err(|_| Error::Crypto("Decryption failed".into()))?;
-    if &hdr[..4] != b"KSPW" || hdr[4] != VERSION {
-        return Err(Error::Crypto("Decryption failed".into()));
-    }
-    let num = |i: usize| u32::from_be_bytes(hdr[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().expect("4"));
-    let params = KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-    let key = derive(password.as_bytes(), &hdr[5..5 + SALT_LEN], params)?;
-    crate::stream::open_stream(&key, &hdr, r, w)
+    r.read_exact(&mut hdr).map_err(|_| bad())?;
+    crate::stream::open_stream(&*box_key(STREAM_MAGIC, password, &hdr)?, &hdr, r, w)
 }
 
 /// Kutunun hangi parametrelerle kilitlendiği (parola gerekmez) — yükseltme kararı için.
 pub fn params_of(blob: &[u8]) -> Option<KdfParams> {
-    if blob.len() < HEADER_LEN || &blob[..4] != MAGIC {
-        return None;
-    }
-    let num = |i: usize| u32::from_be_bytes(blob[5 + SALT_LEN + i * 4..5 + SALT_LEN + i * 4 + 4].try_into().ok().unwrap_or_default());
-    Some(KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) })
+    (blob.len() >= HEADER_LEN && blob.starts_with(MAGIC)).then(|| read_params(blob))
 }
 
 /// İşletim sistemi anahtar zinciri.
 #[cfg(feature = "keyring")]
 pub mod os {
     use crate::error::{Error, Result};
+    use crate::hybrid::{secret_box, SecretBox};
     use zeroize::Zeroizing;
 
     fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
@@ -147,29 +141,113 @@ pub mod os {
         entry(service, account)?.set_secret(secret).map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
+    /// Kayıt yoksa `None`; kilitli ya da erişilemeyen zincir ise hatadır (kayıt yok sayılmaz).
+    fn find(service: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match entry(service, account)?.get_secret() {
+            Ok(s) => Ok(Some(Zeroizing::new(s))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(Error::Crypto(format!("keyring: {e}"))),
+        }
+    }
+
+    /// [`store`] gibi, ama var olan kaydın üzerine yazmaz.
+    pub fn store_new(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        match find(service, account)? {
+            Some(_) => Err(Error::Format(format!("keyring entry \"{account}\" already exists; refusing to overwrite a key"))),
+            None => store(service, account, secret),
+        }
+    }
+
     pub fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
-        entry(service, account)?
-            .get_secret()
-            .map(Zeroizing::new)
-            .map_err(|e| Error::Crypto(format!("keyring: {e}")))
+        find(service, account)?.ok_or_else(|| Error::Crypto(format!("keyring: no entry \"{account}\"")))
     }
 
     pub fn delete(service: &str, account: &str) -> Result<()> {
         entry(service, account)?.delete_credential().map_err(|e| Error::Crypto(format!("keyring: {e}")))
     }
 
-    /// Kayıtlı cihaz anahtarını döndürür; yoksa yenisini üretip saklar.
-    pub fn device_key(service: &str, account: &str) -> Result<Zeroizing<[u8; 32]>> {
-        if let Ok(k) = load(service, account) {
-            if k.len() == 32 {
-                let mut out = Zeroizing::new([0u8; 32]);
-                out.copy_from_slice(&k);
-                return Ok(out);
+    /// Kayıtlı cihaz anahtarını döndürür; yalnızca kayıt **yoksa** yenisini üretip saklar. Okuma
+    /// hatasında yeni anahtar yazmak, eskisiyle şifrelenmiş her oturumu açılamaz yapardı.
+    pub fn device_key(service: &str, account: &str) -> Result<SecretBox<32>> {
+        if let Some(k) = find(service, account)? {
+            if k.len() != 32 {
+                return Err(Error::Format("keyring: stored device key has the wrong length".into()));
             }
+            return Ok(secret_box(&k));
         }
         let k = crate::hybrid::generate_key()?;
         store(service, account, &k[..])?;
         Ok(k)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi};
+        use std::{any::Any, collections::HashMap, sync::Mutex};
+
+        /// Süreç içi zincir; "kilitli" hesabı her okumada erişim hatası verir.
+        static DB: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+        struct Mem(String);
+        struct Builder;
+
+        impl CredentialApi for Mem {
+            fn set_password(&self, p: &str) -> keyring::Result<()> {
+                self.set_secret(p.as_bytes())
+            }
+            fn set_secret(&self, s: &[u8]) -> keyring::Result<()> {
+                DB.lock().unwrap().get_or_insert_default().insert(self.0.clone(), s.to_vec());
+                Ok(())
+            }
+            fn get_password(&self) -> keyring::Result<String> {
+                unimplemented!()
+            }
+            fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+                if self.0 == "kilitli" {
+                    return Err(keyring::Error::NoStorageAccess("locked".into()));
+                }
+                DB.lock().unwrap().get_or_insert_default().get(&self.0).cloned().ok_or(keyring::Error::NoEntry)
+            }
+            fn delete_credential(&self) -> keyring::Result<()> {
+                DB.lock().unwrap().get_or_insert_default().remove(&self.0).map(|_| ()).ok_or(keyring::Error::NoEntry)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        impl CredentialBuilderApi for Builder {
+            fn build(&self, _: Option<&str>, _: &str, user: &str) -> keyring::Result<Box<Credential>> {
+                Ok(Box::new(Mem(user.into())))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        #[test]
+        fn existing_or_unreadable_entries_are_never_replaced() {
+            keyring::set_default_credential_builder(Box::new(Builder));
+            let raw = |a: &str| DB.lock().unwrap().as_ref().and_then(|m| m.get(a).cloned());
+
+            let k = device_key("t", "cihaz").unwrap();
+            assert_eq!(*device_key("t", "cihaz").unwrap(), *k);
+            // Zincir kilitliyken yeni anahtar üretilip eskisinin üzerine yazılmaz.
+            store("t", "kilitli", &[7; 32]).unwrap();
+            assert!(device_key("t", "kilitli").is_err() && store_new("t", "kilitli", b"x").is_err());
+            assert_eq!(raw("kilitli").unwrap(), [7; 32]);
+            store("t", "kisa", b"baska").unwrap();
+            assert!(device_key("t", "kisa").is_err());
+            assert_eq!(raw("kisa").unwrap(), b"baska");
+
+            store_new("t", "ad", b"bir").unwrap();
+            assert!(store_new("t", "ad", b"iki").unwrap_err().to_string().contains("already exists"));
+            assert_eq!(&load("t", "ad").unwrap()[..], b"bir");
+            delete("t", "ad").unwrap();
+            assert!(load("t", "ad").is_err() && delete("t", "ad").is_err());
+            store_new("t", "ad", b"iki").unwrap();
+            assert_eq!(&load("t", "ad").unwrap()[..], b"iki");
+        }
     }
 }
 
@@ -195,6 +273,18 @@ mod tests {
         assert!(unlock_stream("px", &ct[..], &mut Vec::new()).is_err());
     }
 
+    /// Sürüm ve etiket ayrı ayrı denetlenir; bilinmeyen sürüm için Argon2id hiç çalışmaz.
+    #[test]
+    fn box_key_checks_magic_and_version() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 };
+        let (hdr, key) = new_box(MAGIC, "parola", p).unwrap();
+        assert_eq!(*box_key(MAGIC, "parola", &hdr).unwrap(), *key);
+        assert!(box_key(STREAM_MAGIC, "parola", &hdr).is_err());
+        let mut newer = hdr.clone();
+        newer[4] = VERSION + 1;
+        assert!(box_key(MAGIC, "parola", &newer).is_err());
+    }
+
     /// Profiller sabittir: dosyada saklandıkları için değiştirmek eski kutuları bozmaz,
     /// ama zayıflatmak yeni kutuları zayıflatır.
     #[test]
@@ -216,5 +306,35 @@ mod tests {
             assert!(matches!(derive(b"pw", &[0; 32], bad), Err(Error::Format(_))), "{bad:?}");
         }
         assert!(derive(b"pw", &[0; 32], KdfParams { m_cost_kib: 8 * 16, t_cost: 64, p_cost: 16 }).is_ok());
+        // Bellek sınırının içi (tam 4 GiB ve güçlü profil) sınır denetimini geçer; t_cost = 0 ile
+        // Argon2 parametre denetiminde, bellek ayrılmadan düşer (Format değil Crypto hatası).
+        for m in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+            let p = KdfParams { m_cost_kib: m, t_cost: 0, p_cost: 1 };
+            assert!(matches!(derive(b"pw", &[0; 32], p), Err(Error::Crypto(_))), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn params_of_reads_only_complete_kkey_headers() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 2, p_cost: 1 };
+        let blob = lock("parola", b"x", p).unwrap();
+        assert_eq!(params_of(&blob[..HEADER_LEN]), Some(p));
+        for n in 0..HEADER_LEN {
+            assert_eq!(params_of(&blob[..n]), None, "prefix {n}");
+        }
+        let mut other = blob.clone();
+        other[..4].copy_from_slice(b"KSPW");
+        assert_eq!(params_of(&other), None);
+    }
+
+    #[test]
+    fn unlock_rejects_short_blobs_and_accepts_the_minimum() {
+        let p = KdfParams { m_cost_kib: 8, t_cost: 1, p_cost: 1 };
+        let blob = lock("parola", b"", p).unwrap();
+        assert_eq!(blob.len(), HEADER_LEN + hybrid::SEAL_OVERHEAD);
+        assert!(unlock("parola", &blob).unwrap().is_empty());
+        for n in 0..blob.len() {
+            assert!(unlock("parola", &blob[..n]).is_err(), "prefix {n}");
+        }
     }
 }
