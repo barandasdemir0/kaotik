@@ -233,6 +233,19 @@ mod tests {
         std::thread::Builder::new().stack_size(8 << 20).spawn(job).unwrap().join().unwrap();
     }
 
+    /// Her dosya kendi tuzunu ve nonce'unu alır: aynı parola aynı anahtarı vermez.
+    #[test]
+    fn salts_and_nonces_are_fresh() {
+        let salts: Vec<_> = (0..4).map(|_| gen_salt().unwrap()).collect();
+        let nonces: Vec<_> = (0..4).map(|_| gen_nonce().unwrap()).collect();
+        for i in 0..4 {
+            assert!(salts[i].iter().any(|&b| b != salts[i][0]) && nonces[i].iter().any(|&b| b != nonces[i][0]));
+            for j in 0..i {
+                assert!(salts[i] != salts[j] && nonces[i] != nonces[j]);
+            }
+        }
+    }
+
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
