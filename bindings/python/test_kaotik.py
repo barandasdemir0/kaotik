@@ -20,4 +20,15 @@ h = kaotik.hash_password("parola")
 assert kaotik.verify_password("parola", h) and not kaotik.verify_password("yanlis", h)
 pw = "kX9#vL2qT!m8Rz4$wP7n"
 assert kaotik.decrypt_with_password(kaotik.encrypt_with_password(b"dosya", pw), pw) == b"dosya"
+# Ortak değerler: diğer dillerin bağlamaları da bunları açar (bindings/vectors/interop.txt).
+from pathlib import Path
+v = {n: bytes.fromhex(h) for n, h in (l.split(" ") for l in
+     (Path(__file__).parent.parent / "vectors" / "interop.txt").read_text().splitlines() if l and l[0] != "#")}
+msg, aad = v["message"], v["aad"]
+assert kaotik.open(v["key"], v["sealed"], aad) == msg
+assert kaotik.open_from(v["kem_secret"], v["sealed_to"], aad) == msg
+assert kaotik.verify(v["sign_public"], msg, v["signature"], aad)
+assert kaotik.slh_verify(v["slh_public"], msg, v["slh_signature"], aad)
+assert kaotik.verify_password(v["password"].decode(), v["password_hash"].decode())
+assert kaotik.decrypt_with_password(v["password_file"], v["password"].decode()) == msg
 print("python binding OK")

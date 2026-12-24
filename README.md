@@ -164,8 +164,8 @@ wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş ak
 | Platform | Nasıl |
 |---|---|
 | Rust | `kaotik::{hybrid, stream, keystore, passhash, hashsig, ratchet, group}` |
-| C / C++ / Go / Swift / C# | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
-| Python | [`bindings/python/kaotik.py`](bindings/python/kaotik.py) (ctypes, ek bağımlılık yok) |
+| C / C++ | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
+| Python, C#, Java/Kotlin, Go, Swift, Ruby, PHP | Her biri tek dosya ve yalnızca dilin kendi araçları: [`bindings/README.md`](bindings/README.md). Hepsi CI'de aynı ortak değerleri açar |
 | SQLite, PostgreSQL | Şifreli sütun ve parola özeti SQL içinden: [`bindings/sqlite`](bindings/sqlite/README.md), [`bindings/postgres`](bindings/postgres/README.md) |
 | Android, iOS | `cargo build --release --features ffi --lib --target aarch64-linux-android` / `aarch64-apple-ios` → C arayüzü; testler sanal telefonda çalışır |
 | ESP32-C3, Raspberry Pi Pico, STM32 … | İşletim sistemsiz çipler için çekirdek: [`embedded/README.md`](embedded/README.md) |

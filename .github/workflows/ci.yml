@@ -33,9 +33,12 @@ jobs:
           KAOTIK_REQUIRE_TPM: ${{ runner.os == 'Linux' && '1' || '0' }}
       - name: Build C library
         run: cargo build --release --offline --features ffi --lib
-      - name: Python binding smoke test
-        if: runner.os == 'Linux'
-        run: cd bindings/python && python3 test_kaotik.py
+      - name: Swift binding
+        if: runner.os == 'macOS'
+        run: |
+          # Yalnızca durağan kitaplık: uygulamaya gömülür, çalışırken .dylib aranmaz.
+          mkdir -p target/swiftlib && cp target/release/libkaotik.a target/swiftlib/
+          cd bindings/swift && KAOTIK_LIB_DIR="$PWD/../../target/swiftlib" swift test
       - name: Old and new file formats still open (fixtures)
         if: runner.os != 'Windows'
         run: |
@@ -263,6 +266,40 @@ jobs:
         run: cargo test --release --offline --no-default-features --features ffi --lib --test kat --test format_spec --test secret_residue --target aarch64-apple-ios-sim
         env:
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+
+  # Her dil aynı ortak değerleri açar (bindings/vectors/interop.txt): biri bayt bayt farklı
+  # davranırsa burada kırılır.
+  languages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - run: cargo build --release --offline --features ffi --lib
+      - name: Python
+        run: python3 bindings/python/test_kaotik.py
+      - name: C#
+        run: dotnet run --project bindings/csharp/Tests
+        env:
+          KAOTIK_LIB: ${{ github.workspace }}/target/release/libkaotik.so
+      - name: Java
+        run: bindings/java/test.sh
+      - name: Go
+        run: cd bindings/go && go vet ./... && go test -count=1 ./...
+      - name: Ruby
+        run: ruby -w bindings/ruby/test_kaotik.rb
+      - name: PHP
+        run: php -d ffi.enable=1 bindings/php/test_kaotik.php
 
   databases:
     runs-on: ubuntu-latest

@@ -1,0 +1,103 @@
+package kaotik
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+func vectors(t *testing.T) map[string][]byte {
+	f, err := os.Open("../vectors/interop.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	v := map[string][]byte{}
+	s := bufio.NewScanner(f)
+	s.Buffer(nil, 1<<20)
+	for s.Scan() {
+		if l := s.Text(); l != "" && l[0] != '#' {
+			name, h, _ := strings.Cut(l, " ")
+			if v[name], err = hex.DecodeString(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return v
+}
+
+// must(t)(f()) ya f()'nin değerini verir ya da testi durdurur.
+func must[T any](t *testing.T) func(T, error) T {
+	return func(x T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	}
+}
+
+func TestInterop(t *testing.T) {
+	ok := must[[]byte](t)
+	v := vectors(t)
+	msg, aad := v["message"], v["aad"]
+	pw, hash := string(v["password"]), string(v["password_hash"])
+	if !bytes.Equal(ok(Open(v["key"], v["sealed"], aad)), msg) {
+		t.Error("open")
+	}
+	if !bytes.Equal(ok(OpenFrom(v["kem_secret"], v["sealed_to"], aad)), msg) {
+		t.Error("open_from")
+	}
+	if !Verify(v["sign_public"], msg, v["signature"], aad) || Verify(v["sign_public"], append(msg[:len(msg):len(msg)], 0), v["signature"], aad) {
+		t.Error("verify")
+	}
+	if !SlhVerify(v["slh_public"], msg, v["slh_signature"], aad) {
+		t.Error("slh_verify")
+	}
+	if !VerifyPassword(pw, hash) || VerifyPassword(pw+"x", hash) {
+		t.Error("verify_password")
+	}
+	if !bytes.Equal(ok(DecryptWithPassword(v["password_file"], pw)), msg) {
+		t.Error("decrypt_with_password")
+	}
+	if _, err := Open(v["key"], v["sealed"], nil); !errors.Is(err, Error(2)) {
+		t.Errorf("open without the aad: %v", err)
+	}
+}
+
+func TestRoundTrips(t *testing.T) {
+	ok := must[[]byte](t)
+	msg, aad := []byte("merhaba"), []byte("ctx")
+	key := ok(GenerateKey())
+	if len(key) != 32 || bytes.Equal(key, ok(GenerateKey())) {
+		t.Error("generate_key")
+	}
+	if !bytes.Equal(ok(Open(key, ok(Seal(key, msg, aad)), aad)), msg) {
+		t.Error("seal")
+	}
+	if got := ok(Open(key, ok(Seal(key, nil, nil)), nil)); len(got) != 0 {
+		t.Error("seal empty")
+	}
+	if _, err := Seal([]byte("short"), msg, nil); !errors.Is(err, Error(1)) {
+		t.Errorf("short key: %v", err)
+	}
+	ks, kp, err := KemKeypair()
+	if err != nil || !bytes.Equal(ok(OpenFrom(ks, ok(SealTo(kp, msg, aad)), aad)), msg) {
+		t.Error("seal_to", err)
+	}
+	ss, sp, err := SignKeypair()
+	if err != nil || !Verify(sp, msg, ok(Sign(ss, msg, aad)), aad) {
+		t.Error("sign", err)
+	}
+	h := must[string](t)(HashPassword("çok gizli"))
+	if !VerifyPassword("çok gizli", h) || VerifyPassword("cok gizli", h) {
+		t.Error("hash_password")
+	}
+	if !bytes.Equal(ok(DecryptWithPassword(ok(EncryptWithPassword(msg, "kX9#vL2qT!m8Rz4$wP7n")), "kX9#vL2qT!m8Rz4$wP7n")), msg) {
+		t.Error("encrypt_with_password")
+	}
+}

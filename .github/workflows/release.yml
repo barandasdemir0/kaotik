@@ -80,6 +80,22 @@ jobs:
         if: ${{ runner.os != 'Windows' && !matrix.cross }}
         shell: bash
         run: scripts/compat_check.sh "dist/kaotik-${REL}-${{ matrix.name }}"
+      - name: C library for other languages (header, shared and static library)
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          t=${{ matrix.target }}
+          cargo build --release --locked --offline --features ffi --lib ${t:+--target $t}
+          out="target/${t:+$t/}release"
+          d="kaotik-lib-${REL}-${{ matrix.name }}"
+          mkdir -p "$d/include" "$d/lib"
+          cp include/kaotik.h "$d/include/"
+          for f in libkaotik.so libkaotik.a libkaotik.dylib kaotik.dll kaotik.dll.lib kaotik.lib; do
+            [ -f "$out/$f" ] && cp "$out/$f" "$d/lib/"
+          done
+          tar -czf "dist/$d.tar.gz" "$d"
       - uses: actions/upload-artifact@v6
         with:
           name: kaotik-${{ matrix.name }}
@@ -106,7 +122,7 @@ jobs:
         run: |
           cd dist
           sha256sum kaotik-* | tee SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 4
+          test "$(wc -l < SHA256SUMS)" -eq 8 # 4 program + 4 kitaplık paketi
 
   release:
     needs: build

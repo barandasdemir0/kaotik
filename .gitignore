@@ -11,3 +11,6 @@ fuzz/corpus/
 fuzz/artifacts/
 /bindings/**/__pycache__/
 vendor_hashes_check.*
+bindings/csharp/*/bin/
+bindings/csharp/*/obj/
+bindings/swift/.build/

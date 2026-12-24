@@ -1,0 +1,64 @@
+// Ortak değerler (bindings/vectors/interop.txt) ve gidiş-dönüş. Çalıştırma: bindings/java/test.sh
+package kaotik;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.Map;
+
+public final class KaotikTest {
+    static void check(boolean ok, String what) {
+        if (!ok) {
+            throw new AssertionError("FAILED: " + what);
+        }
+    }
+
+    static void refused(Runnable f, String what) {
+        try {
+            f.run();
+        } catch (Kaotik.KaotikException e) {
+            return;
+        }
+        throw new AssertionError("accepted: " + what);
+    }
+
+    public static void main(String[] a) throws Exception {
+        Map<String, byte[]> v = new HashMap<>();
+        for (String line : Files.readAllLines(Path.of(a[0]))) {
+            if (!line.isEmpty() && line.charAt(0) != '#') {
+                String[] p = line.split(" ");
+                v.put(p[0], HexFormat.of().parseHex(p[1]));
+            }
+        }
+        byte[] msg = v.get("message"), aad = v.get("aad");
+        String pw = new String(v.get("password"), StandardCharsets.UTF_8);
+        String hash = new String(v.get("password_hash"), StandardCharsets.UTF_8);
+        byte[] changed = Arrays.copyOf(msg, msg.length + 1);
+
+        check(Arrays.equals(Kaotik.open(v.get("key"), v.get("sealed"), aad), msg), "open");
+        check(Arrays.equals(Kaotik.openFrom(v.get("kem_secret"), v.get("sealed_to"), aad), msg), "openFrom");
+        check(Kaotik.verify(v.get("sign_public"), msg, v.get("signature"), aad), "verify");
+        check(!Kaotik.verify(v.get("sign_public"), changed, v.get("signature"), aad), "verify refuses a changed message");
+        check(Kaotik.slhVerify(v.get("slh_public"), msg, v.get("slh_signature"), aad), "slhVerify");
+        check(Kaotik.verifyPassword(pw, hash) && !Kaotik.verifyPassword(pw + "x", hash), "verifyPassword");
+        check(Arrays.equals(Kaotik.decryptWithPassword(v.get("password_file"), pw), msg), "decryptWithPassword");
+        refused(() -> Kaotik.open(v.get("key"), v.get("sealed")), "open without the aad");
+
+        byte[] key = Kaotik.generateKey();
+        check(key.length == 32 && !Arrays.equals(key, Kaotik.generateKey()), "generateKey");
+        check(Arrays.equals(Kaotik.open(key, Kaotik.seal(key, msg)), msg), "seal");
+        check(Arrays.equals(Kaotik.open(key, Kaotik.seal(key, new byte[0])), new byte[0]), "seal empty");
+        refused(() -> Kaotik.seal("short".getBytes(), msg), "short key");
+        Kaotik.KeyPair kem = Kaotik.kemKeypair();
+        check(Arrays.equals(Kaotik.openFrom(kem.secret(), Kaotik.sealTo(kem.publicKey(), msg, aad), aad), msg), "sealTo");
+        Kaotik.KeyPair sig = Kaotik.signKeypair();
+        check(Kaotik.verify(sig.publicKey(), msg, Kaotik.sign(sig.secret(), msg, aad), aad), "sign");
+        String h = Kaotik.hashPassword("çok gizli");
+        check(Kaotik.verifyPassword("çok gizli", h) && !Kaotik.verifyPassword("cok gizli", h), "hashPassword");
+        check(Arrays.equals(Kaotik.decryptWithPassword(Kaotik.encryptWithPassword(msg, pw), pw), msg), "encryptWithPassword");
+        System.out.println("java binding OK");
+    }
+}
