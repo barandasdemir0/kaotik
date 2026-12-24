@@ -9,6 +9,10 @@ on:
     - cron: "17 4 * * 1"
   workflow_dispatch:
 
+# İşler yalnızca okur; yazma izni gereken iş kendi izinlerini açıkça ister.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -24,6 +28,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y swtpm tpm2-tools
       - name: Test (offline, vendored)
         run: cargo test --release --offline --features ffi
+        env:
+          # Linux'ta swtpm kurulu: TPM testleri atlanırsa (kurulum bozuksa) hata versin.
+          KAOTIK_REQUIRE_TPM: ${{ runner.os == 'Linux' && '1' || '0' }}
       - name: Build C library
         run: cargo build --release --offline --features ffi --lib
       - name: Python binding smoke test
@@ -53,6 +60,15 @@ jobs:
           components: clippy
       - run: cargo clippy --offline --lib --tests --no-default-features -- -D warnings
       - run: cargo test --release --offline --no-default-features
+
+  # Cargo.toml'daki rust-version (bağımlılıkların en yükseği: hqc-kem 1.89) gerçekten derleniyor mu.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo check --offline --features ffi --all-targets
+      - run: cargo check --offline --no-default-features --lib --tests
 
   lint:
     runs-on: ubuntu-latest

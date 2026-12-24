@@ -50,11 +50,14 @@ fn kaotik(dir: &std::path::Path, port: u16, args: &[&str]) -> bool {
 fn tpm_sealed_key_opens_only_on_its_tpm() {
     let have = |p: &str| Command::new(p).arg("--version").output().is_ok();
     if !have("swtpm") || !have("tpm2_createprimary") {
+        // CI'de (KAOTIK_REQUIRE_TPM=1) kurulum bozulursa test sessizce geçmesin.
+        assert!(std::env::var("KAOTIK_REQUIRE_TPM").as_deref() != Ok("1"), "swtpm / tpm2-tools not installed");
         eprintln!("swtpm / tpm2-tools not installed; skipping");
         return;
     }
     let base = 20000 + (std::process::id() % 20000) as u16;
     let (Some(_a), Some(_b)) = (start_swtpm(base), start_swtpm(base + 10)) else {
+        assert!(std::env::var("KAOTIK_REQUIRE_TPM").as_deref() != Ok("1"), "could not start swtpm");
         eprintln!("could not start swtpm; skipping");
         return;
     };

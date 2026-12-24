@@ -192,4 +192,3 @@ fn timing_tag_check() {
     eprintln!("AEAD tag check: t = {t:.2}");
     assert!(t.abs() < LEAK, "tag comparison exits early: t = {t:.2}");
 }
-

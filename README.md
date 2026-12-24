@@ -12,14 +12,14 @@ belleği güvenli sıfırlamada, işletim sistemi çağrılarında ve C arayüz�
 
 | Kullanım | Komutlar | Dayandığı matematik |
 |---|---|---|
-| **Anahtarla şifreleme** (önerilen, parolasız) | `keygen`, `seal`, `open` | X25519 (eliptik eğri) + ML-KEM-1024 (kafes, FIPS 203) + HQC-256 (hata düzelten kod, FIPS 207) |
+| **Anahtarla şifreleme** (önerilen, parolasız) | `keygen`, `seal`, `open` | X25519 (eliptik eğri) + ML-KEM-1024 (kafes, FIPS 203) + HQC-256 (hata düzelten kod; NIST seçimi, FIPS 207 olarak planlanıyor) |
 | **Parolayla şifreleme** | `encrypt`, `decrypt` | Argon2id → üç bağımsız anahtar: 8 katman kaotik + XChaCha20-Poly1305 + AES-256-GCM |
 | **İmzalama** | `sign-keygen`, `sign`, `verify-sig` | Ed25519 + ML-DSA-87 (FIPS 204) + SLH-DSA (FIPS 205) |
 
 Her durumda bir saldırganın **birbirinden bağımsız problemlerin hepsini birden** çözmesi gerekir:
 biri (örneğin kuantum bilgisayarla X25519) kırılsa bile diğerleri korur.
 
-- **Etiketsiz dosyalar:** yeni `encrypt` (v12) ve `seal` (v4/v5) çıktılarında sihirli sözcük, sürüm
+- **Etiketsiz dosyalar:** yeni `encrypt` (v12) ve `seal` (v4–v7) çıktılarında sihirli sözcük, sürüm
   ya da alıcı sayısı yoktur; ilk bayttan son bayta rastgele veriden ayırt edilemez (Elligator 2 +
   Kemeleon). Dışarıdan yalnızca boyut görünür, o da yuvarlanır (PADMÉ ya da `--size-class`).
 - **Boyut sınırı yok:** büyük dosyalar sabit bellekle, tüm çekirdeklerde akış hâlinde işlenir.
@@ -27,7 +27,7 @@ biri (örneğin kuantum bilgisayarla X25519) kırılsa bile diğerleri korur.
 
 ## Hızlı başlangıç
 
-Derleme ([Rust](https://rustup.rs) gerekir; bağımlılıklar depoda, internet gerekmez):
+Derleme ([Rust](https://rustup.rs) 1.89 ya da yenisi gerekir; bağımlılıklar depoda, internet gerekmez):
 
 ```bash
 cargo build --release
@@ -57,7 +57,7 @@ kaotik decrypt -i belge.kao -o belge.txt
 
 Parola kuralı: en az 16 karakter, yaygın parola listesinde olmamalı ve kalıp farkındalıklı tahmine
 göre en az 64 bit güç (sözlük sözcükleri, yıllar, klavye dizileri ve leetspeak düşük puan alır).
-`kaotik check-password` gücü gösterir. Birkaç rastgele sözcükten oluşan uzun bir parola en iyisidir.
+`kaotik check-password` gücü gösterir. Rastgele seçilmiş 6 ya da daha çok sözcük en iyisidir (~66 bit ve üstü).
 `--password` da kabul edilir, ama süreç listesinde görünebilir.
 
 ### İmzalama
@@ -83,8 +83,8 @@ Tüm komutlar ve seçenekler: [KULLANIM_KILAVUZU.md](KULLANIM_KILAVUZU.md) ve `k
 `--strong-kdf` (kaotik mod) Argon2id'yi 2 GiB belleğe çıkarır (RFC 9106 birinci öneri). Bu profil
 dosyada iz bırakmaz, bu yüzden çözerken de `--strong-kdf` verilmelidir.
 
-`kaotik verify -i dosya` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v9–v11) yapısını
-parola olmadan denetler. Etiketsiz dosyalar (`encrypt` v12, `seal` v4/v5) tasarım gereği tanınamaz;
+`kaotik verify -i dosya` etiketli parolalı dosyaların (AES, Kyber, eski kaotik v2–v11) yapısını
+parola olmadan denetler. Etiketsiz dosyalar (`encrypt` v12, `seal` v4–v7) tasarım gereği tanınamaz;
 onlar yalnızca doğru parola ya da anahtarla açılarak doğrulanır.
 
 ## Öne çıkanlar
@@ -153,7 +153,7 @@ scripts/compat_check.sh target/release/kaotik          # eski biçimler hâlâ a
 ```
 
 CI (`.github/workflows/ci.yml`) her değişiklikte şunları çalıştırır: Windows/macOS/Linux testleri,
-ARM64 (qemu), yalnızca çekirdek derlemesi, clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
+ARM64 (qemu), yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
 wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş akışının kuru koşusu.
 
 Çevrimdışı derleme ve bağımlılık bütünlüğü: [OFFLINE_BUILD.md](OFFLINE_BUILD.md).
@@ -163,7 +163,7 @@ wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş ak
 | Platform | Nasıl |
 |---|---|
 | Rust | `kaotik::{hybrid, stream, keystore, passhash, hashsig, ratchet, group}` |
-| C / C++ / Go / Swift / C# | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti) |
+| C / C++ / Go / Swift / C# | `cargo build --release --features ffi` → `libkaotik` + [`include/kaotik.h`](include/kaotik.h) (simetrik ve hibrit şifreleme, KEM, imza, SLH-DSA, parola hash'i, Double Ratchet, grup sohbeti). Linux'ta `libkaotik.a` ile statik bağlarken `-Wl,-z,noexecstack` ekleyin |
 | Python | [`bindings/python/kaotik.py`](bindings/python/kaotik.py) (ctypes, ek bağımlılık yok) |
 | WebAssembly | `--features wasm`, bkz. [`bindings/js/README.md`](bindings/js/README.md) |
 

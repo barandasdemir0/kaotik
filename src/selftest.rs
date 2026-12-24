@@ -23,7 +23,7 @@ fn check(name: &str, ok: bool) -> Result<()> {
 
 const RFC8439_PT: &[u8] = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
 
-/// Tüm testleri çalıştırır (~birkaç ms). İlk başarısızlıkta hata döner.
+/// Tüm testleri çalıştırır (her komutun başında; tipik olarak ~10–40 ms). İlk başarısızlıkta hata döner.
 pub fn run() -> Result<()> {
     // SHA-256 (FIPS 180-2 örneği)
     check(

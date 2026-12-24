@@ -85,6 +85,9 @@ pub fn sign_keypair() -> Result<KeyPair, JsError> {
 
 #[wasm_bindgen]
 pub fn sign(secret_key: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, JsError> {
+    if crate::hybrid::is_internal_context(ctx) {
+        return Err(JsError::new("context is reserved for kaotik itself"));
+    }
     HybridSigningKey::from_bytes(secret_key).map_err(js)?.sign(msg, ctx).map_err(js)
 }
 
@@ -101,6 +104,18 @@ pub fn prekey_bundle(identity_secret: &[u8]) -> Result<KeyPair, JsError> {
     Ok(KeyPair { public: bundle.to_bytes(), secret: sk.to_bytes() })
 }
 
+/// Paketin sahibinin doğrulama anahtarı (imza geçerliyse). `RatchetSession.initiate` paketin
+/// kendi içindeki kimlikle imzalandığını denetler, kime ait olduğunu değil: başlatmadan önce bunu
+/// kişi rehberindeki anahtarla karşılaştırın.
+#[wasm_bindgen(js_name = prekeyBundleIdentity)]
+pub fn prekey_bundle_identity(bundle: &[u8]) -> Result<Vec<u8>, JsError> {
+    let b = PrekeyBundle::from_bytes(bundle).map_err(js)?;
+    if !b.verify() {
+        return Err(JsError::new("Invalid prekey bundle signature"));
+    }
+    Ok(b.identity.to_bytes())
+}
+
 /// Double Ratchet sohbet oturumu.
 #[wasm_bindgen]
 pub struct RatchetSession {
@@ -110,7 +125,8 @@ pub struct RatchetSession {
 
 #[wasm_bindgen]
 impl RatchetSession {
-    /// Başlatan taraf. `handshake` alanı karşı tarafa gönderilmelidir.
+    /// Başlatan taraf. `handshake` alanı karşı tarafa gönderilmelidir. Önce paketin sahibini
+    /// [`prekey_bundle_identity`] ile rehberle karşılaştırın.
     pub fn initiate(identity_secret: &[u8], bundle: &[u8]) -> Result<RatchetSession, JsError> {
         let id = HybridSigningKey::from_bytes(identity_secret).map_err(js)?;
         let b = PrekeyBundle::from_bytes(bundle).map_err(js)?;

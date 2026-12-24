@@ -3,15 +3,17 @@
 //! Kodlama BIP-39 ile aynıdır: veri bitleri + SHA-256'nın ilk `bit/32` biti sağlama → 11'er bitlik
 //! kelimeler. Her kelimenin ilk 4 harfi tektir: yazım hatasında 4 harf yeter, sağlama yanlış
 //! kelimeyi yakalar. Uzunluk türü belirler (Bitcoin cüzdan kelimeleriyle karışmaz):
-//! - **27 kelime**: tam anahtar (32 bayt ana tohum + 4 bayt son kullanma günü).
+//! - **27 kelime**: tam anahtar (32 bayt ana tohum + 4 bayt son kullanma günü; üst bit 0x80000000
+//!   v3 anahtarı işaretler).
 //! - **33 kelime**: Shamir payı (SLIP-39 fikri): eşik(1) || x(1) || takım(2) || pay(40); paylanan
 //!   değer = tohum || son kullanma || 4 baytlık sağlama, böylece yanlış birleştirme fark edilir.
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-const LIST: &str = include_str!("wordlist_en.txt");
-/// Gizli anahtarın kâğıda yazılan kısmı: tohum(32) || son_kullanma_günü(u32 BE).
+/// BIP-39 İngilizce listesi; parola tahmincisi de sözlük olarak kullanır.
+pub(crate) const LIST: &str = include_str!("wordlist_en.txt");
+/// Gizli anahtarın kâğıda yazılan kısmı: tohum(32) || son_kullanma_günü(u32 BE; üst bit = v3 anahtar).
 pub const PAYLOAD_LEN: usize = 36;
 const SHARE_HDR: usize = 4;
 const SHARE_SECRET: usize = PAYLOAD_LEN + 4;

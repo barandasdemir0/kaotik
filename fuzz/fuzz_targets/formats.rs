@@ -1,5 +1,5 @@
-//! Bu sürümün yeni ayrıştırıcıları: çerçeve katmanı, klasör arşivi, kâğıt yedek, v2 anahtar kartı,
-//! gizli (etiketsiz) v4 dosyalar, eşik parçaları ve gizli KEM çözücüsü. Rastgele baytlarda panik
+//! Ayrıştırıcılar: çerçeve katmanı, klasör arşivi, kâğıt yedek, anahtar kartları, etiketsiz v4–v7
+//! dosyalar, eşik parçaları ve gizli KEM çözücüsü. Rastgele baytlarda panik
 //! yok, kimliği doğrulanmamış hiçbir şey kabul edilmez.
 #![no_main]
 use kaotik::hybrid::HybridKemSecretKey;

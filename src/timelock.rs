@@ -8,8 +8,9 @@
 //!   adım bir öncekinin sonucuna bağlıdır: çekirdek sayısı, GPU, bulut **hızlandırmaz**; yalnızca
 //!   tek çekirdeğin hızı önemlidir. (N'yi çarpanlarına ayırmak kestirmedir; 2048 bit RSA kadar zordur.)
 //! * t, oluşturan makinenin ölçülen hızına göre seçilir. **Dürüst sınır:** süre bir garanti değil,
-//!   bir tahmindir: özel donanım (ASIC) ya da çok hızlı bir işlemci birkaç kat (tipik tahmin ≤ 10×)
-//!   daha hızlı açabilir. "En az şu kadar sıralı hesap" garantisi verir, takvim tarihi değil.
+//!   bir tahmindir: süre bu kodun hızıyla ölçülür; aynı işlemcide eniyilenmiş büyük sayı yazılımı
+//!   (GMP, OpenSSL) ~2–3 kat, çok hızlı bir işlemci birkaç kat daha, VDF için tasarlanmış özel
+//!   donanım (ASIC) çok daha hızlı açabilir. "En az şu kadar sıralı hesap" garantisi verir, takvim tarihi değil.
 //!
 //! Büyük sayı aritmetiği burada yazılıdır (bağımlılık yok): Montgomery çarpımı (CIOS), genel
 //! bölme kalanı (yalnızca kurulumda), Miller–Rabin asallık testi. Asallar ve φ(N) yalnızca
@@ -21,7 +22,7 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"KTLK";
 const VERSION: u8 = 1;
-const CHECKPOINT: &[u8] = b"KTLC\x01";
+const CHECKPOINT: &[u8] = b"KTLC\x02";
 const PRIME_BITS: usize = 1024;
 const N_LIMBS: usize = 2 * PRIME_BITS / 64;
 const AAD: &[u8] = b"kaotik timelock v1";
@@ -129,7 +130,7 @@ fn to_be(a: &[u64], len: usize) -> Vec<u8> {
 struct Mont {
     m: Big,
     n: usize,
-    minv: u64,
+    minv: Zeroizing<u64>,
     r2: Big,
 }
 
@@ -145,7 +146,7 @@ impl Mont {
         let mut r2 = vec![0u64; 2 * n + 1];
         r2[2 * n] = 1;
         let r2 = rem(&r2, &m);
-        Self { m, n, minv: inv.wrapping_neg(), r2 }
+        Self { m, n, minv: Zeroizing::new(inv.wrapping_neg()), r2 }
     }
 
     fn mul(&self, a: &[u64], b: &[u64]) -> Big {
@@ -181,7 +182,7 @@ impl Mont {
             let s = t[n] as u128 + c;
             t[n] = s as u64;
             t[n + 1] = (s >> 64) as u64;
-            let mq = t[0].wrapping_mul(self.minv) as u128;
+            let mq = t[0].wrapping_mul(*self.minv) as u128;
             let mut c = (t[0] as u128 + mq * self.m[0] as u128) >> 64;
             for j in 1..n {
                 let s = t[j] as u128 + mq * self.m[j] as u128 + c;
@@ -236,6 +237,7 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
     if SMALL_PRIMES.iter().any(|&p| rem_small(n, p) == 0) {
         return Ok(false);
     }
+    // Aday asal ve ondan türeyen değerler (n − 1, tek kısım d) iş bitince sıfırlanır.
     let mut d = Big::new(n.to_vec());
     d[0] -= 1; // n tek
     let nm1 = d.clone();
@@ -248,8 +250,8 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
         s += 1;
     }
     let mont = Mont::new(n);
-    let one = mont.to(&[1]);
-    let mone = mont.to(&nm1);
+    let one = Zeroizing::new(mont.to(&[1]));
+    let mone = Zeroizing::new(mont.to(&nm1));
     'rounds: for _ in 0..rounds {
         let mut rb = vec![0u8; n.len() * 8];
         random_bytes(&mut rb)?;
@@ -257,12 +259,12 @@ fn probably_prime(n: &[u64], rounds: usize) -> Result<bool> {
         if bits(&a) <= 1 {
             continue;
         }
-        let mut x = mont.to(&mont.pow(&a, &d));
+        let mut x = Zeroizing::new(mont.to(&mont.pow(&a, &d)));
         if x == one || x == mone {
             continue;
         }
         for _ in 1..s {
-            x = mont.mul(&x, &x);
+            x = Zeroizing::new(mont.mul(&x, &x));
             if x == mone {
                 continue 'rounds;
             }
@@ -314,13 +316,35 @@ pub fn squarings_per_second(ms: u64) -> Result<u64> {
     let mont = Mont::new(&from_be(&nb));
     let mut x = mont.to(&[3]);
     let start = std::time::Instant::now();
+    let cpu0 = thread_cpu_secs();
     let mut done = 0u64;
     while start.elapsed().as_millis() < ms as u128 {
         mont.square(&mut x, 1000);
         done += 1000;
     }
     std::hint::black_box(&x);
-    Ok((done as f64 / start.elapsed().as_secs_f64()) as u64)
+    // İş parçacığının CPU zamanı: çekirdek o sırada meşgulse duvar saati hızı düşük ölçer ve kilit
+    // birkaç kat kısa kalırdı (yük kalkınca erken açılır).
+    let secs = match (cpu0, thread_cpu_secs()) {
+        (Some(a), Some(b)) if b - a > 0.05 => b - a,
+        _ => start.elapsed().as_secs_f64(),
+    };
+    Ok((done as f64 / secs) as u64)
+}
+
+/// Bu iş parçacığının harcadığı CPU zamanı (saniye); desteklenmeyen platformda `None`.
+fn thread_cpu_secs() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: geçerli bir yerel `timespec` yapısına yazar.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return Some(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9);
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 /// Zaman kilitli dosya: `"KTLK" || 1 || t(8) || N(256) || gizli_akış(anahtar)`.
@@ -413,16 +437,27 @@ impl Solver {
     }
 
     /// Ara durum: N'ye ve t'ye bağlı (başka dosyanın durumu kabul edilmez).
+    /// Kontrol noktası: `"KTLC" || 2 || T || yapılan || N || x || SHA-256(öncesi)`. Sağlama, tek
+    /// bitlik bozulmanın (kabul edilip bütün hesabı boşa harcatmasının) önüne geçer.
     pub fn checkpoint(&self) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
         let x = to_be(&self.x, N_LIMBS * 8);
-        [CHECKPOINT, &self.t.to_be_bytes(), &self.done.to_be_bytes(), &self.n_be, &x].concat()
+        let mut v = [CHECKPOINT, &self.t.to_be_bytes(), &self.done.to_be_bytes(), &self.n_be, &x].concat();
+        let h = Sha256::digest(&v);
+        v.extend_from_slice(&h);
+        v
     }
 
+    /// Kontrol noktasından sürdürür (v2; sağlamasız eski v1 de okunur). Uymayan dosya: `false`.
     pub fn resume(&mut self, cp: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
         let nl = N_LIMBS * 8;
-        if cp.len() != 5 + 16 + 2 * nl || &cp[..5] != CHECKPOINT {
-            return false;
-        }
+        let body = 5 + 16 + 2 * nl;
+        let cp = match cp.get(..5) {
+            Some(b"KTLC\x01") if cp.len() == body => cp,
+            Some(CHECKPOINT) if cp.len() == body + 32 && Sha256::digest(&cp[..body])[..] == cp[body..] => &cp[..body],
+            _ => return false,
+        };
         let t = u64::from_be_bytes(cp[5..13].try_into().expect("8"));
         let done = u64::from_be_bytes(cp[13..21].try_into().expect("8"));
         if t != self.t || done > t || cp[21..21 + nl] != self.n_be[..] {
@@ -576,6 +611,7 @@ mod tests {
 
     #[test]
     fn checkpoint_resume_validation() {
+        use sha2::{Digest, Sha256};
         let n = test_modulus();
         let mut s = Solver::new(&n, 10);
         assert_eq!((s.total(), s.done()), (10, 0));
@@ -592,8 +628,20 @@ mod tests {
         let with = |f: &dyn Fn(&mut Vec<u8>)| {
             let mut c = cp.clone();
             f(&mut c);
+            let body = c.len() - 32;
+            let sum = Sha256::digest(&c[..body]);
+            c[body..].copy_from_slice(&sum);
             c
         };
+        // Yalnız sağlaması tutmayan kayıt (diskte bozulmuş) reddedilir; eski sağlamasız v1 okunur.
+        for i in [6, 14, 30, cp.len() - 33, cp.len() - 1] {
+            let mut c = cp.clone();
+            c[i] ^= 1;
+            assert!(!fresh.resume(&c), "{i}");
+        }
+        let mut v1 = cp[..cp.len() - 32].to_vec();
+        v1[4] = 1;
+        assert!(fresh.resume(&v1));
         assert!(!fresh.resume(&with(&|c| c[5..13].copy_from_slice(&11u64.to_be_bytes()))));
         assert!(!fresh.resume(&with(&|c| c[13..21].copy_from_slice(&11u64.to_be_bytes()))));
         assert!(fresh.resume(&with(&|c| c[13..21].copy_from_slice(&10u64.to_be_bytes()))));
@@ -634,6 +682,30 @@ mod tests {
         assert!(!s.step(1234));
         // Kaldığı yerden devam.
         let cp = s.checkpoint();
+        // Tek bit bozuk kontrol noktası reddedilir; sağlamasız eski biçim okunur.
+        for i in [6, 30, cp.len() - 1] {
+            let mut bad = cp.clone();
+            bad[i] ^= 1;
+            assert!(!Solver::new(&n, t).resume(&bad), "byte {i}");
+        }
+        let mut v1 = cp[..cp.len() - 32].to_vec();
+        v1[4] = 1;
+        assert!(Solver::new(&n, t).resume(&v1));
+        // v1: boy tam olmalı; T ve N bu bulmacanınki olmalı; yapılan ≤ T.
+        assert!(!Solver::new(&n, t).resume(&v1[..v1.len() - 1]));
+        assert!(!Solver::new(&n, t).resume(&[&v1[..], &[0]].concat()));
+        assert!(!Solver::new(&n, t + 1).resume(&v1));
+        assert!(!Solver::new(&n, t + 1).resume(&cp));
+        let mut other_n = n.clone();
+        *other_n.last_mut().unwrap() ^= 2;
+        assert!(!Solver::new(&other_n, t).resume(&v1));
+        let set_done = |d: u64| {
+            let mut v = v1.clone();
+            v[13..21].copy_from_slice(&d.to_be_bytes());
+            v
+        };
+        assert!(Solver::new(&n, t).resume(&set_done(t)));
+        assert!(!Solver::new(&n, t).resume(&set_done(t + 1)));
         let mut s2 = Solver::new(&n, tt);
         assert!(s2.resume(&cp));
         assert_eq!(s2.done(), 1234);

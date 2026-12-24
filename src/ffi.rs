@@ -6,7 +6,8 @@
 //!
 //! Dönüş kodları: `KAOTIK_OK` (0), `KAOTIK_ERR_ARG` (1), `KAOTIK_ERR_CRYPTO` (2), `KAOTIK_ERR_PANIC` (3).
 //! `kaotik_verify`, `kaotik_slh_verify` ve `kaotik_verify_password` yalnızca 1 = geçerli, 0 = geçersiz
-//! döndürür. `kaotik_verify_file` bunlardan değildir: dosya biçimini denetler, olağan kodları verir.
+//! döndürür. `kaotik_verify_file` bunlardan değildir: dosya biçimini denetler, olağan kodları verir
+//! (içeriği yalnızca çözme doğrular).
 #![cfg(feature = "ffi")]
 // Safety (tüm `unsafe extern "C"` fonksiyonlar için): işaretçiler NULL olabilir (len=0 ise) ya da
 // `len` bayt okunabilir belleği göstermelidir; `KaotikBuf*` çıktılar yazılabilir olmalıdır.
@@ -88,7 +89,9 @@ fn verdict(f: impl FnOnce() -> Result<bool, i32>) -> i32 {
 unsafe fn produce<const N: usize>(outs: [*mut KaotikBuf; N], f: impl FnOnce() -> Result<[Vec<u8>; N], i32>) -> i32 {
     guard(|| {
         // Kısa devre yok: biri NULL olsa da diğerleri boşaltılır (çağıran çöp göstericiyi bırakmasın).
-        if !outs.iter().fold(true, |ok, &o| reset(o) & ok) {
+        // Aynı tampon iki kez verilirse ilk çıktı (gizli anahtar olabilir) silinmeden kaybolurdu.
+        let same = outs.iter().enumerate().any(|(i, o)| outs[..i].contains(o));
+        if !outs.iter().fold(true, |ok, &o| reset(o) & ok) || same {
             return Err(KAOTIK_ERR_ARG);
         }
         for (out, data) in outs.into_iter().zip(f()?) {
@@ -317,6 +320,12 @@ pub unsafe extern "C" fn kaotik_open_from(
 
 // --- Hibrit imza ----------------------------------------------------------------
 
+/// Kullanıcının imza bağlamı. Kütüphanenin kendi bağlamları (ratchet ön anahtarı, dosya imzası …)
+/// dışarıdan imzalatılamaz.
+unsafe fn sign_ctx<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
+    input(p, len).and_then(|c| if hybrid::is_internal_context(c) { Err(KAOTIK_ERR_ARG) } else { Ok(c) })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_sign_keypair(secret_out: *mut KaotikBuf, public_out: *mut KaotikBuf) -> i32 {
     produce([public_out, secret_out], || {
@@ -333,8 +342,9 @@ pub unsafe extern "C" fn kaotik_sign(
     sig_out: *mut KaotikBuf,
 ) -> i32 {
     produce([sig_out], || {
+        let ctx = sign_ctx(ctx, ctx_len)?;
         let sk = crypto(HybridSigningKey::from_bytes(input(secret_key, secret_len)?))?;
-        Ok([crypto(sk.sign(input(msg, msg_len)?, input(ctx, ctx_len)?))?])
+        Ok([crypto(sk.sign(input(msg, msg_len)?, ctx))?])
     })
 }
 
@@ -370,8 +380,9 @@ pub unsafe extern "C" fn kaotik_slh_sign(
     sig_out: *mut KaotikBuf,
 ) -> i32 {
     produce([sig_out], || {
+        let ctx = sign_ctx(ctx, ctx_len)?;
         let sk = crypto(SlhSigningKey::from_bytes(input(secret_key, secret_len)?))?;
-        Ok([crypto(sk.sign(input(msg, msg_len)?, input(ctx, ctx_len)?))?])
+        Ok([crypto(sk.sign(input(msg, msg_len)?, ctx))?])
     })
 }
 
@@ -407,6 +418,25 @@ pub unsafe extern "C" fn kaotik_prekey_bundle(
     })
 }
 
+/// Paketin sahibinin hibrit doğrulama anahtarı (`kaotik_sign_keypair`'in `public_out` biçimi).
+/// `kaotik_session_initiate` paketin **kendi içindeki** kimlikle imzalandığını denetler, kime ait
+/// olduğunu değil: başlatmadan önce bunu kişi rehberindeki anahtarla karşılaştırın; yoksa paketi
+/// veren sunucu araya girebilir.
+#[no_mangle]
+pub unsafe extern "C" fn kaotik_prekey_bundle_identity(
+    bundle: *const u8, bundle_len: usize,
+    identity_out: *mut KaotikBuf,
+) -> i32 {
+    produce([identity_out], || {
+        let b = crypto(PrekeyBundle::from_bytes(input(bundle, bundle_len)?))?;
+        if !b.verify() {
+            return Err(KAOTIK_ERR_CRYPTO);
+        }
+        Ok([b.identity.to_bytes()])
+    })
+}
+
+/// Paketin sahibini önce [`kaotik_prekey_bundle_identity`] ile rehberle karşılaştırın.
 #[no_mangle]
 pub unsafe extern "C" fn kaotik_session_initiate(
     identity_secret: *const u8, identity_len: usize,
@@ -677,6 +707,11 @@ mod tests {
             assert_eq!(kaotik_prekey_bundle(b_id.ptr, b_id.len, &mut bundle, &mut pre), KAOTIK_OK);
             let (mut a, mut b): (*mut KaotikSession, *mut KaotikSession) = (ptr::null_mut(), ptr::null_mut());
             let (mut init, mut who) = (empty(), empty());
+            let owner = |b: &[u8]| call(|[o]| kaotik_prekey_bundle_identity(b.as_ptr(), b.len(), o));
+            let mut raw = bytes(&bundle);
+            assert_eq!(owner(&raw), (KAOTIK_OK, [bytes(&b_pub)]));
+            *raw.last_mut().unwrap() ^= 1;
+            assert_eq!(owner(&raw).0, KAOTIK_ERR_CRYPTO);
             assert_eq!(kaotik_session_initiate(a_id.ptr, a_id.len, bundle.ptr, bundle.len, &mut a, &mut init), KAOTIK_OK);
             assert_eq!(kaotik_session_respond(b_id.ptr, b_id.len, pre.ptr, pre.len, init.ptr, init.len, &mut b, &mut who), KAOTIK_OK);
             assert_eq!(bytes(&who), bytes(&a_pub));
@@ -781,6 +816,14 @@ mod tests {
                 assert_eq!((ok(&pk, b"m", b"c"), ok(&pk, b"n", b"c"), ok(&pk, b"m", b"d")), (1, 0, 0));
                 assert_eq!(ok(&pk[1..], b"m", b"c"), 0);
                 assert_eq!(verify(ptr::null(), 32, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0), 0);
+                // Kütüphanenin kendi bağlamları dışarıdan imzalatılamaz.
+                let own = b"kaotik-x";
+                assert_eq!(call(|[o]| sign(sk.as_ptr(), sk.len(), b"m".as_ptr(), 1, own.as_ptr(), own.len(), o)).0, KAOTIK_ERR_ARG);
+                // Aynı tampon iki çıktı olamaz (gizli anahtar kaybolurdu).
+                let mut b = empty();
+                let p: *mut KaotikBuf = &mut b;
+                assert_eq!(pair(p, p), KAOTIK_ERR_ARG);
+                assert!(b.ptr.is_null());
             }
         }
     }

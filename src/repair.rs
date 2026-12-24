@@ -13,9 +13,11 @@
 //!   kullanılır. Eşlik parçalarının da özeti vardır; bozuk eşlik kullanılmaz.
 //! * Onarımdan sonra dosyanın tamamının SHA-256'sı denetlenir.
 //!
-//! Onarım verisi yalnızca **şifreli** dosyadan hesaplanır: gizli hiçbir şey içermez (şifreli
-//! metnin doğrusal birleşimleridir). Bu yüzden buradaki tablo tabanlı GF(2⁸) aritmetiği zamanlama
-//! açısından sorun değildir.
+//! Onarım verisi girdinin doğrusal birleşimidir (küçük dosyada eşlik parçası verinin kendisidir):
+//! yalnızca **şifreli** dosya için kullanılmalıdır; o zaman gizli hiçbir şey içermez ve buradaki
+//! tablo tabanlı GF(2⁸) aritmetiği zamanlama açısından sorun değildir. CLI düz gizli anahtar ve
+//! paylar için onarım verisi yazmaz. `.krep`'in kimliği doğrulanmaz: onarım sonucu yalnızca
+//! `.krep`'teki özete göre denetlenir.
 use crate::error::{Error, Result};
 use crate::format::fill;
 use sha2::{Digest, Sha256};
@@ -134,7 +136,13 @@ impl Layout {
     }
 
     fn header_len(&self) -> usize {
-        FIXED + (self.shards() + self.g * self.m) * HASH + 32
+        self.checked_header_len().expect("layout validated by parse_layout or built by Layout::new")
+    }
+
+    /// Dosyadan okunan (denetlenmemiş) alanlarla taşmasız başlık boyu ve parça sayısı sınırı.
+    fn checked_header_len(&self) -> Option<usize> {
+        let n = usize::try_from(self.len.div_ceil(self.s as u64).max(1)).ok().filter(|&n| n <= u32::MAX as usize)?;
+        n.checked_add(self.g.checked_mul(self.m)?)?.checked_mul(HASH)?.checked_add(FIXED + 32)
     }
 }
 
@@ -253,13 +261,8 @@ fn read_sidecar<S: Read + Seek>(sc: &mut S) -> Result<Sidecar> {
         }
     }
     // Sondaki kopya: başlık uzunluğu dosya boyundan çözülür (hl·2 + G·m·S = toplam).
-    for cand in candidate_layouts_from_tail(sc, total)? {
-        let hl = cand.header_len() as u64;
-        if let Some(b) = try_at(sc, total - hl, hl as usize)? {
-            if let Some(sc) = parse_header(&b) {
-                return Ok(sc);
-            }
-        }
+    if let Some(found) = tail_header(sc, total)? {
+        return Ok(found);
     }
     Err(Error::Format("Repair file is damaged beyond use (both header copies are bad)".into()))
 }
@@ -278,32 +281,52 @@ fn parse_layout(h: &[u8]) -> Option<Layout> {
     if !(1..=1 << 20).contains(&lay.s) || lay.g == 0 || lay.m == 0 || lay.k + lay.m > 255 {
         return None;
     }
-    // Gruplar tüm parçaları taşımalı; parça sayısı sınırı `header_len` hesabını taşmaktan korur.
-    let n = lay.len.div_ceil(lay.s as u64).max(1);
-    (n <= u32::MAX as u64 && n.div_ceil(lay.g as u64) <= lay.k as u64).then_some(lay)
+    // Başlık boyu taşmadan hesaplanmalı ve gruplar tüm parçaları taşımalı.
+    (lay.checked_header_len().is_some() && lay.shards().div_ceil(lay.g) <= lay.k).then_some(lay)
 }
 
-/// Baştaki kopya bozuksa: sondaki kopyanın sabit alanlarını, olası her başlık uzunluğunu
-/// deneyerek bul. Sabit alanlar dosyanın sonundan `hl` geride başlar; hl ile toplam boy
-/// arasındaki ilişki (2·hl + G·m·S = toplam) adayları süzer.
-fn candidate_layouts_from_tail<S: Read + Seek>(sc: &mut S, total: u64) -> Result<Vec<Layout>> {
-    // Etiketi sondan geriye doğru ara (başlık en fazla birkaç MiB).
-    let window = total.min(8 << 20);
-    let mut b = vec![0u8; window as usize];
-    sc.seek(SeekFrom::Start(total - window))?;
-    sc.read_exact(&mut b)?;
-    let mut out = Vec::new();
-    for pos in (0..b.len().saturating_sub(FIXED)).rev() {
-        if &b[pos..pos + 4] == MAGIC {
-            if let Some(lay) = parse_layout(&b[pos..pos + FIXED]) {
-                let hl = lay.header_len() as u64;
-                if window - pos as u64 == hl && 2 * hl + (lay.g * lay.m * lay.s) as u64 == total {
-                    out.push(lay);
-                }
+/// Baştaki kopya bozuksa: sondaki kopyanın sabit alanlarını sondan geriye tarayarak bul. Sabit
+/// alanlar dosyanın sonundan `hl` geride başlar; hl ile toplam boy arasındaki ilişki
+/// (2·hl + G·m·S = toplam) adayları süzer, her aday bütün başlığın sağlamasıyla denenir. Başlık
+/// dosyanın yarısından uzun olamaz; tarama 8 MiB'lik bloklarla sabit bellekte yapılır (çok büyük
+/// dosyaların başlığı da birkaç MiB'i aşabilir).
+fn tail_header<S: Read + Seek>(sc: &mut S, total: u64) -> Result<Option<Sidecar>> {
+    tail_scan(sc, total, 8 << 20)
+}
+
+/// [`tail_header`]; blok boyu testte küçültülür (blok sınırına düşen etiket).
+fn tail_scan<S: Read + Seek>(sc: &mut S, total: u64, block: u64) -> Result<Option<Sidecar>> {
+    let floor = total - total / 2;
+    let mut end = total;
+    let mut b = Vec::new();
+    while end > floor {
+        let start = end.saturating_sub(block).max(floor);
+        // Blok sınırına düşen etiket için FIXED − 1 bayt fazlası.
+        let read_end = (end + FIXED as u64 - 1).min(total);
+        b.resize((read_end - start) as usize, 0);
+        sc.seek(SeekFrom::Start(start))?;
+        sc.read_exact(&mut b)?;
+        for p in (0..(end - start) as usize).rev() {
+            let abs = start + p as u64;
+            if p + FIXED > b.len() || &b[p..p + 4] != MAGIC {
+                continue;
+            }
+            let Some(lay) = parse_layout(&b[p..p + FIXED]) else { continue };
+            let hl = lay.header_len() as u64;
+            let parity = (lay.g as u64).checked_mul(lay.m as u64).and_then(|x| x.checked_mul(lay.s as u64));
+            if total - abs != hl || parity.and_then(|x| x.checked_add(2 * hl)) != Some(total) {
+                continue;
+            }
+            let mut h = vec![0u8; hl as usize];
+            sc.seek(SeekFrom::Start(abs))?;
+            sc.read_exact(&mut h)?;
+            if let Some(found) = parse_header(&h) {
+                return Ok(Some(found));
             }
         }
+        end = start;
     }
-    Ok(out)
+    Ok(None)
 }
 
 /// Denetim sonucu.
@@ -526,6 +549,74 @@ mod tests {
         assert!(create(Cursor::new(&d), 10, 10, &mut out).is_ok());
     }
 
+    /// Kuyruktan başlık arama dosyanın yalnızca arka yarısını okur (başlık yarıdan uzun olamaz);
+    /// boş dosyada hemen döner.
+    #[test]
+    fn tail_scan_reads_only_the_back_half() {
+        struct Counted(Cursor<Vec<u8>>, u64);
+        impl Read for Counted {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(b)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(p)
+            }
+        }
+        assert!(tail_header(&mut Cursor::new(Vec::new()), 0).unwrap().is_none());
+        let mut sc = make(&data(3_000_000), 5);
+        let total = sc.len() as u64;
+        let tail = sc.windows(4).rposition(|w| w == MAGIC).unwrap();
+        assert!(tail as u64 >= total / 2);
+        // İki kopyanın etiketini de boz: tarama sonuna kadar gider ve hiçbir şey bulmaz.
+        sc[0] ^= 1;
+        sc[tail] ^= 1;
+        let mut c = Counted(Cursor::new(sc.clone()), 0);
+        assert!(tail_header(&mut c, total).unwrap().is_none());
+        assert!(c.1 <= total / 2 + FIXED as u64, "read {} of {total}", c.1);
+        // Küçük bloklarla: arka yarı bir kez, her blok sınırında yalnızca FIXED − 1 bayt örtüşme.
+        let block = 64;
+        let half = total - (total - total / 2);
+        let mut c = Counted(Cursor::new(sc), 0);
+        assert!(tail_scan(&mut c, total, block).unwrap().is_none());
+        assert_eq!(c.1, half + (half.div_ceil(block) - 1) * (FIXED as u64 - 1));
+    }
+
+    /// Baştaki kopya bozukken sondaki kopya her blok boyunda bulunur: etiket blok sınırına düşse
+    /// de (FIXED − 1 bayt örtüşme), blok tam etiketin başında ya da sonunda bitse de.
+    #[test]
+    fn tail_scan_finds_header_across_block_boundaries() {
+        let d = data(50_000);
+        let mut sc = make(&d, 5);
+        let total = sc.len() as u64;
+        let tail = sc.windows(4).rposition(|w| w == MAGIC).unwrap() as u64;
+        sc[0] ^= 1;
+        let want = parse_header(&sc[tail as usize..]).unwrap();
+        let from_end = total - tail;
+        let mut blocks: Vec<u64> = (1..=FIXED as u64 + 2).collect();
+        // Bloğun etiketin içinde (1..FIXED bayt) ya da tam başında bittiği boylar.
+        blocks.extend((0..=FIXED as u64).map(|k| from_end - FIXED as u64 + k).filter(|&b| b > 0));
+        blocks.extend([from_end, from_end + 1, 4096, total]);
+        for b in blocks {
+            let got = tail_scan(&mut Cursor::new(&sc), total, b).unwrap().unwrap_or_else(|| panic!("block {b}"));
+            assert_eq!((got.lay.len, got.lay.s, got.lay.g, got.file_hash, &got.data_hashes), (want.lay.len, want.lay.s, want.lay.g, want.file_hash, &want.data_hashes), "block {b}");
+        }
+        let mut c = Cursor::new(&sc);
+        let mut out = Vec::new();
+        assert_eq!(repair(Cursor::new(&d), &mut c, &mut out).unwrap(), 0);
+        assert_eq!(out, d);
+        // Başlığın içine (sağlam kopyadan sonra) düşen sahte etiket: düzeni toplam boyla uyuşsa da
+        // konumu uymadığı için okunmaz (okunsaydı dosya sonunu aşardı); sondaki kopya bozuksa
+        // sonuç "bulunamadı"dır, G/Ç hatası değil.
+        let mut fake = sc.clone();
+        let t = tail as usize;
+        fake.copy_within(t..t + FIXED, t + FIXED + 5);
+        assert!(tail_scan(&mut Cursor::new(&fake), total, 4096).unwrap().is_none());
+    }
+
     #[test]
     fn intact_file_checks_clean() {
         for n in [0, 1, 4095, 4096, 100_000, 3_000_000] {
@@ -562,6 +653,36 @@ mod tests {
         assert_eq!(out, d);
     }
 
+    /// Denetim raporu: bozuk eşlik parçaları sayılır; bir grupta kayıp = sağlam eşlik onarılabilir,
+    /// bir fazlası onarılamaz.
+    #[test]
+    fn check_counts_parity_and_group_limits() {
+        let d = data(3_000_000);
+        let mut sc = make(&d, 5);
+        let info = read_sidecar(&mut Cursor::new(&sc)).unwrap();
+        let (s, g, m) = (info.lay.s, info.lay.g, info.lay.m);
+        assert_eq!((g, m), (4, 10));
+        // Son gruptaki son eşlik parçası bozuk.
+        let last = info.parity_off as usize + (g * m - 1) * s;
+        sc[last + 7] ^= 1;
+        let rep = check(Cursor::new(&d), Cursor::new(&sc)).unwrap();
+        assert!(rep.intact && rep.bad_data == 0 && rep.bad_parity == 1 && rep.unrepairable_groups == 0, "{rep:?}");
+        // Grup 0'da tam m veri parçası kayıp: m sağlam eşlikle onarılır.
+        let mut bad = d.clone();
+        for t in info.lay.members(0).take(m) {
+            bad[t * s] ^= 1;
+        }
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc)).unwrap();
+        assert!(rep.bad_data == m && rep.bad_parity == 1 && rep.unrepairable_groups == 0, "{rep:?}");
+        let mut out = Vec::new();
+        assert_eq!(repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap(), m);
+        assert!(out == d);
+        // Grup 0'ın bir eşliği de bozulursa (m kayıp > m − 1 sağlam eşlik) onarılamaz.
+        sc[info.parity_off as usize + 3] ^= 1;
+        let rep = check(Cursor::new(&bad), Cursor::new(&sc)).unwrap();
+        assert!(rep.bad_parity == 2 && rep.unrepairable_groups == 1, "{rep:?}");
+    }
+
     #[test]
     fn repairs_truncated_file_and_damaged_sidecar_header() {
         let d = data(500_000);
@@ -569,9 +690,21 @@ mod tests {
         let short = &d[..d.len() - 3000];
         // Baştaki başlık kopyası bozulur → sondaki kullanılır.
         sc[30] ^= 1;
+        let rep = check(Cursor::new(short), Cursor::new(&sc)).unwrap();
+        let lay = Layout::new(d.len() as u64, 10).unwrap();
+        assert!(rep.size_mismatch && !rep.intact && rep.shards == lay.shards() && rep.bad_data >= 1, "{rep:?}");
+        let rep = check(Cursor::new(&d), Cursor::new(&sc)).unwrap();
+        assert!(!rep.size_mismatch && rep.intact && rep.shards == lay.shards(), "{rep:?}");
         let mut out = Vec::new();
         repair(Cursor::new(short), Cursor::new(&sc), &mut out).unwrap();
         assert_eq!(out, d);
+        // Denetlenmemiş başlık alanları (uzunluk 2⁶⁴ − 1, parça 1 bayt) taşmaya yol açmaz: düzgün hata.
+        let mut evil = sc.clone();
+        evil[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
+        evil[13..17].copy_from_slice(&1u32.to_be_bytes());
+        let n = evil.len();
+        evil[n - 200..].fill(0);
+        assert!(check(Cursor::new(&d), Cursor::new(&evil)).is_err());
     }
 
     #[test]

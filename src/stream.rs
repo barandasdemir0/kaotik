@@ -1,5 +1,5 @@
 //! Büyük dosyalar / akışlar için parçalı kimlik doğrulamalı şifreleme (STREAM yapısı,
-//! Hoang–Reyhanitabar–Rogaway–Vizár). Bellek kullanımı sabittir (~64 KiB).
+//! Hoang–Reyhanitabar–Rogaway–Vizár). Bellek kullanımı sabittir (çekirdek başına ~2 MiB; bkz. `par`).
 //!
 //! Biçim: `"KSTR" || ver(1) || nonce_prefix(19) || { u32 len || chunk_ct }*`
 //! Her parça nonce'u = prefix(19) || sayaç(4, BE) || son_bayrağı(1). Son parça bayrağı sayesinde

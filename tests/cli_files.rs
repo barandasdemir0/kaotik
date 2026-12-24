@@ -153,6 +153,82 @@ fn migrate_keeps_folders() {
     }
 }
 
+/// Kütüphaneyle yazılmış imzalı bağlam (ör. alıcı listesi) aynı imzacıda korunur, yenisinde düşer.
+#[test]
+fn migrate_keeps_the_signed_context_of_the_same_signer() {
+    use sha2::{Digest, Sha256};
+    let d = Dir::new("migrate-ctx");
+    d.ok(&["sign-keygen", "-o", "s"]);
+    d.ok(&["sign-keygen", "-o", "t"]);
+    let sk = kaotik::signfile::SigningKey::from_bytes(&std::fs::read(d.path("s.sigkey")).unwrap(), None).unwrap();
+    let opts = kaotik::frame::FrameOptions { signer: Some(&sk), pad: true, ctx: b"alice,bob".to_vec(), ..Default::default() };
+    let mut f = Vec::new();
+    kaotik::encrypt_kaotik_with(&b"selam"[..], &mut f, PW, opts).unwrap();
+    std::fs::write(d.path("a"), &f).unwrap();
+    d.ok(&["migrate", "--to", "kaotik", "-i", "a", "-o", "b", "--sign-with", "s.sigkey"]);
+    d.ok(&["migrate", "--to", "kaotik", "-i", "a", "-o", "c", "--sign-with", "t.sigkey", "--new-signer"]);
+    // CLI'nın bağlam parolası (seçeneksiz).
+    let hash = format!("{:x}", Sha256::digest(PW));
+    let pw = format!("{PW}|CTX:{}A1!", &hash[..16]);
+    for (file, want) in [("b", &b"alice,bob"[..]), ("c", b"")] {
+        let mut out = Vec::new();
+        let r = std::fs::File::open(d.path(file)).unwrap();
+        let info = kaotik::decrypt_kaotik_seekable(r, &mut out, &pw).unwrap().unwrap();
+        assert_eq!((&out[..], &info.ctx[..]), (&b"selam"[..], want), "{file}");
+    }
+}
+
+/// `--protect` anahtarı gerçekten verilen parolayla kilitler; zayıf ya da eksik parola reddedilir.
+#[test]
+fn protected_keys_use_the_given_password() {
+    let d = Dir::new("protect");
+    let mut none = d.cmd(&["keygen", "-o", "a", "--protect"]);
+    let o = none.env_remove("KAOTIK_PASSWORD").output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Missing --password-file or KAOTIK_PASSWORD"));
+    let o = d.cmd(&["keygen", "-o", "a", "--protect"]).env("KAOTIK_PASSWORD", "password123password").output().unwrap();
+    assert!(!o.status.success() && !exists(d.path("a.key")) && !exists(d.path("a.pub")));
+    d.ok(&["keygen", "-o", "a", "--protect"]);
+    d.write("m", "selam");
+    d.ok(&["seal", "-i", "m", "-o", "c", "--to", "a.pub"]);
+    d.ok(&["open", "-i", "c", "-o", "x", "--key", "a.key"]);
+    assert_eq!(d.read("x"), "selam");
+    let o = d.cmd(&["open", "-i", "c", "-o", "y", "--key", "a.key"]).env("KAOTIK_PASSWORD", "Zq8!mW3#rT6@yP1$kL4n").output().unwrap();
+    assert!(!o.status.success() && !exists(d.path("y")));
+}
+
+/// Eksik parola iletisi doğru değişkeni ve seçeneği söyler.
+#[test]
+fn missing_deniable_passwords_are_named() {
+    let d = Dir::new("deniable-names");
+    d.write("a", "x");
+    let args = ["plausible-create", "--decoy-input", "a", "--hidden-input", "a", "-o", "o"];
+    d.fails(&args, "Missing KAOTIK_DECOY_PASSWORD or --decoy-password");
+    let o = d.cmd(&args).env("KAOTIK_DECOY_PASSWORD", PW).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("Missing KAOTIK_HIDDEN_PASSWORD or --hidden-password"), "{err}");
+}
+
+#[test]
+fn repair_fix_says_what_it_did_with_a_copy() {
+    let d = Dir::new("fix-copy");
+    let text = "0123456789".repeat(1000);
+    d.write("a", &text);
+    d.ok(&["repair-create", "-i", "a"]);
+    let fix = |out: &str| String::from_utf8(d.run(&["repair-fix", "-i", "a", "--with", "a.krep", "-o", out]).stderr).unwrap();
+    let e = fix("b");
+    assert!(e.contains("a was intact; copied to b"), "{e}");
+    d.write("a", &format!("{text}++"));
+    let e = fix("c");
+    assert!(e.contains("Removed 2 extra byte(s)"), "{e}");
+    // Hem hasar hem fazladan bayt: onarılan parça bildirilir.
+    d.write("a", &format!("X{}++", &text[1..]));
+    let e = fix("e");
+    assert!(e.contains("Repaired 1 shard(s)"), "{e}");
+    for f in ["b", "c", "e"] {
+        assert!(d.read(f) == text, "{f}");
+    }
+}
+
 #[test]
 fn repair_fix_reports_removed_trailing_bytes() {
     let d = Dir::new("trailing");
@@ -192,27 +268,13 @@ fn dangling_symlinks_are_not_replaced() {
     for name in ["out", "k.key", "s.sigpub"] {
         std::os::unix::fs::symlink("yok", d.path(name)).unwrap();
     }
-    d.fails(&["decrypt", "-i", "a.enc", "-o", "out"], "already exists");
+    d.fails(&["decrypt", "-i", "a.enc", "-o", "out"], "broken symbolic link");
     d.fails(&["keygen", "-o", "k"], "already exists");
     d.fails(&["sign-keygen", "-o", "s"], "already exists");
     for name in ["out", "k.key", "s.sigpub"] {
         assert!(std::fs::symlink_metadata(d.path(name)).unwrap().is_symlink());
     }
     assert!(!exists(d.path("k.pub")) && !exists(d.path("s.sigkey")));
-}
-
-#[test]
-fn migrate_reports_a_dropped_signature() {
-    let d = Dir::new("migrate-signed");
-    let sk = kaotik::signfile::SigningKey::generate().unwrap();
-    let opts = kaotik::frame::FrameOptions { signer: Some(&sk), ..Default::default() };
-    let mut ct = Vec::new();
-    kaotik::encrypt_kaotik_with(&b"imzali"[..], &mut ct, PW, opts).unwrap();
-    std::fs::write(d.path("a"), ct).unwrap();
-    let err = String::from_utf8(d.run(&["migrate", "-i", "a", "-o", "b"]).stderr).unwrap();
-    assert!(err.contains(&sk.verifying_key().fingerprint()) && err.contains("not carried over"), "{err}");
-    d.ok(&["decrypt", "--mode", "aes", "-i", "b", "-o", "c"]);
-    assert_eq!(d.read("c"), "imzali");
 }
 
 /// Yalnızca kaotik modda anlamlı seçenekler başka modda reddedilir; mod adı harf boyuna duyarsızdır.
@@ -261,11 +323,15 @@ fn the_expected_signer_is_enforced() {
 #[test]
 fn keygen_storage_options_are_exclusive() {
     let d = Dir::new("stores");
-    let stores: [&[&str]; 4] = [&["--tpm"], &["--yubikey", "1"], &["--split", "2/3"], &["--protect"]];
+    let stores: [&[&str]; 4] = [&["--tpm"], &["--yubikey", "1"], &["--split", "2/3"], &["--keyring", "x"]];
     for (i, a) in stores.iter().enumerate() {
         for b in &stores[i + 1..] {
             d.fails(&[&["keygen", "-o", "k"][..], a, b].concat(), "cannot be combined");
         }
+    }
+    // --protect yalnızca --tpm (PIN) ve --keyring (parolalı yedek) ile anlamlıdır.
+    for a in &stores[1..3] {
+        d.fails(&[&["keygen", "-o", "k", "--protect"][..], a].concat(), "cannot be combined");
     }
     assert_eq!(std::fs::read_dir(d.path(".")).unwrap().count(), 0);
     d.write("k.share2", "");
@@ -585,7 +651,7 @@ fn printed_paper_backups_restore() {
     restore(&split[..third], "split");
 }
 
-/// `repair-check` onarılabilir hasarda başarı, onarılamayanda hata döndürür.
+/// `repair-check` yalnızca sağlam dosyada başarı döndürür; çıktısı hasarın onarılabilirliğini söyler.
 #[test]
 fn repair_check_tells_if_the_damage_can_be_fixed() {
     let d = Dir::new("damage");
@@ -600,7 +666,7 @@ fn repair_check_tells_if_the_damage_can_be_fixed() {
     assert!(ok && out.contains("is intact"), "{out}");
     d.write("a", &data.replacen('5', "!", 1));
     let (ok, out) = check();
-    assert!(ok && out.contains("DAMAGED") && out.contains("Repairable"), "{out}");
+    assert!(!ok && out.contains("DAMAGED") && out.contains("Repairable"), "{out}");
     d.ok(&["repair-fix", "-i", "a"]);
     assert!(d.read("a") == data);
     d.write("a", &data.replace('5', "!"));

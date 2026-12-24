@@ -5,7 +5,7 @@
 Kaotik, Rust ile yazılmış bir dosya şifreleme kütüphanesi ve komut satırı aracıdır. Temel ilkesi
 **hibritliktir**: her işlem birbirinden bağımsız matematik problemlerine aynı anda dayanır, böylece
 bir problemin çözülmesi (ör. kuantum bilgisayarla eliptik eğrinin kırılması) tek başına hiçbir şey
-açmaz. Standart ve kamuya açık algoritmalar (NIST FIPS 203/204/205/207, RFC 9106, RFC 9380)
+açmaz. Standart ve kamuya açık algoritmalar (NIST FIPS 203/204/205, planlanan FIPS 207, RFC 9106, RFC 9380)
 kullanılır; kaotik katman yalnızca ek derinliktir ve güvenlik iddiası ona dayanmaz.
 
 ## 1. Tasarım hedefleri
@@ -46,11 +46,13 @@ dosya anahtarı DEK (256 bit rastgele)
 düz metin ─► çerçeveler (imza, dolgu) ─► XChaCha20-Poly1305 akışı (DEK)
 ```
 
-- **v5** (alıcıların kartı v3 ise): dosya anahtarı üç ailenin ortak sırrına birlikte bağlanır:
+- **v5 / v7** (alıcıların kartı HQC'li, v3/v4 ise): dosya anahtarı üç ailenin ortak sırrına birlikte bağlanır:
   eliptik eğri (X25519), modül kafesleri (ML-KEM-1024, FIPS 203) ve yarı-döngüsel hata düzelten
-  kodlar (HQC-256, FIPS 207). Hibrit kısmı kıran saldırgan, HQC'yi de kırmadan dosya anahtarını
+  kodlar (HQC-256; NIST seçimi, FIPS 207 olarak planlanıyor). Hibrit kısmı kıran saldırgan, HQC'yi de kırmadan dosya anahtarını
   öğrenemez; tersi de geçerlidir.
-- **v4** (eski v2 kartlar): X25519 + ML-KEM-1024, X-Wing tarzı birleştirici.
+- **v4 / v6** (eski v1/v2 kartlar): X25519 + ML-KEM-1024, X-Wing tarzı birleştirici.
+- **v6 / v7** (bir alıcının kartı v4 ise): başlığın sonuna dosya anahtarının özeti eklenir; her alıcı
+  aynı dosya anahtarını (aynı içeriği) aldığını doğrular, eşikli dosyada sahte pay kabul edilmez.
 - Geçici X25519 anahtarı **Elligator 2** ile, ML-KEM şifreli metni **Kemeleon** kodlamasıyla
   rastgele görünen baytlara çevrilir; HQC şifreli metninin dolgu bitleri de rastgele doldurulur.
   Böylece dosya ilk bayttan son bayta rastgele veriden ayırt edilemez.
@@ -71,7 +73,9 @@ her 1 MiB parça:  kaotik ─► XChaCha20-Poly1305 ─► AES-256-GCM
   ortak bir yapısal zayıflık paylaşmazlar.
 - Parola tahmini her yoldan Argon2id'den geçer; hiçbir katman parolayla doğrudan anahtarlanmaz.
 - Her parçanın kaotik tuzu ve iki AEAD'in ek verisi (AAD) parça numarasını ve son-parça bayrağını
-  içerir: kesme, ekleme ve sıra değiştirme reddedilir. Nonce'lar parça numarasından türetilir;
+  içerir: kesme, parça ekleme ve sıra değiştirme reddedilir. (İki yarılı inkâr
+  edilebilir dosyalar aynı yolla açıldığından, dosyanın önüne ya da arkasına **tam kendi boyu kadar**
+  bayt eklenirse özgün içerik yine açılır; içerik değiştirilemez.) Nonce'lar parça numarasından türetilir;
   anahtarlar dosya başına yeni olduğundan tekrar imkânsızdır.
 - Parçalar bağımsızdır: tüm çekirdeklerde işlenir, bellek sabittir, boyut sınırı yoktur.
 - Dosya `tuz || kayıtlar` biçimindedir; etiket ve uzunluk alanı yoktur.
@@ -123,7 +127,7 @@ Argon2id maliyeti biçimin parçasıdır ve etiketsiz dosyada yazmaz. Yeni şifr
 
 ## 5. Biçim ve bütünlük
 
-- Yeni dosyalar (parolalı v12, anahtarlı v4/v5) etiketsizdir; sürüm yalnızca HKDF etiketlerine ve
+- Yeni dosyalar (parolalı v12, anahtarlı v4–v7) etiketsizdir; sürüm yalnızca HKDF etiketlerine ve
   AAD'ye bağlıdır. Yanlış anahtar ya da bozuk veri AEAD doğrulamasında reddedilir.
 - Düz metin çerçevelidir (`META? DATA* SIG? PAD? END`); sıra kuralı Kani ile kanıtlanmıştır.
   Dolgu PADMÉ (~%12) ya da sabit boyut sınıflarıyla boyutu yuvarlar.

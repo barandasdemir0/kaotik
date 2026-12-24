@@ -132,7 +132,12 @@ fn guard_pages_are_skipped() {
 }
 
 fn nothing_is_left_in_the_whole_process() {
-    let files = [secret("password", PASSWORD.as_bytes()), secret("plaintext", MARK)];
+    // Güç ölçümü parolayı karakter (4 bayt) dizileri olarak işler: o biçimi de aranır. Yalnızca ilk 16
+    // karakter: sonrası ("stan") bellekteki sözlükte de geçer.
+    let mut wide = Zeroizing::new(Vec::with_capacity(64));
+    wide.extend(PASSWORD.chars().take(16).flat_map(|c| u32::from(c).to_ne_bytes()));
+    let files = [secret("password", PASSWORD.as_bytes()), secret("password chars", &wide), secret("plaintext", MARK)];
+    drop(wide);
     // Tek parça ve çok parça: parçalar başka iş parçacıklarında işlenir.
     for n in [64usize, 3_000_000] {
         hunt("aes", &files, || {

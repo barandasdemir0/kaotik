@@ -1,4 +1,4 @@
-//! CLI ek katmanları (chaff, stego, dead-man, polymorphic, entropy-poison, quantum-canary).
+//! CLI ek katmanları (chaff: CHFF1/2/3, stego, dead-man, polymorphic, entropy-poison, quantum-canary).
 //!
 //! **Güvenlik notu (v2 biçimleri):** v1 biçimleri dosyaya parolanın *hızlı* SHA-256 özetinden
 //! türetilmiş etiket/anahtar yazıyordu. Bu, dosyayı ele geçirenin parola tahminlerini Argon2id
@@ -9,7 +9,7 @@ use hmac::{Hmac, Mac};
 use kaotik::{crypto, decrypt_kaotik};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 
 const CHAFF_MAGIC: &[u8; 5] = b"CHFF1";
 const CHAFF_MAGIC_V2: &[u8; 5] = b"CHFF2";
+/// v3: yük AES-256-GCM ile şifrelidir; sahte paketler gerçeklerle aynı sıra numarası ve uzunluktadır.
+/// v1/v2'de yük düz metindi ve sahte paketler sıra numarasından ayırt ediliyordu (yalnızca okunur).
+const CHAFF_MAGIC_V3: &[u8; 5] = b"CHFF3";
 const DEADMAN_MAGIC: &[u8; 4] = b"DMS1";
 const DEADMAN_MAGIC_V2: &[u8; 4] = b"DMS2";
 const PLAUSIBLE_MAGIC: &[u8; 4] = b"PDN1";
@@ -68,7 +71,8 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// Anahtarlı karıştırma (Fisher–Yates).
 fn shuffle<T>(items: &mut [T], mut seed: u64) {
     for i in (1..items.len()).rev() {
-        let j = (splitmix64(&mut seed) as usize) % (i + 1);
+        // Mod u64'te alınır: 32 ve 64 bit sistemler aynı sırayı üretir (64 bitte sonuç değişmez).
+        let j = (splitmix64(&mut seed) % (i as u64 + 1)) as usize;
         items.swap(i, j);
     }
 }
@@ -117,35 +121,78 @@ pub fn derive_context_password(
 
 /// Durum dosyası: `--mutating` ile üretilen şifreli çıktıların SHA-256 özetleri, eskiden yeniye.
 /// Her dosyanın tohumu bir önceki çıktının özetidir (gizli değildir; ek güvenlik sağlamaz).
-fn mutation_history(base_dir: &Path) -> Vec<[u8; 32]> {
-    let data = fs::read(base_dir.join(MUTATION_STATE_FILE)).unwrap_or_default();
-    let (hashes, rest) = data.as_chunks::<32>();
-    if rest.is_empty() { hashes.to_vec() } else { Vec::new() }
+/// Okunamayan geçmiş hatadır: boş sayılsaydı yeni dosyanın tohumu sonradan bulunamazdı.
+fn mutation_history(base_dir: &Path) -> std::io::Result<Vec<[u8; 32]>> {
+    let mut data = Vec::new();
+    match open_state(fs::OpenOptions::new().read(true), base_dir) {
+        Ok(mut f) => f.read_to_end(&mut data)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    // Sondaki yarım kayıt (disk doldu, süreç öldü) sayılmaz.
+    Ok(data.as_chunks::<32>().0.to_vec())
+}
+
+/// Durum dosyasını açar. Çalışma dizinine bırakılmış sembolik bağ izlenmez, FIFO beklenmez; yalnızca
+/// normal dosya kabul edilir (bağın gösterdiği dosya ezilemez, `/dev/zero` belleği tüketemez).
+fn open_state(o: &mut fs::OpenOptions, base_dir: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = o
+        .open(base_dir.join(MUTATION_STATE_FILE))
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{MUTATION_STATE_FILE}: {e}")))?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!("{MUTATION_STATE_FILE} is not a regular file")));
+    }
+    Ok(f)
+}
+
+/// Tohumsuz ilk dosyanın "önceki kaydı".
+const NO_SEED: [u8; 32] = [0; 32];
+
+fn last_seed(history: &[[u8; 32]]) -> Option<[u8; 32]> {
+    history.last().copied().filter(|h| *h != NO_SEED)
 }
 
 /// Sıradaki şifrelemenin tohumu.
-pub fn read_mutation_seed(base_dir: &Path) -> Option<[u8; 32]> {
-    mutation_history(base_dir).pop()
+pub fn read_mutation_seed(base_dir: &Path) -> std::io::Result<Option<[u8; 32]>> {
+    Ok(last_seed(&mutation_history(base_dir)?))
 }
 
-/// Özeti verilen şifreli dosyanın üretildiği tohum: geçmişte ondan önce gelen kayıt. Dosya
-/// geçmişte yoksa (ör. elle geri yüklenmiş eski durum dosyası) son kayıt.
-pub fn mutation_seed_for(base_dir: &Path, file_hash: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut history = mutation_history(base_dir);
-    if let Some(i) = history.iter().rposition(|h| h == file_hash) {
-        history.truncate(i);
+/// Özeti verilen şifreli dosyanın üretildiği tohum: geçmişte ondan (ilk geçişinden) önce gelen
+/// kayıt. Dosya geçmişte yoksa (ör. elle geri yüklenmiş eski durum dosyası) son kayıt.
+pub fn mutation_seed_for(base_dir: &Path, file_hash: &[u8; 32]) -> std::io::Result<Option<[u8; 32]>> {
+    let history = mutation_history(base_dir)?;
+    let end = history.iter().position(|h| h == file_hash).unwrap_or(history.len());
+    Ok(last_seed(&history[..end]))
+}
+
+/// `seed` ile üretilmiş şifreli çıktının özetini geçmişin sonuna ekler; var olan kayıtlara dokunmaz.
+/// Araya eşzamanlı başka bir şifreleme girmişse önce kullanılan tohum yinelenir: her kaydın
+/// öncülü hep kendi tohumudur.
+pub fn record_mutation(base_dir: &Path, file_hash: &[u8; 32], seed: Option<&[u8; 32]>) -> std::io::Result<()> {
+    let mut f = open_state(fs::OpenOptions::new().read(true).write(true).create(true).truncate(false), base_dir)?;
+    f.lock()?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    let history = data.as_chunks::<32>().0;
+    let seed = seed.unwrap_or(&NO_SEED);
+    let mut add = Vec::new();
+    if history.last().unwrap_or(&NO_SEED) != seed {
+        add.extend_from_slice(seed);
     }
-    history.pop()
-}
-
-pub fn record_mutation(base_dir: &Path, file_hash: &[u8; 32]) -> std::io::Result<()> {
-    let mut history = mutation_history(base_dir);
-    history.push(*file_hash);
-    fs::write(base_dir.join(MUTATION_STATE_FILE), history.concat())
+    add.extend_from_slice(file_hash);
+    // Yarım kalmış son kaydın üstüne yazılır: sonrakilerin hizası kaymaz.
+    f.seek(SeekFrom::Start(history.len() as u64 * 32))?;
+    f.write_all(&add)?;
+    f.sync_all()
 }
 
 /// Şifreli çıktının geçmişte tutulan özeti.
-pub fn file_hash<R: std::io::Read>(mut r: R) -> std::io::Result<[u8; 32]> {
+pub fn file_hash<R: Read>(mut r: R) -> std::io::Result<[u8; 32]> {
     let mut h = Sha256::new();
     std::io::copy(&mut r, &mut h)?;
     Ok(h.finalize().into())
@@ -166,30 +213,38 @@ pub fn generate_honey_decoy(ciphertext: &[u8], password: &str, mode: &str) -> Re
     Ok(body.into_bytes())
 }
 
+/// `"CHFF3" || tuz(16) || nonce(12) || gerçek_sayı u32 LE || toplam u32 LE || paketler`;
+/// paket = `sıra u32 LE || uzunluk u32 LE || etiket(16) || veri`. Gerçek paketler
+/// `AES-256-GCM(yük, AAD = başlık)` şifreli metninin 512 baytlık parçaları, etiket
+/// `HMAC-SHA256(k, sıra || veri)[..16]`; sahte paketler rastgele bir gerçek paketin sırasını ve
+/// uzunluğunu taşır, içerik ve etiket rastgeledir. Parolasız gözlemci paketleri ayıramaz.
 pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<Vec<u8>, String> {
-    let salt = random::<16>()?;
-    let key = wrap_key(password, &salt, b"chaff")?;
+    let (salt, nonce) = (random::<16>()?, random::<12>()?);
+    let key = wrap_key(password, &salt, b"chaff3")?;
     let chunk = 512usize;
-    let real_count = u32::try_from(payload.len().div_ceil(chunk)).map_err(|_| "Payload too large".to_string())?;
+    let real_count =
+        u32::try_from((payload.len() + crypto::TAG_LEN).div_ceil(chunk)).map_err(|_| "Payload too large".to_string())?;
+    let total = real_count.checked_add(fake_packets).ok_or("Too many packets")?;
+    let header = [&CHAFF_MAGIC_V3[..], &salt, &nonce, &real_count.to_le_bytes(), &total.to_le_bytes()].concat();
+    let ct = crypto::aes_gcm_encrypt_aad(&*chaff3_enc_key(&key)?, &nonce, payload, &header).map_err(|e| e.to_string())?;
 
     let mut packets: Vec<(u32, Vec<u8>, [u8; 16])> = Vec::new();
-    for (idx, c) in (0u32..).zip(payload.chunks(chunk)) {
+    for (idx, c) in (0u32..).zip(ct.chunks(chunk)) {
         let tag = hmac256(&key, &[&idx.to_le_bytes(), c]);
         packets.push((idx, c.to_vec(), tag[..16].try_into().expect("16")));
     }
-    for i in 0..fake_packets {
-        let idx = real_count.checked_add(i).ok_or("Too many packets")?;
-        let mut data = vec![0u8; 32 + (u64::from_le_bytes(random()?) as usize % chunk)];
+    for _ in 0..fake_packets {
+        let idx = (u64::from_le_bytes(random()?) % u64::from(real_count)) as u32;
+        let mut data = vec![0u8; packets[idx as usize].1.len()];
         crypto::random_bytes(&mut data).map_err(|e| e.to_string())?;
         packets.push((idx, data, random()?));
     }
-    shuffle(&mut packets, seed_from_key(&hmac256(&key, &[b"shuffle"])));
+    // Karıştırma rastgele (parolaya bağlı değil): sıra hiçbir şey taşımaz.
+    for i in (1..packets.len()).rev() {
+        packets.swap(i, (u64::from_le_bytes(random()?) % (i as u64 + 1)) as usize);
+    }
 
-    let mut out = Vec::new();
-    out.extend_from_slice(CHAFF_MAGIC_V2);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&real_count.to_le_bytes());
-    out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+    let mut out = header;
     for (idx, data, tag) in packets {
         out.extend_from_slice(&idx.to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -199,22 +254,35 @@ pub fn chaff_pack(payload: &[u8], password: &str, fake_packets: u32) -> Result<V
     Ok(out)
 }
 
+fn chaff3_enc_key(key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let okm = Zeroizing::new(crypto::hkdf_expand(key, b"chaff3 enc", 32, None).map_err(|e| e.to_string())?);
+    Ok(Zeroizing::new(okm[..].try_into().expect("32")))
+}
+
 pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let mut r = blob;
-    let (Some(magic), Some(salt), Some(real_count), Some(total)) =
-        (take::<5>(&mut r), take::<16>(&mut r), take(&mut r).map(u32::from_le_bytes), take(&mut r).map(u32::from_le_bytes))
+    let (Some(magic), Some(salt)) = (take::<5>(&mut r), take::<16>(&mut r)) else {
+        return Err("Invalid chaff blob".into());
+    };
+    let label = match &magic {
+        CHAFF_MAGIC_V3 => Some(&b"chaff3"[..]),
+        CHAFF_MAGIC_V2 => Some(&b"chaff"[..]),
+        CHAFF_MAGIC => None,
+        _ => return Err("Invalid chaff magic".into()),
+    };
+    let v3 = &magic == CHAFF_MAGIC_V3;
+    let nonce = if v3 { take::<12>(&mut r) } else { Some([0; 12]) };
+    let (Some(nonce), Some(real_count), Some(total)) =
+        (nonce, take(&mut r).map(u32::from_le_bytes), take(&mut r).map(u32::from_le_bytes))
     else {
         return Err("Invalid chaff blob".into());
     };
-    let v2 = &magic == CHAFF_MAGIC_V2;
-    if !v2 && &magic != CHAFF_MAGIC {
-        return Err("Invalid chaff magic".into());
-    }
+    let header = &blob[..blob.len() - r.len()];
     // Zararlı başlıkla devasa bellek ayırmayı engelle: her paket en az 24 bayt.
     if real_count > total || (total as usize).saturating_mul(24) > r.len() {
         return Err("Malformed chaff header".into());
     }
-    let key = if v2 { Some(wrap_key(password, &salt, b"chaff")?) } else { None };
+    let key = label.map(|l| wrap_key(password, &salt, l)).transpose()?;
 
     let mut real: Vec<Option<&[u8]>> = vec![None; real_count as usize];
     for _ in 0..total {
@@ -234,7 +302,12 @@ pub fn chaff_unpack(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
         }
     }
     let real: Option<Vec<&[u8]>> = real.into_iter().collect();
-    Ok(real.ok_or("Unable to recover all real packets")?.concat())
+    let body = real.ok_or("Unable to recover all real packets")?.concat();
+    match &key {
+        Some(k) if v3 => crypto::aes_gcm_decrypt_aad(&*chaff3_enc_key(k)?, &nonce, &body, header)
+            .map_err(|_| "Unable to decrypt chaff payload".to_string()),
+        _ => Ok(body),
+    }
 }
 
 /// Dead-man switch zarfı.
@@ -565,13 +638,13 @@ mod tests {
         assert!(polymorphic_unwrap(&p, BAD).is_err());
 
         let c = chaff_pack(&data, PW, 16).unwrap();
-        assert_eq!(&c[..5], CHAFF_MAGIC_V2);
+        assert_eq!(&c[..5], CHAFF_MAGIC_V3);
         assert_eq!(chaff_unpack(&c, PW).unwrap(), data);
         assert!(chaff_unpack(&c, BAD).is_err());
         // Gerçek paket sayısını küçültmek yükün sonunu sessizce kesemez.
-        assert_eq!(c[21..25], 6u32.to_le_bytes());
+        assert_eq!(c[33..37], 6u32.to_le_bytes());
         let mut cut = c.clone();
-        cut[21] = 5;
+        cut[33] = 5;
         assert_eq!(chaff_unpack(&cut, PW).unwrap_err(), "Chaff header was modified");
 
         let carrier = vec![0x55u8; 40_000];
@@ -672,8 +745,61 @@ mod tests {
         }
         // Gerçek sayısı toplamdan büyük olamaz.
         let mut c = chaff_pack(b"tek", PW, 0).unwrap();
-        c[21] = 2;
+        c[33] = 2;
         assert_eq!(chaff_unpack(&c, PW).unwrap_err(), "Malformed chaff header");
+    }
+
+    /// CHFF2 dosyası (sürüm 3 öncesi, yük şifresiz) yalnızca kendi parolasıyla açılır.
+    #[test]
+    fn chaff_v2_file_still_opens() {
+        let old = include_bytes!("../tests/fixtures/msg.chff2");
+        assert_eq!(chaff_unpack(old, "kX9#vL2qT!m8Rz4$wP7n").unwrap(), include_bytes!("../tests/fixtures/msg.bin"));
+        assert!(chaff_unpack(old, BAD).is_err());
+    }
+
+    /// Yükün anahtarı parola anahtarından türer (beklenen değer Python `hmac` ile hesaplandı).
+    #[test]
+    fn chaff_payload_key_known_answer() {
+        let hex: String = chaff3_enc_key(&[7; 32]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "e85edca9587327b099fdff4247fa4772d34654516365d878a4d820e412cf93f8");
+    }
+
+    /// Karıştırma her sırayı üretebilmeli (paket yerinde de kalabilir): iki gerçek paket iki sırada da görülür.
+    #[test]
+    fn chaff_packets_are_shuffled_uniformly() {
+        let mut seen = [false; 2];
+        for _ in 0..40 {
+            let c = chaff_pack(&[1; 600], PW, 0).unwrap();
+            seen[usize::from(c[41])] = true;
+            if seen == [true; 2] {
+                return;
+            }
+        }
+        panic!("only one order in 40 runs: {seen:?}");
+    }
+
+    /// Eşzamanlı iki şifreleme aynı tohumu kullandıysa her dosya kendi tohumunu bulur; okunamayan
+    /// geçmiş "tohum yok" sayılmaz.
+    #[test]
+    fn mutation_history_keeps_every_seed() {
+        let dir = std::env::temp_dir().join(format!("kaotik-mutstate-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert_eq!(read_mutation_seed(&dir).unwrap(), None);
+        record_mutation(&dir, &a, None).unwrap();
+        assert_eq!(fs::read(dir.join(MUTATION_STATE_FILE)).unwrap(), a);
+        record_mutation(&dir, &b, Some(&a)).unwrap();
+        assert_eq!(fs::read(dir.join(MUTATION_STATE_FILE)).unwrap(), [a, b].concat());
+        record_mutation(&dir, &c, Some(&a)).unwrap();
+        for (file, seed) in [(a, None), (b, Some(a)), (c, Some(a))] {
+            assert_eq!(mutation_seed_for(&dir, &file).unwrap(), seed);
+        }
+        assert_eq!(read_mutation_seed(&dir).unwrap(), Some(c));
+        fs::remove_file(dir.join(MUTATION_STATE_FILE)).unwrap();
+        fs::create_dir(dir.join(MUTATION_STATE_FILE)).unwrap();
+        assert!(read_mutation_seed(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Acil durum anahtarı bayrağı kapalıysa saklı özet doğru olsa bile açılmaz.

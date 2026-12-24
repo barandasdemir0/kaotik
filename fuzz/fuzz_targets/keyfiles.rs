@@ -1,4 +1,4 @@
-//! Anahtar dosyaları, Shamir payları, çok alıcılı `seal` ve kaotik v10 yapısı: rastgele baytlarda
+//! Anahtar dosyaları, Shamir payları, çok alıcılı `seal` (v1 ve v3 anahtarla), eşik parçaları ve kaotik v10 yapısı: rastgele baytlarda
 //! panik yok, sahte dosya kabul yok.
 #![no_main]
 use kaotik::hybrid::HybridKemSecretKey;
@@ -10,11 +10,19 @@ fn key() -> &'static HybridKemSecretKey {
     K.get_or_init(|| kaotik::keyfile::generate().unwrap())
 }
 
+/// v3 gizli anahtar (HQC'li, yalnızca bağlı v6/v7 dosyaları açar).
+fn key_v3() -> &'static HybridKemSecretKey {
+    static K: OnceLock<HybridKemSecretKey> = OnceLock::new();
+    K.get_or_init(|| HybridKemSecretKey::from_master_seed(&[3; 32]).with_commitment())
+}
+
 fuzz_target!(|data: &[u8]| {
     let _ = kaotik::keyfile::public_from_bytes(data);
     let _ = kaotik::keyfile::secret_from_bytes(data, None);
     // Kimlik doğrulaması olmayan veri asla açılmamalı (v1 ve çok alıcılı v2 yolları).
     assert!(kaotik::keyfile::open(key(), data, std::io::sink()).is_err());
+    assert!(kaotik::keyfile::open(key_v3(), data, std::io::sink()).is_err());
+    let _ = kaotik::keyfile::open_with(&[key(), key_v3()], &[data], std::io::empty(), std::io::sink());
 
     // Paylar: veriyi 3 parçaya bölüp birleştirmeyi dene.
     let n = data.len() / 3 + 1;
