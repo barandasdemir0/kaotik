@@ -122,7 +122,8 @@ impl Layout {
         let kmax = (255 * 100 / (100 + percent as usize)).min(MAX_GROUP);
         let g = n.div_ceil(kmax);
         let k = n.div_ceil(g);
-        let m = (k * percent as usize).div_ceil(100).max(1);
+        // En az iki eşlik: tek eşlikte iki parçanın sınırına denk gelen küçük bir bozulma onarılamazdı.
+        let m = (k * percent as usize).div_ceil(100).max(k.min(2));
         Ok(Self { len, s, k, m, g })
     }
 
@@ -747,6 +748,23 @@ mod tests {
                 let mut out = Vec::new();
                 repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap();
                 assert_eq!(out, d, "lost {a},{b}");
+            }
+        }
+    }
+
+    /// Küçük dosya, düşük yüzde: parça sınırına denk gelen bitişik bozulma da onarılır.
+    #[test]
+    fn a_small_burst_across_a_shard_boundary_is_repaired() {
+        for (n, shards) in [(4096, 1), (4097, 2), (4096 * 5, 5), (4096 * 90, 90)] {
+            let d = data(n);
+            let sc = make(&d, 1);
+            assert_eq!(Layout::new(n as u64, 1).unwrap().shards(), shards);
+            for b in 1..shards {
+                let mut bad = d.clone();
+                bad[(b * 4096 - 1)..(b * 4096 + 1).min(n)].iter_mut().for_each(|x| *x ^= 1);
+                let mut out = Vec::new();
+                assert_eq!(repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap(), 2, "{n} {b}");
+                assert_eq!(out, d);
             }
         }
     }

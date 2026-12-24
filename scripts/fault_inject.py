@@ -39,6 +39,7 @@ FAULTS = {
     "copy_file_range": ["EIO", "ENOSYS"],
     "getrandom": ["EIO", "EINTR"],
 }
+FUTURE = "4102444800"  # 2100
 DATA = hashlib.shake_256(b"m").digest(150_000)
 
 
@@ -71,6 +72,14 @@ def template(d):
     b[70_000:70_100] = bytes(100)
     (d / "bad").write_bytes(b)
     ok(d, "split", "--key", "a.key", "-o", "p", "--split", "2/3")
+    ok(d, "timelock-lock", "-i", "m", "-o", "m.ktl", "--duration", "1s")
+    ok(d, "chaff-pack", "-i", "m", "-o", "m.chaff")
+    (d / "small").write_bytes(DATA[:4000])
+    ok(d, "stego-embed", "--carrier", "m", "-i", "small", "-o", "m.stego")
+    ok(d, "seal-switch", "-i", "m", "-o", "m.dms", "--not-after-unix", FUTURE)
+    ok(d, "seal", "-i", "m", "-o", "m.t", "--to", "a.pub", "--to", "b.pub", "--threshold", "2")
+    ok(d, "plausible-create", "--decoy-input", "m", "-o", "m.den", "--decoy-password", PW)
+    (d / "words").write_bytes(ok(d, "paper-backup", "--key", "a.key").stdout)
 
 
 def opens(name, key="a.key", want=DATA):
@@ -93,8 +102,34 @@ def decrypts(name, mode, *opts):
     return f
 
 
-def is_data(name):
-    return lambda d: (d / name).read_bytes() == DATA
+def is_data(name, want=DATA):
+    return lambda d: (d / name).read_bytes() == want
+
+
+def undone(name, *cmd, want=DATA):
+    """Ters komut (`-i name -o chk`) özgün veriyi verir."""
+
+    def f(d):
+        r = kaotik(d, *cmd, "-i", name, "-o", "chk")
+        good = r.returncode == 0 and (d / "chk").read_bytes() == want
+        for x in ("chk", name + ".progress"):
+            (d / x).unlink(missing_ok=True)
+        return good
+
+    return f
+
+
+def certified(d):
+    r = kaotik(d, "seal", "-i", "small", "-o", "chk", "--to", "a.pub", "--trust", "s.sigpub")
+    (d / "chk").unlink(missing_ok=True)
+    return r.returncode == 0
+
+
+def part_opens(d):
+    r = kaotik(d, "open", "-i", "m.t", "-o", "chk", "--key", "b.key", "--part", "a.part")
+    good = r.returncode == 0 and (d / "chk").read_bytes() == DATA
+    (d / "chk").unlink(missing_ok=True)
+    return good
 
 
 def pair(name, card=True):
@@ -147,6 +182,23 @@ S = {
               {f"q.share{i}": None for i in (1, 2, 3)}),
     "combine": (["combine", "--share", "p.share1", "--share", "p.share3", "-o", "k.key"], {"k.key": pair("k")}),
     "deniable": (["plausible-create", "--decoy-input", "m", "-o", "den", "--decoy-password", PW], {"den": decrypts("den", "kaotik")}),
+    "deniable-open": (["plausible-open", "-i", "m.den", "-o", "old"], {"old": is_data("old")}),
+    "timelock-lock": (["timelock-lock", "-i", "m", "-o", "old", "--duration", "1s"], {"old": undone("old", "timelock-open")}),
+    "timelock-open": (["timelock-open", "-i", "m.ktl", "-o", "old"], {"old": is_data("old")}),
+    "chaff-pack": (["chaff-pack", "-i", "m", "-o", "old"], {"old": undone("old", "chaff-unpack")}),
+    "chaff-unpack": (["chaff-unpack", "-i", "m.chaff", "-o", "old"], {"old": is_data("old")}),
+    "stego-embed": (["stego-embed", "--carrier", "m", "-i", "small", "-o", "old"],
+                    {"old": undone("old", "stego-extract", want=DATA[:4000])}),
+    "stego-extract": (["stego-extract", "-i", "m.stego", "-o", "old"], {"old": is_data("old", DATA[:4000])}),
+    "seal-switch": (["seal-switch", "-i", "m", "-o", "old", "--not-after-unix", FUTURE, "--emergency-key", PW],
+                    {"old": undone("old", "unseal-switch")}),
+    "unseal-switch": (["unseal-switch", "-i", "m.dms", "-o", "old"], {"old": is_data("old")}),
+    "certify": (["certify", "--card", "a.pub", "--with", "s.sigkey", "--label", "a"],
+                {"a.pub.cert": certified}),
+    "card": (["card", "--key", "a.key", "-o", "new.pub"], {"new.pub": lambda d: (d / "new.pub").read_bytes() == (d / "a.pub").read_bytes()}),
+    "revoke": (["revoke", "--key", "a.key", "-o", "a.revoke"], {"a.revoke": None}),
+    "paper-restore": (["paper-restore", "-o", "k"], {"k.key": pair("k"), "k.pub": pair("k")}),
+    "share-open": (["share-open", "-i", "m.t", "-o", "a.part", "--key", "a.key"], {"a.part": part_opens}),
 }
 
 
@@ -159,7 +211,8 @@ def snapshot(d):
 
 def traced(d, cmd, opts):
     log = d.parent / (d.name + ".tr")
-    r = subprocess.run(["strace", "-f", "-qq", "-o", log, *opts, BIN, *cmd], cwd=d, env=ENV, capture_output=True)
+    r = subprocess.run(["strace", "-f", "-qq", "-o", log, *opts, BIN, *cmd], cwd=d, env=ENV, capture_output=True,
+                       input=(d / "words").read_bytes() if cmd[0] == "paper-restore" else b"")
     return r, log.read_text(errors="replace")
 
 
@@ -193,8 +246,8 @@ def one(name, tpl, sc, when, fault):
                 complete &= False
             elif f not in after:
                 bad.append(f"önceki {f} silindi")
-            elif fault == "KILL" and f not in before and f.endswith((".key", ".pub", ".sigkey", ".sigpub")):
-                pass  # yeni ve henüz hiç kullanılmamış anahtar: öldürülen süreç yarım bırakabilir
+            elif fault == "KILL" and f not in before and f.endswith((".key", ".pub", ".sigkey", ".sigpub", ".cert")):
+                pass  # yeni ve henüz hiç kullanılmamış anahtar ya da sertifika: öldürülen süreç yarım bırakabilir
             elif valid and not valid(d):
                 bad.append(f"{f} yarım ya da bozuk (çıkış {r.returncode})")
         if r.returncode == 0 and not complete:

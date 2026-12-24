@@ -15,9 +15,11 @@ HybridVerifyingKey*verify | imzanın çıkmadan önce doğrulanması: imza, ilet
 =AeadInPlace*decrypt_in_place_detached | AEAD etiketi doğru mu (karşılaştırma sabit süreli, sonuç açık)
 =decrypt_in_place | aynı karar
 =branch < decrypt_in_place | aynı kararın `?` ile yayılması
-=chacha20poly1305*Cipher*decrypt_inout_detached | AEAD etiketi doğru mu
+=decrypt_inout_detached | AEAD etiketi doğru mu
 =HybridSigningKey*sign | imzanın kendi doğrulaması geçti mi
+=sign_bound | aynı karar
 =HybridKem*capsulate | X25519 ortak sırrı sıfır mı (karşılaştırma sabit süreli); hqc onay etiketi
+=decapsulate_parts | aynı karar: X25519 ortak sırrı sıfır mı
 
 # Standardın öngördüğü reddetme örneklemesi: yalnızca ATILAN adayların sayısı görünür
 rejection_sample_less_than_eta | FIPS 204 ExpandS

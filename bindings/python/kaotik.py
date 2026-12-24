@@ -57,26 +57,26 @@ class KaotikError(Exception):
     pass
 
 
-def _take(buf):
-    try:
-        return ctypes.string_at(buf.ptr, buf.len) if buf.len else b""
-    finally:
-        _lib.kaotik_buf_free(ctypes.byref(buf))
-
-
 def _call(fn, *args, outs=1):
     bufs = [_Buf() for _ in range(outs)]
-    rc = fn(*args, *[ctypes.byref(b) for b in bufs])
-    if rc != 0:
+    try:
+        rc = fn(*args, *[ctypes.byref(b) for b in bufs])
+        if rc != 0:
+            raise KaotikError({1: "invalid argument", 2: "crypto/authentication failure", 3: "internal error"}.get(rc, rc))
+        out = [ctypes.string_at(b.ptr, b.len) if b.len else b"" for b in bufs]
+    finally:  # zeroes and frees every output, also when copying one of them fails
         for b in bufs:
             _lib.kaotik_buf_free(ctypes.byref(b))
-        raise KaotikError({1: "invalid argument", 2: "crypto/authentication failure", 3: "internal error"}.get(rc, rc))
-    out = [_take(b) for b in bufs]
     return out[0] if outs == 1 else tuple(out)
 
 
 def _b(x):
-    return x.encode() if isinstance(x, str) else bytes(x)
+    # Not bytes(x): bytes(1234) is 1234 zero bytes, so a number would silently become that password.
+    if isinstance(x, str):
+        return x.encode()
+    if isinstance(x, (bytes, bytearray, memoryview)):
+        return bytes(x)
+    raise TypeError(f"expected str or bytes, not {type(x).__name__}")
 
 
 def generate_key() -> bytes:

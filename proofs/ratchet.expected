@@ -1,0 +1,8 @@
+RESULT not attacker_p1(secA[]) is true.
+RESULT not attacker_p1(secB[]) is true.
+RESULT event(BobAccept(spk(skA[]),spk(skB[]),p,a,x)) ==> event(AliceInit(spk(skA[]),spk(skB[]),p,a,x)) is true.
+RESULT inj-event(BobAccept(spk(skA[]),spk(skB[]),p,a,x)) ==> inj-event(AliceInit(spk(skA[]),spk(skB[]),p,a,x)) is false.
+RESULT (but event(BobAccept(spk(skA[]),spk(skB[]),p,a,x)) ==> event(AliceInit(spk(skA[]),spk(skB[]),p,a,x)) is true.)
+RESULT event(BobRecv(spk(skA[]),spk(skB[]),m)) ==> event(AliceSends(spk(skA[]),spk(skB[]),m)) is true.
+RESULT event(AliceRecv(spk(skA[]),spk(skB[]),m)) ==> event(BobSends(spk(skA[]),spk(skB[]),m)) is true.
+RESULT not event(AliceRecv(spk(skA[]),spk(skB[]),secB[])) is false.

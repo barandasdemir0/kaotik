@@ -85,3 +85,9 @@ name = "ffi_calls"
 path = "fuzz_targets/ffi_calls.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "ktpm"
+path = "fuzz_targets/ktpm.rs"
+test = false
+doc = false

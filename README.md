@@ -153,11 +153,12 @@ scripts/compat_check.sh target/release/kaotik          # eski biçimler hâlâ a
 scripts/spec_decode.py live target/release/kaotik      # FORMAT.md'den yazılmış ikinci çözücü (Python)
 scripts/fault_inject.py target/release/kaotik          # her dosya çağrısında hata ve SIGKILL (strace)
 scripts/ctgrind.sh                                     # sırra bağlı dal / adres var mı (valgrind)
+scripts/proverif.sh                                    # protokol kanıtları (proofs/*.pv, ProVerif)
 KAOTIK_SEQ=200 cargo test --release --test cli_sequences   # rastgele komut dizileri, veri kaybı arar
 ```
 
 CI (`.github/workflows/ci.yml`) her değişiklikte şunları çalıştırır: Windows/macOS/Linux testleri,
-ARM64 (qemu), yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
+ARM64 (qemu), yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, ProVerif, fuzz duman testi, zamanlama,
 sır izi (valgrind), AddressSanitizer, Miri, bağımsız çözücü, arıza enjeksiyonu, rastgele komut dizileri,
 wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş akışının kuru koşusu.
 

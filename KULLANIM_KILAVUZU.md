@@ -508,8 +508,8 @@ kaotik repair-check -i arsiv.kpq                                   # kaç parça
 kaotik repair-fix -i arsiv.kpq -o arsiv-onarilmis.kpq
 ```
 Reed–Solomon (GF(2⁸), Cauchy) parçaları dosyaya serpiştirilir: art arda bozulan bir bölge de
-onarılır. `--percent 5` büyük dosyalarda yaklaşık %5 ek yer tutar (küçük dosyalarda en az bir
-eşlik parçası ve iki başlık kopyası olduğundan oran çok daha yüksektir: 10 KB'ta ~%44) ve dosyanın
+onarılır. `--percent 5` büyük dosyalarda yaklaşık %5 ek yer tutar (küçük dosyalarda en az iki
+eşlik parçası ve iki başlık kopyası olduğundan oran çok daha yüksektir: 10 KB'ta ~%85) ve dosyanın
 en fazla ~%5'i kadar bozulmayı düzeltir. Onarılan dosyanın tamamı `.krep`'teki SHA-256 ile
 doğrulanır. `repair-check` dosya bozuksa sıfırdan farklı kodla çıkar. Yerinde onarımda (`-o`
 verilmezse) özgün dosya `<dosya>.damaged` olarak saklanır.

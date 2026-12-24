@@ -46,6 +46,7 @@ macro_rules! print {
 }
 
 mod cli_ext;
+mod ktpm;
 
 const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
 const NEW_PASSWORD_ENV: &str = "KAOTIK_NEW_PASSWORD";
@@ -1405,10 +1406,7 @@ mod tpm {
     use std::process::{Command, Stdio};
     use zeroize::Zeroizing;
 
-    const MAGIC: &[u8; 4] = b"KTPM";
-    const FLAG_PIN: u8 = 1;
-    const FLAG_PCR: u8 = 2;
-    const V2_FIXED: usize = 4 + 1 + 1 + 4 + 32 + 12;
+    use super::ktpm::{parse, FLAG_PCR, FLAG_PIN, MAGIC, V2_FIXED};
 
     pub fn is_sealed(b: &[u8]) -> bool {
         b.len() > 13 && &b[..4] == MAGIC && (b[4] == 1 || b[4] == 2)
@@ -1697,41 +1695,20 @@ mod tpm {
 
     pub fn unseal(blob: &[u8], pin: Option<&str>) -> kaotik::Result<Zeroizing<Vec<u8>>> {
         let bad = || err("not a TPM-sealed key".into());
-        let v2 = blob.get(4) == Some(&2);
-        let start = if v2 { V2_FIXED } else { 5 };
-        if blob.len() < start {
-            return Err(bad());
-        }
-        let (flags, mask) = if v2 { (blob[5], u32::from_be_bytes(blob[6..10].try_into().expect("4"))) } else { (0, 0) };
-        if flags & !(FLAG_PIN | FLAG_PCR) != 0 || (flags & FLAG_PCR != 0) != (mask != 0) || mask >> 24 != 0 {
-            return Err(bad());
-        }
-        let mut rest = &blob[start..];
-        let mut take = || -> kaotik::Result<Vec<u8>> {
-            let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().expect("4")) as usize;
-            let f = rest.get(4..4 + n).ok_or_else(bad)?.to_vec();
-            rest = &rest[4 + n..];
-            Ok(f)
-        };
-        let (pub_b, priv_b) = (take()?, take()?);
-        let body_at = blob.len() - rest.len();
-        if !v2 && !rest.is_empty() {
-            return Err(bad());
-        }
-        let a = if flags & FLAG_PIN != 0 {
+        let f = parse(blob).ok_or_else(bad)?;
+        let (flags, mask) = (f.flags, f.mask);
+        let a = if let Some((salt, params)) = f.kdf {
             let pin = pin.filter(|p| !p.is_empty()).ok_or_else(|| {
                 kaotik::Error::Password("This TPM key needs its PIN (--password-file or KAOTIK_PASSWORD)".into())
             })?;
-            let num = |i: usize| u32::from_be_bytes(blob[42 + i * 4..46 + i * 4].try_into().expect("4"));
-            let params = kaotik::keystore::KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-            Some(pin_secret(pin, &blob[10..42], params)?)
+            Some(pin_secret(pin, salt, params)?)
         } else {
             None
         };
         let w = work()?;
         let (pubf, privf, ctx) = (p(&w, "seal.pub"), p(&w, "seal.priv"), p(&w, "seal.ctx"));
-        std::fs::write(&pubf, pub_b)?;
-        std::fs::write(&privf, priv_b)?;
+        std::fs::write(&pubf, f.public)?;
+        std::fs::write(&privf, f.private)?;
         primary(&w)?;
         let loaded = run(&["tpm2_load", "-C", &p(&w, "primary.ctx"), "-u", &pubf, "-r", &privf, "-c", &ctx, "-Q"], None);
         flush(&w);
@@ -1761,11 +1738,11 @@ mod tpm {
         };
         flush(&w);
         let out = out?;
-        if !v2 {
+        if !f.v2 {
             return Ok(out);
         }
         let key = file_key(&out[..], a.as_deref());
-        kaotik::hybrid::open(&key, &blob[body_at..], &blob[..body_at]).map_err(|_| err("the key file is corrupted".into()))
+        kaotik::hybrid::open(&key, f.body, f.aad).map_err(|_| err("the key file is corrupted".into()))
     }
 }
 

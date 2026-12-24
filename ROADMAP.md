@@ -32,7 +32,8 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 ### Güvence ve altyapı
 - [x] Çekirdek / çevre ayrımı; sınırı derleyici denetler (`--no-default-features`).
 - [x] Resmî vektörler (NIST ACVP, HQC KAT, RFC 9380), her açılışta öz test.
-- [x] Kani biçimsel kanıtları, libFuzzer hedefleri, dudect zamanlama testleri.
+- [x] Kani biçimsel kanıtları, ProVerif protokol kanıtları (seal kapsülü, ratchet, grup), libFuzzer
+      hedefleri, dudect zamanlama testleri.
 - [x] Sır izi (valgrind), AddressSanitizer, Miri, FORMAT.md'den bağımsız çözücü, arıza enjeksiyonu,
       rastgele komut dizileri.
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,

@@ -1,0 +1,65 @@
+(* kaotik: grup sohbeti, Sender Keys (src/group.rs).
+   Dağıtım iletisi birebir ratchet oturumuyla gider: burada gizli ve doğrulanmış kanal olarak
+   modellenir (ratchet.pv). Saldırgan etkindir; C kötü niyetli bir grup üyesidir (zincir anahtarını bilir).
+   Soru: üye bile göndericinin adına ileti üretemez; dışarıdakiler okuyamaz; zincir anahtarı sonradan
+   ele geçse de geçmiş iletiler gizli; çıkarılan üye yeni zinciri okuyamaz. *)
+free c: channel.
+free toB1, toC1, toB2: channel [private].
+
+type key.
+type sskey.
+type spkey.
+
+fun spk(sskey): spkey.
+fun sign(sskey, bitstring): bitstring.
+reduc forall sk: sskey, m: bitstring; verify(spk(sk), m, sign(sk, m)) = true.
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, m: bitstring, a: bitstring; aead_open(k, aead(k, m, a), a) = m.
+fun derive(key, bitstring): key.
+const l_mk, l_ck, CTX_GROUP, gid, i0, i1: bitstring.
+
+free m_old, m_new0, m_new1: bitstring [private].
+event ASent(bitstring, bitstring).
+event BAccepts(spkey, bitstring, bitstring).
+
+(* ver || chain_id || iteration || seal(mk, m, aad) || imza(grup || öncesi) *)
+let Send(gsk: sskey, cid: bitstring, ck: key, i: bitstring, m: bitstring) =
+  let body = aead(derive(ck, l_mk), m, (gid, cid, i)) in
+  event ASent(cid, m);
+  out(c, (cid, i, body, sign(gsk, ((gid, (cid, i, body)), CTX_GROUP)))).
+
+(* Alıcı: zincirin ilk iki konumu. *)
+let Receive(ch: channel) =
+  in(ch, (cid: bitstring, ck: key, vk: spkey));
+  !(
+  in(c, (=cid, i: bitstring, body: bitstring, s: bitstring));
+  if verify(vk, ((gid, (cid, i, body)), CTX_GROUP), s) = true then
+  let k = (if i = i0 then ck else derive(ck, l_ck)) in
+  let m = aead_open(derive(k, l_mk), body, (gid, cid, i)) in
+  event BAccepts(vk, cid, m)
+  ).
+
+free gskA: sskey [private].
+query attacker(m_old).    (* beklenen: ele geçer, C üye *)
+query attacker(m_new0).
+query attacker(m_new1).
+(* A'nın imza anahtarıyla doğrulanan her ileti A'dan çıkmıştır, zinciri bilen C olsa bile. *)
+query cid: bitstring, m: bitstring; event(BAccepts(spk(gskA), cid, m)) ==> event(ASent(cid, m)).
+query cid: bitstring; event(BAccepts(spk(gskA), cid, m_new1)).
+
+process
+  out(c, spk(gskA));
+  (
+    (* Eski zincir: B ve C üye; C saldırganla iş birliği yapar. *)
+    new cid1: bitstring; new ck1: key;
+    out(toB1, (cid1, ck1, spk(gskA))) | out(toC1, (cid1, ck1, spk(gskA))) |
+    (in(toC1, x: bitstring); out(c, x)) |
+    Receive(toB1) |
+    Send(gskA, cid1, ck1, i0, m_old) |
+    (* C çıkarıldı: A yeni zincir üretir, yalnızca B'ye dağıtır, iki ileti gönderir. *)
+    new cid2: bitstring; new ck2: key;
+    out(toB2, (cid2, ck2, spk(gskA))) | Receive(toB2) |
+    Send(gskA, cid2, ck2, i0, m_new0) | Send(gskA, cid2, derive(ck2, l_ck), i1, m_new1) |
+    (* İleri gizlilik: iletilerden sonra yeni zincirin bir sonraki anahtarı ve imza anahtarı sızar. *)
+    (phase 1; out(c, (derive(derive(ck2, l_ck), l_ck), gskA)))
+  )

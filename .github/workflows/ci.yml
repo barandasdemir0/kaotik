@@ -252,6 +252,22 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
 
+  # Protokol kanıtları (proofs/*.pv): hibrit KEM / seal kapsülü, ratchet, grup; etkin saldırgana karşı
+  # sınırsız oturum. ProVerif nixpkgs ikili önbelleğinden, sabitlenmiş kanal ve sağlamayla.
+  proverif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install ProVerif 2.05
+        run: |
+          sudo apt-get update && sudo apt-get install -y nix-bin
+          curl -sSfL -o "$RUNNER_TEMP/nixexprs.tar.xz" https://releases.nixos.org/nixos/26.11/nixos-26.11.3468.a70507a5bf7d/nixexprs.tar.xz
+          echo "b2bcca16231c71a840f45b9b0f0297d9035c5bcef5cacf14b9639b78e0a13887  $RUNNER_TEMP/nixexprs.tar.xz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/np" && tar -xJf "$RUNNER_TEMP/nixexprs.tar.xz" -C "$RUNNER_TEMP/np" --strip-components=1
+          printf 'experimental-features = nix-command\nbuild-users-group =\nsandbox = false\n' > "$RUNNER_TEMP/nix.conf"
+          sudo env NIX_USER_CONF_FILES="$RUNNER_TEMP/nix.conf" nix-build "$RUNNER_TEMP/np" -A proverif -o "$RUNNER_TEMP/pv"
+      - run: PROVERIF="$RUNNER_TEMP/pv/bin/proverif" scripts/proverif.sh
+
   # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
   # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
   kani:

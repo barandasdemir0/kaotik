@@ -1,0 +1,14 @@
+RESULT not attacker(v4_none[]) is true.
+RESULT not attacker(v4_x[]) is true.
+RESULT not attacker(v4_m[]) is true.
+RESULT not attacker(v4_xm[]) is false.
+RESULT not attacker(v5_none[]) is true.
+RESULT not attacker(v5_x[]) is true.
+RESULT not attacker(v5_m[]) is true.
+RESULT not attacker(v5_q[]) is true.
+RESULT not attacker(v5_xm[]) is true.
+RESULT not attacker(v5_xq[]) is true.
+RESULT not attacker(v5_mq[]) is true.
+RESULT not attacker(v5_xmq[]) is false.
+RESULT not event(Opened4(v4_none[])) is false.
+RESULT not event(Opened5(v5_none[])) is false.

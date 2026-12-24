@@ -32,8 +32,9 @@ for line in open(sys.argv[1], encoding="utf-8"):
     for kind in ("Cond", "Value8", "Value16", "Value32"):
         print("{", f" {rule}", f" Memcheck:{kind}", *(f" {f}" for f in frames), "}", sep="\n")
 PY
+# vex-guest-max-insns: yeni derleyicinin çok uzun kod blokları valgrind'in çeviri belleğini doldurur.
 vg() { # test adı, günlük
-  valgrind -q --error-exitcode=9 --track-origins="${ORIGINS:-no}" --num-callers=30 --read-inline-info=yes \
+  valgrind -q --error-exitcode=9 --track-origins="${ORIGINS:-no}" --num-callers=30 --vex-guest-max-insns=30 --read-inline-info=yes \
     --suppressions="$LOG/supp" "$BIN" --exact "ctgrind::$1" --ignored --test-threads=1 >"$2" 2>&1
 }
 if vg ctgrind_detects_a_leak "$LOG/self"; then echo "FAIL araç bilerek konmuş sızıntıyı görmedi"; exit 1; fi
