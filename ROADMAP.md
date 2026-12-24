@@ -14,6 +14,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Etiketsiz biçimler: parolalı v12, anahtarlı v4–v7 (Elligator 2 + Kemeleon); yalnızca boyut görünür.
 - [x] ML-KEM ve ML-DSA'nın biçimsel olarak doğrulanmış **libcrux** uygulamasına taşınması;
       RustCrypto uygulamasıyla farklı uygulama karşılaştırması.
+- [x] SQLite ve PostgreSQL eklentileri, işletim sistemsiz çipler için `embedded/` (sanal Cortex-M4 ve RV32IMC'de sınanır), sanal Android / iPhone testleri.
 - [x] Güçlü Argon2id profili (2 GiB, `--strong-kdf`), kalıp farkındalıklı parola gücü ölçümü.
 - [x] Üç kaynaklı entropi (işletim sistemi + RDSEED/RDRAND + zamanlama titreşimi).
 - [x] Sabit zamanlı kaotik S-kutusu (SIMD: SSSE3/AVX2/NEON), sabit zamanlı Shamir.

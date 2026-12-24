@@ -1,0 +1,45 @@
+[package]
+name = "kaotik-embedded"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Kaotik's hybrid post-quantum core for chips without an operating system (no_std + alloc)"
+license = "MIT"
+
+# Ana paketten ayrı: burada CLI ve std isteyen hiçbir bağımlılık yoktur.
+[workspace]
+
+# Paylaşılan dosyaların birim testleri ana pakette çalışır.
+[lib]
+test = false
+doctest = false
+
+[features]
+# C / C++ kitaplığı: öbek malloc/free'den, panik abort'a. Rust programı bunları kendi sağlar.
+#   cargo rustc --release --crate-type staticlib --features capi --target <çip>
+capi = []
+
+# Sürümler ana paketle aynıdır (vendor/ ortaktır).
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.7", default-features = false, features = ["alloc", "derive"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa87"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }   # varsayılanı yalnızca `alloc` açar
+hqc-kem = { version = "=0.1.0-rc.3", default-features = false, features = ["kgen", "ecap", "dcap"] }
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

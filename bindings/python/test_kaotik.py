@@ -59,6 +59,16 @@ for bad in damaged(s):
 fails(KaotikError, kaotik.sign, ssk, b"m", bytes(256))
 fails(KaotikError, kaotik.sign, ssk[:-1], b"m")
 
+# Hash-based signatures (SLH-DSA)
+hsk, hpk = kaotik.slh_keypair()
+s = kaotik.slh_sign(hsk, b"m", b"ctx")
+assert kaotik.slh_verify(hpk, b"m", s, b"ctx") is True
+for args in ((hpk, b"x", s, b"ctx"), (hpk, b"m", s, b"xtc"), (kaotik.slh_keypair()[1], b"m", s, b"ctx"), (b"", b"m", s, b"ctx")):
+    assert kaotik.slh_verify(*args) is False
+for bad in damaged(s):
+    assert kaotik.slh_verify(hpk, b"m", bad, b"ctx") is False
+fails(KaotikError, kaotik.slh_sign, hsk[:-1], b"m")
+
 # Passwords: str and its UTF-8 bytes are the same password, NUL does not end it, a number is an error
 for pw in ("parola", "şifre ğüı 🔑", b"a\0b", bytearray(b"ab"), memoryview(b"ab")):
     h = kaotik.hash_password(pw)

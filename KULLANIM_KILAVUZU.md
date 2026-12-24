@@ -112,7 +112,7 @@ Kyber modu (eski, hibrit olmayan Kyber-768; yalnızca uyumluluk için, yeni işl
 kaotik encrypt --input gizli.txt --output gizli.kaos --mode kyber --password "mavi-kedi-yagmur-kalem-orman" --key-out benim.key
 ```
 
-**Güçlü parola koruması (`--strong-kdf`):** Argon2id 2 GiB bellekle çalışır (RFC 9106 birinci
+**Güçlü parola koruması (`--strong-kdf`):** Argon2id 2 GiB bellekle (yalnızca 64 bit sistemde) çalışır (RFC 9106 birinci
 öneri); her parola tahmini standart profilin 32 katı bellek ister. Dosya dışarıdan aynı görünür
 ve profil dosyada yazmaz; çözerken de `--strong-kdf` verin. Açılış bu makinede ~3,5 s sürer.
 

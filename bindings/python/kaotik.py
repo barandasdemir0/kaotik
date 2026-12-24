@@ -45,6 +45,9 @@ for _name, _args in {
     "kaotik_sign_keypair": [_B, _B],
     "kaotik_sign": [_P, _N, _P, _N, _P, _N, _B],
     "kaotik_verify": [_P, _N, _P, _N, _P, _N, _P, _N],
+    "kaotik_slh_keypair": [_B, _B],
+    "kaotik_slh_sign": [_P, _N, _P, _N, _P, _N, _B],
+    "kaotik_slh_verify": [_P, _N, _P, _N, _P, _N, _P, _N],
 }.items():
     _f = getattr(_lib, _name)
     _f.argtypes = _args
@@ -137,3 +140,16 @@ def sign(secret_key: bytes, msg: bytes, ctx: bytes = b"") -> bytes:
 
 def verify(public_key: bytes, msg: bytes, sig: bytes, ctx: bytes = b"") -> bool:
     return _lib.kaotik_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx), sig, len(sig)) == 1
+
+
+def slh_keypair():
+    """(secret, public): SLH-DSA, relies on a hash function only; slow to sign."""
+    return _call(_lib.kaotik_slh_keypair, outs=2)
+
+
+def slh_sign(secret_key: bytes, msg: bytes, ctx: bytes = b"") -> bytes:
+    return _call(_lib.kaotik_slh_sign, secret_key, len(secret_key), msg, len(msg), ctx, len(ctx))
+
+
+def slh_verify(public_key: bytes, msg: bytes, sig: bytes, ctx: bytes = b"") -> bool:
+    return _lib.kaotik_slh_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx), sig, len(sig)) == 1

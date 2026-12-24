@@ -4,8 +4,9 @@
 //! Bu yüzden on yıllar ölçeğinde en muhafazakâr seçenektir. Bedeli: imza ~29 KiB ve imzalama yavaştır.
 //! Önerilen kullanım: uzun ömürlü **kök kimlik** anahtarı (cihaz/kimlik anahtarlarını imzalamak,
 //! yazılım sürümleri, arşiv belgeleri) — her sohbet mesajı için değil.
-use crate::crypto::{clean_stack, random_bytes};
+use crate::crypto::{clean_depth, random_bytes, SLH_STACK};
 use crate::error::{Error, Result};
+use crate::prelude::*;
 use slh_dsa::Shake256s;
 use zeroize::Zeroizing;
 
@@ -23,7 +24,7 @@ impl SlhSigningKey {
     pub fn generate() -> Result<Self> {
         let mut seeds = Zeroizing::new([0u8; 96]);
         random_bytes(&mut seeds[..])?;
-        Ok(clean_stack(|| {
+        Ok(clean_depth::<SLH_STACK, _>(|| {
             let (sk, rest) = seeds.split_at(32);
             let (prf, pk) = rest.split_at(32);
             Self(Box::new(slh_dsa::SigningKey::<Shake256s>::slh_keygen_internal(sk, prf, pk)))
@@ -40,7 +41,7 @@ impl SlhSigningKey {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        clean_stack(|| slh_dsa::SigningKey::<Shake256s>::try_from(b).map(|k| Self(Box::new(k))))
+        clean_depth::<SLH_STACK, _>(|| slh_dsa::SigningKey::<Shake256s>::try_from(b).map(|k| Self(Box::new(k))))
             .map_err(|_| Error::Format("Invalid SLH-DSA secret key".into()))
     }
 
@@ -48,8 +49,7 @@ impl SlhSigningKey {
     pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
         let mut rnd = [0u8; 32];
         random_bytes(&mut rnd)?;
-        clean_stack(|| self.0.try_sign_with_context(msg, ctx, Some(&rnd)))
-            .map(|s| s.to_vec())
+        clean_depth::<SLH_STACK, _>(|| self.0.try_sign_with_context(msg, ctx, Some(&rnd)).map(|s| s.to_vec()))
             .map_err(|_| Error::Format("Context too long".into()))
     }
 }

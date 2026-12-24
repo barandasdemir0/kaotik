@@ -40,7 +40,7 @@ pub(crate) fn argon2id_into(a: &argon2::Argon2<'_>, password: &[u8], salt: &[u8]
         .map_err(|_| Error::Crypto(format!("Not enough memory for Argon2id ({} MiB)", n / 1024)))?;
     v.resize(n, argon2::Block::default());
     let mut blocks = zeroize::Zeroizing::new(v);
-    a.hash_password_into_with_memory(password, salt, out, &mut blocks[..])
+    clean_stack(|| a.hash_password_into_with_memory(password, salt, out, &mut blocks[..]))
         .map_err(|e| Error::Crypto(e.to_string()))
 }
 
@@ -137,8 +137,14 @@ pub fn secure_zero(buf: &mut [u8]) {
     zeroize::Zeroize::zeroize(buf);
 }
 
-/// [`clean_stack`]'in sıfırladığı derinlik: ölçülen en derin artığın (~21 KiB) üç katı.
+/// [`clean_stack`]'in sıfırladığı derinlik: simetrik işler (Argon2, AES, kaotik katmanlar) buraya sığar.
 const STACK_WIPE: usize = 64 * 1024;
+/// ML-KEM'in indiği derinlik; daha sığ silinirse gizli polinomlar yığında kalır.
+pub(crate) const KEM_STACK: usize = 96 * 1024;
+/// SLH-DSA anahtar üretimi ve imza.
+pub(crate) const SLH_STACK: usize = 192 * 1024;
+/// ML-DSA ve HQC (`y`, `s1`, `s2` ve seyrek vektörler anahtarı ele verir).
+pub(crate) const DEEP_STACK: usize = 320 * 1024;
 
 /// `f`'yi çalıştırır; kullandığı yığın bölgesini önce ve sonra sıfırlar. Bir anahtar değer olarak
 /// döndürüldükçe ya da yazmaçlar taştıkça derleyici yığında kopyalar bırakır; `Zeroizing` yalnızca
@@ -146,24 +152,86 @@ const STACK_WIPE: usize = 64 * 1024;
 /// Önceden silinmesi öbek içindir: yığında kurulup öbeğe taşınan bir yapı (std kanalı, `Vec` öğesi)
 /// dolgu boşluklarında çağıranın artığını da taşır ve onu orada kimse silmez.
 pub(crate) fn clean_stack<T>(f: impl FnOnce() -> T) -> T {
+    clean_depth::<STACK_WIPE, T>(f)
+}
+
+/// Bilinen derinlikle [`clean_stack`]: `N`, `f`'nin kullandığı yığından az olmamalıdır.
+pub(crate) fn clean_depth<const N: usize, T>(f: impl FnOnce() -> T) -> T {
     #[inline(never)]
     fn run<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
     /// `run` ile aynı yerden çağrılır: çerçeveleri üst üste oturur.
     #[inline(never)]
-    fn wipe() {
-        std::hint::black_box(&mut [0u8; STACK_WIPE]);
+    fn wipe<const N: usize>() {
+        core::hint::black_box(&mut [0u8; N]);
     }
-    wipe();
+    wipe::<N>();
     let r = run(f);
-    wipe();
+    wipe::<N>();
     r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{hashsig, hybrid};
+
+    /// `f` döndükten sonra yığında sıfırlanmadan kalan bayt sayısı. Altındaki 1 MiB önce 0xa5 ile
+    /// boyanır: dokunulmayan yer boya, silinen yer sıfırdır. Dönüşteki sığ çerçeveler (4 KiB) sayılmaz.
+    fn left_on_stack<T>(f: impl FnOnce() -> T) -> usize {
+        const DEPTH: usize = 1 << 20;
+        #[inline(never)]
+        fn here() -> usize {
+            let x = 0u8;
+            std::hint::black_box(&x) as *const u8 as usize
+        }
+        #[inline(never)]
+        fn run<T>(f: impl FnOnce() -> T) -> T {
+            f()
+        }
+        let area = (here() - DEPTH)..(here() - 4096);
+        // SAFETY: aşağıdaki yığın bu iş parçacığının (8 MiB) ve kullanılmıyor. Yukarıdan aşağı: Windows
+        // yığını ancak sırayla dokunulunca büyütür.
+        area.clone().rev().for_each(|p| unsafe { (p as *mut u8).write_volatile(0xa5) });
+        std::hint::black_box(run(f));
+        area.filter(|&p| !matches!(unsafe { (p as *const u8).read_volatile() }, 0xa5 | 0)).count()
+    }
+
+    /// ML-DSA'nın `y`, `s1`, `s2` ya da HQC'nin seyrek vektörleri yığında kalırsa imza ya da dosya
+    /// anahtarını ele verir: her gizli işlem indiği derinliğin tamamını siler.
+    #[test]
+    fn secret_operations_wipe_all_the_stack_they_used() {
+        let job = || {
+            let sk = hybrid::HybridKemSecretKey::from_master_seed(&[1; 32]);
+            let pk = sk.public_key();
+            let sig = hybrid::HybridSigningKey::generate().unwrap();
+            let slh = hashsig::SlhSigningKey::generate().unwrap();
+            let slh_bytes = slh.to_bytes();
+            let ct = pk.encapsulate().unwrap().0;
+            let ct3 = pk.encapsulate_stealth3().unwrap().0;
+            let fresh = hybrid::HybridKemSecretKey::from_master_seed(&[1; 32]);
+            assert!(left_on_stack(|| std::hint::black_box([7u8; 9000]).len()) > 4000, "the probe sees leftovers");
+            let left = [
+                ("KEM public key", left_on_stack(|| fresh.public_key())),
+                ("encapsulate", left_on_stack(|| pk.encapsulate().unwrap())),
+                ("decapsulate", left_on_stack(|| sk.decapsulate(&ct).unwrap())),
+                ("HQC encapsulate", left_on_stack(|| pk.encapsulate_stealth3().unwrap())),
+                ("HQC decapsulate", left_on_stack(|| sk.decapsulate_stealth3(&ct3).unwrap())),
+                ("verifying key", left_on_stack(|| sig.verifying_key())),
+                ("sign", left_on_stack(|| sig.sign(b"m", b"").unwrap())),
+                ("SLH key", left_on_stack(|| hashsig::SlhSigningKey::generate().unwrap())),
+                ("SLH parse", left_on_stack(|| hashsig::SlhSigningKey::from_bytes(&slh_bytes).unwrap())),
+                ("SLH sign", left_on_stack(|| slh.sign(b"m", b"").unwrap())),
+                ("Argon2id", left_on_stack(|| derive_key_argon2("x", &[0; 32]).unwrap())),
+                ("AES-GCM", left_on_stack(|| aes_gcm_encrypt(&[1; 32], &[0; 12], b"x").unwrap())),
+                ("seal", left_on_stack(|| hybrid::seal(&[1; 32], b"x", b"").unwrap())),
+            ];
+            let dirty: Vec<_> = left.iter().filter(|l| l.1 > 64).collect(); // silmenin kendi dönüş adresleri
+            assert!(dirty.is_empty(), "bytes left on the stack: {dirty:?}");
+        };
+        std::thread::Builder::new().stack_size(8 << 20).spawn(job).unwrap().join().unwrap();
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -206,7 +274,11 @@ mod tests {
         let normal = hex("7d79a88d5638d46b80a1575abb817fbd63103e04715cfab956091506b290677d");
         assert_eq!(derive_key("kaotik", &salt, KDF_ARGON2).unwrap().to_vec(), normal);
         let strong = hex("435906e79b927276794972d45faba857e26b4878f1a25f38ebecb69eccd4d18d");
-        assert_eq!(derive_key_argon2_strong("kaotik", &salt).unwrap().to_vec(), strong);
+        match derive_key_argon2_strong("kaotik", &salt) {
+            Ok(k) => assert_eq!(k.to_vec(), strong),
+            // 32 bit süreç 2 GiB ayıramaz: çökmeden hata döner.
+            Err(e) => assert!(cfg!(target_pointer_width = "32") && e.to_string().contains("2048 MiB"), "{e}"),
+        }
         let (k, n) = ([7u8; KEY_LEN], [9u8; NONCE_LEN]);
         let ct = hex("4ee9e1e0d7167bb5a8e69068c22739f09fd3a05f3d");
         assert_eq!(aes_gcm_encrypt(&k, &n, b"ileti").unwrap(), ct);

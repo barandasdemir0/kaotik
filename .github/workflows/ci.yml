@@ -270,6 +270,123 @@ jobs:
           sudo env NIX_USER_CONF_FILES="$RUNNER_TEMP/nix.conf" nix-build "$RUNNER_TEMP/np" -A proverif -o "$RUNNER_TEMP/pv"
       - run: PROVERIF="$RUNNER_TEMP/pv/bin/proverif" scripts/proverif.sh
 
+  # 32 bit ARM (Raspberry Pi 2/3/Zero 2, eski telefonlar, araç bilgisayarları): usize 32 bittir.
+  armv7:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-arm-linux-gnueabihf
+      - run: |
+          cargo test --release --offline --lib --target armv7-unknown-linux-gnueabihf -- crypto:: files_of_every_version substitute group_tests hybrid stealth repair ratchet selftest
+          cargo test --release --offline --test kat --test format_spec --test secret_residue --target armv7-unknown-linux-gnueabihf
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+
+  # İşletim sistemi olmayan çipler: çekirdek sanal Cortex-M4 ve RV32IMC'de (ESP32-C3 komut kümesi) çalışır,
+  # PC kitaplığıyla iki yönlü karşılaştırılır; diğer çip aileleri için derlenir.
+  chips:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv6m-none-eabi, thumbv7m-none-eabi, thumbv7em-none-eabihf, thumbv8m.main-none-eabihf, armv7r-none-eabihf, riscv32imc-unknown-none-elf, riscv32imac-unknown-none-elf, aarch64-unknown-none
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm qemu-system-riscv gcc-arm-none-eabi gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - name: Clippy and host tests
+        working-directory: embedded
+        run: |
+          cargo clippy --offline --lib --test random -- -D warnings
+          cargo clippy --offline --features capi --target thumbv7em-none-eabihf -- -D warnings
+          cargo test --release --offline
+      - name: Build for every chip family
+        working-directory: embedded
+        run: |
+          for t in thumbv6m-none-eabi thumbv7m-none-eabi thumbv8m.main-none-eabihf armv7r-none-eabihf riscv32imac-unknown-none-elf aarch64-unknown-none; do
+            cargo rustc --release --offline --features capi --crate-type staticlib --target $t
+          done
+      - name: Run on emulated chips
+        run: |
+          cargo build --release --offline --features ffi --lib
+          python3 embedded/chip_test/run.py
+
+  # Sanal Android telefon (x86-64, API 34). Depo iki tarafta aynı yoldadır: testler dosyalarını bulur.
+  android:
+    runs-on: ubuntu-latest
+    env:
+      REPO: /data/local/tmp/kaotik
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android, aarch64-linux-android
+      - name: Build (emulator and real phones)
+        run: |
+          sudo mkdir -p "$REPO" && sudo chown "$USER" "$REPO" && cp -r . "$REPO" && cd "$REPO"
+          bin=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          for t in x86_64 aarch64; do
+            T=${t^^}
+            export CARGO_TARGET_${T}_LINUX_ANDROID_LINKER=$bin/$t-linux-android26-clang CC_${t}_linux_android=$bin/$t-linux-android26-clang AR_${t}_linux_android=$bin/llvm-ar
+          done
+          cargo build --release --offline --features ffi --lib --target aarch64-linux-android
+          cargo test --release --offline --no-default-features --features ffi --no-run --lib --test kat --test format_spec --test secret_residue --target x86_64-linux-android --message-format=json \
+            | jq -r 'select(.profile.test and .executable) | .executable' > tests.txt
+          cat tests.txt
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Run on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          disable-animations: true
+          script: scripts/android_tests.sh "$REPO"
+
+  # Sanal iPhone (iOS simülatörü).
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - name: Build for real phones
+        run: cargo build --release --offline --features ffi --lib --target aarch64-apple-ios
+      - name: Start a simulated iPhone
+        run: |
+          id=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcrun simctl bootstatus "$id" -b
+      - name: Run on the simulator
+        run: cargo test --release --offline --no-default-features --features ffi --lib --test kat --test format_spec --test secret_residue --target aarch64-apple-ios-sim
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+
+  databases:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          # Makinede kurulu PostgreSQL bu depodan gelir; geliştirme paketi aynı sürüm olmalı.
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y libsqlite3-dev "postgresql-server-dev-$(ls /usr/lib/postgresql | sort -n | tail -1)"
+          cargo build --release --offline --features ffi --lib
+      - name: SQLite
+        run: make -C bindings/sqlite check
+      - name: PostgreSQL
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres createuser --superuser "$USER"
+          make -C bindings/postgres
+          sudo make -C bindings/postgres install
+          make -C bindings/postgres installcheck || { cat bindings/postgres/regression.diffs; exit 1; }
+
   # Biçimsel doğrulama: `#[cfg(kani)]` altındaki kanıtlar örnek değil TÜM girdiler için geçerlidir
   # (ayrıştırıcılar panik yapmaz, Shamir doğru ve tek pay bilgi sızdırmaz, PADMÉ sınırları, tarih).
   kani:
