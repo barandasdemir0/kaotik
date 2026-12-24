@@ -9,5 +9,6 @@ adb shell getprop ro.build.version.release
 while read -r bin; do
   adb push "$bin" "$repo/t" > /dev/null
   echo "== $(basename "$bin")"
-  adb shell "cd $repo && chmod 755 t && TMPDIR=$repo ./t" < /dev/null
+  # Android'in SELinux ilkesi kabuk kullanıcısına mkfifo'yu yasaklar: o test burada kurulamaz.
+  adb shell "cd $repo && chmod 755 t && TMPDIR=$repo ./t --skip reads_fifo_fully_and_bounds_it" < /dev/null
 done < "$repo/tests.txt"
