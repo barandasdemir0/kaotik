@@ -84,24 +84,9 @@ public enum Kaotik {
     /// Toplu imza: mesajlar tek hibrit imzayla imzalanır. `header` bütün toplu işte ortaktır,
     /// `proofs[i]` i. mesajın kanıtıdır.
     public static func batchSign(secretKey: Data, messages: [Data], context: Data = Data()) throws -> (header: Data, proofs: [Data]) {
-        let all = messages.reduce(Data(), +)
         var h = KaotikBuf(), p = KaotikBuf()
-        let rc: Int32 = bytes(all) { base, _ in
-            var at = 0
-            var ptrs: [UnsafePointer<UInt8>?] = messages.map { m in
-                defer { at += m.count }
-                return m.isEmpty ? nil : base.map { $0 + at }
-            }
-            var lens = messages.map(\.count)
-            return bytes(secretKey) { k, kl in
-                bytes(context) { c, cl in
-                    ptrs.withUnsafeMutableBufferPointer { pp in
-                        lens.withUnsafeMutableBufferPointer { ll in
-                            kaotik_batch_sign(k, kl, pp.baseAddress, ll.baseAddress, messages.count, c, cl, &h, &p)
-                        }
-                    }
-                }
-            }
+        let rc: Int32 = withArray(messages) { pp, ll, n in
+            bytes(secretKey) { k, kl in bytes(context) { c, cl in kaotik_batch_sign(k, kl, pp, ll, n, c, cl, &h, &p) } }
         }
         guard rc == 0 else { kaotik_buf_free(&h); kaotik_buf_free(&p); throw KaotikError(code: rc) }
         let header = take(&h)
@@ -123,6 +108,38 @@ public enum Kaotik {
                 }
             }
         } == 1
+    }
+
+    /// C'nin (gösterici, uzunluk) dizileri: bayt dizileri yan yana, `body` süresince geçerli.
+    static func withArray<R>(_ items: [Data], _ body: (UnsafePointer<UnsafePointer<UInt8>?>?, UnsafePointer<Int>?, Int) -> R) -> R {
+        let all = items.reduce(Data(), +)
+        return bytes(all) { base, _ in
+            var at = 0
+            let ptrs: [UnsafePointer<UInt8>?] = items.map { m in
+                defer { at += m.count }
+                return m.isEmpty ? nil : base.map { $0 + at }
+            }
+            let lens = items.map(\.count)
+            return ptrs.withUnsafeBufferPointer { pp in lens.withUnsafeBufferPointer { ll in body(pp.baseAddress, ll.baseAddress, items.count) } }
+        }
+    }
+
+    /// Birkaç mesajı birleşik kanıtla; `proof` boşsa toplu işin bütün mesajlarını (imza sırasıyla) kanıtsız doğrular.
+    public static func batchVerifyMany(publicKey: Data, messages: [Data], header: Data, proof: Data = Data(), context: Data = Data()) -> Bool {
+        withArray(messages) { mp, ml, n in
+            bytes(publicKey) { k, kl in
+                bytes(context) { c, cl in
+                    bytes(header) { hh, hl in bytes(proof) { pp, pl in kaotik_batch_verify_many(k, kl, mp, ml, n, c, cl, hh, hl, pp, pl) } }
+                }
+            }
+        } == 1
+    }
+
+    /// Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez).
+    public static func batchMerge(header: Data, proofs: [Data]) throws -> Data {
+        var o = KaotikBuf()
+        let rc: Int32 = withArray(proofs) { pp, pl, n in bytes(header) { hh, hl in kaotik_batch_merge(hh, hl, pp, pl, n, &o) } }
+        return try one(rc, &o)
     }
 
     /// Argon2id PHC dizesi.

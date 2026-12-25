@@ -10,6 +10,7 @@ package kaotik
 #cgo darwin LDFLAGS: ${SRCDIR}/../../target/release/libkaotik.a -framework Security -framework CoreFoundation
 #cgo windows LDFLAGS: ${SRCDIR}/../../target/release/libkaotik.a -lws2_32 -luserenv -lntdll -lbcrypt
 #include <stdlib.h>
+#include <string.h>
 #include "kaotik.h"
 */
 import "C"
@@ -176,28 +177,41 @@ func SlhVerify(public, msg, sig, ctx []byte) bool {
 	return C.kaotik_slh_verify(pk, lk, pm, lm, pc, lc, ps, ls) == 1
 }
 
-// BatchSign, mesajları tek hibrit imzayla imzalar: ortak başlık ve mesajların sırasıyla kanıtları.
-func BatchSign(secret []byte, msgs [][]byte, ctx []byte) (header []byte, proofs [][]byte, err error) {
-	n := len(msgs)
-	if n > 1<<20 {
-		return nil, nil, Error(1)
-	}
-	// Göstericiler C belleğinde: Go göstericisi içeren Go belleği C'ye verilemez (cgo kuralı).
+// cArray, bayt dizilerini C belleğine koyar (Go göstericisi içeren Go belleği C'ye verilemez, cgo
+// kuralı). Dönen işlev belleği sıfırlayıp bırakır.
+func cArray(items [][]byte) (**C.uint8_t, *C.size_t, C.size_t, func()) {
+	n := len(items)
 	ptrs := (*[1 << 20]*C.uint8_t)(C.calloc(C.size_t(max(n, 1)), C.size_t(unsafe.Sizeof(uintptr(0)))))
 	lens := (*[1 << 20]C.size_t)(C.calloc(C.size_t(max(n, 1)), C.size_t(unsafe.Sizeof(C.size_t(0)))))
-	defer C.free(unsafe.Pointer(ptrs))
-	defer C.free(unsafe.Pointer(lens))
-	for i, m := range msgs {
+	for i, m := range items {
 		if len(m) > 0 {
 			ptrs[i] = (*C.uint8_t)(C.CBytes(m))
-			defer C.free(unsafe.Pointer(ptrs[i]))
 		}
 		lens[i] = C.size_t(len(m))
 	}
+	return &ptrs[0], &lens[0], C.size_t(n), func() {
+		for i, m := range items {
+			if len(m) > 0 {
+				C.memset(unsafe.Pointer(ptrs[i]), 0, C.size_t(len(m)))
+				C.free(unsafe.Pointer(ptrs[i]))
+			}
+		}
+		C.free(unsafe.Pointer(ptrs))
+		C.free(unsafe.Pointer(lens))
+	}
+}
+
+// BatchSign, mesajları tek hibrit imzayla imzalar: ortak başlık ve mesajların sırasıyla kanıtları.
+func BatchSign(secret []byte, msgs [][]byte, ctx []byte) (header []byte, proofs [][]byte, err error) {
+	if len(msgs) > 1<<20 {
+		return nil, nil, Error(1)
+	}
+	pm, lm, n, done := cArray(msgs)
+	defer done()
 	var h, p C.KaotikBuf
 	pk, lk := ptr(secret)
 	pc, lc := ptr(ctx)
-	r, err := result(C.kaotik_batch_sign(pk, lk, &ptrs[0], &lens[0], C.size_t(n), pc, lc, &h, &p), &h, &p)
+	r, err := result(C.kaotik_batch_sign(pk, lk, pm, lm, n, pc, lc, &h, &p), &h, &p)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -208,6 +222,37 @@ func BatchSign(secret []byte, msgs [][]byte, ctx []byte) (header []byte, proofs 
 		blob = blob[4+k:]
 	}
 	return r[0], proofs, nil
+}
+
+// BatchVerifyMany, birkaç mesajı birleşik kanıtla; proof boşsa toplu işin bütün mesajlarını
+// (imzalandıkları sırayla) kanıtsız doğrular.
+func BatchVerifyMany(public []byte, msgs [][]byte, header, proof, ctx []byte) bool {
+	if len(msgs) > 1<<20 {
+		return false
+	}
+	pm, lm, n, done := cArray(msgs)
+	defer done()
+	pk, lk := ptr(public)
+	pc, lc := ptr(ctx)
+	ph, lh := ptr(header)
+	pp, lp := ptr(proof)
+	return C.kaotik_batch_verify_many(pk, lk, pm, lm, n, pc, lc, ph, lh, pp, lp) == 1
+}
+
+// BatchMerge, aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez).
+func BatchMerge(header []byte, proofs [][]byte) ([]byte, error) {
+	if len(proofs) > 1<<20 {
+		return nil, Error(1)
+	}
+	pp, lp, n, done := cArray(proofs)
+	defer done()
+	var o C.KaotikBuf
+	ph, lh := ptr(header)
+	r, err := result(C.kaotik_batch_merge(ph, lh, pp, lp, n, &o), &o)
+	if err != nil {
+		return nil, err
+	}
+	return r[0], nil
 }
 
 // BatchVerify, mesajın bu başlığın toplu işinde, bu kanıtla imzalandığını denetler.

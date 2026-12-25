@@ -380,18 +380,36 @@ Katman 0 yapraklardır. Katman `k`'nin `j`. düğümü, katman `k − 1`'in `2j`
 Tek düğüm kalınca o köktür (`n = 1`'de kök yapraktır).
 
 ```
-kök_iletisi = 1 || u32 n || tuz || kök                                  (101 bayt)
-başlık      = kök_iletisi || imza                                        (4792 bayt)
+kök_iletisi = 1 || u32 n || tuz || kök                                  (101 bayt; saklanmaz)
+başlık      = 1 || u32 n || tuz || imza                                  (4728 bayt)
 imza        = hibrit imza(ROOT_SUITE || u8 |bağlam| || bağlam || kök_iletisi), ML-DSA bağlamı = bağlam
 ROOT_SUITE  = "KAOTIK-BATCH-v1/Ed25519+MLDSA87/SHA512-Merkle"
-kanıt       = u32 i || kardeş düğümler, yapraktan köke (her katmanda kardeşi olan düğümler için 64 bayt)
+kanıt       = varint k || varint i₁ || varint (i₂ − i₁ − 1) || … || varint (i_k − i_{k−1} − 1) || düğümler
 ```
+
+Kök başlıkta yoktur: doğrulayan onu mesajlardan ve kanıttan kurar, `kök_iletisi`'ni yeniden yazar ve
+imzayı onun üzerinde denetler (64 bayt kazanç; kök yanlışsa imza tutmaz). Kanıt `k ≥ 1` mesajı
+(sıra numaraları artan, `i_k < n`) birlikte kapsar. `varint` en kısa yazımlı LEB128'dir (7 bitlik
+gruplar, düşük grup önce, son baytın üst biti 0), en çok 3 bayt; en kısa olmayan yazım reddedilir.
+
+`düğümler`, bilinen düğümlerden (başta kapsanan yapraklar) köke çıkarken eksik kalan kardeşlerdir:
+katman katman aşağıdan yukarı, katman içinde soldan sağa. Bir katmanda, sıralı bilinen düğümlerin her
+biri için: `j` tekse sol kardeş `j − 1` (her zaman eksiktir: bilinseydi bir önceki adımda eşleşirdi)
+düğümlere eklenir; `j` çift ve `j + 1` de biliniyorsa ikisi eşleşir (düğüm eklenmez); değilse ve
+`j + 1 <` katman boyuysa sağ kardeş eklenir; değilse düğüm aynen üste çıkar. Her düğüm tam bir kez
+kullanılmalı: fazla ya da eksik bayt reddedilir. Böylece her kanıtın tek bir geçerli yazımı vardır.
+
+- Tek mesaj (`k = 1`): en çok `4 + 64 × ⌈log2 n⌉` bayt (1.024 mesajda 643, 2^20 mesajda 1.284).
+- Birkaç mesaj: ortak kardeşler bir kez yazılır, birbirinden hesaplanabilenler hiç yazılmaz
+  (ör. 1.024 mesajlık bir işin ardışık 8 mesajı: 8 düğüm, 521 bayt; 8 ayrı kanıt 5.136 bayt).
+- Bütün mesajlar imza sırasıyla elde ise kanıt gerekmez: kök doğrudan kurulur.
 
 Hibrit imza sıradan imzanın aynısıdır (`hybrid::SUITE` yerine `ROOT_SUITE`): iki suite 7. baytta
 ayrılır, sıradan imza başlık yerine, başlık sıradan imza yerine geçemez. Doğrulayan; başlığın
-uzunluğunu, sürümünü (1), `1 ≤ n ≤ 2^20`'yi ve imzayı denetler; kanıttan kökü kurar (`i < n`, kanıtın
-uzunluğu `n` ve `i`'den kesin olarak belli) ve başlıktaki kökle karşılaştırır. C arayüzünde
-(`kaotik_batch_sign`) kanıtlar sırayla, her biri `u32 uzunluk || kanıt` olarak tek tamponda döner.
+uzunluğunu, sürümünü (1), `1 ≤ n ≤ 2^20`'yi, kanıtı ve imzayı denetler. C arayüzünde
+(`kaotik_batch_sign`) kanıtlar sırayla, her biri `u32 uzunluk || kanıt` olarak tek tamponda döner;
+`kaotik_batch_merge` aynı toplu işin kanıtlarını birleştirir, `kaotik_batch_verify_many` birleşik
+kanıtı ya da (kanıt boşsa) bütün mesajları doğrular.
 
 ## 7. Klasör arşivi (KDIR v2)
 

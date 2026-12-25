@@ -34,11 +34,13 @@ def vectors():
     kem_sk, kem_pk = kaotik.kem_keypair()
     sign_sk, sign_pk = kaotik.sign_keypair()
     slh_sk, slh_pk = kaotik.slh_keypair()
-    # Toplu imza: bilgisayar (ör. güncelleme sunucusu) dört parçayı tek imzayla imzalar, çip birini doğrular.
+    # Toplu imza: bilgisayar (ör. güncelleme sunucusu) dört parçayı tek imzayla imzalar; çip birini, ikisini
+    # birleşik kanıtla ve dördünü kanıtsız doğrular.
     parts = [msg + bytes([i]) for i in range(4)]
     batch_header, batch_proofs = kaotik.batch_sign(sign_sk, parts, aad)
     return dict(BATCH_MSG=parts[2], BATCH_HEADER=batch_header, BATCH_PROOF=batch_proofs[2],
-                BATCH_OTHER_PROOF=batch_proofs[1],
+                BATCH_OTHER_PROOF=batch_proofs[1], BATCH_PART0=parts[0], BATCH_PART1=parts[1], BATCH_PART3=parts[3],
+                BATCH_MERGED=kaotik.batch_merge(batch_header, [batch_proofs[1], batch_proofs[2]]),
         TEST_SEED=secrets.token_bytes(8), KEY=key, MSG=msg, AAD=aad, SEALED=kaotik.seal(key, msg, aad),
         KEM_SK=kem_sk, KEM_PK=kem_pk, SEALED_TO=kaotik.seal_to(kem_pk, msg, aad),
         SIGN_PK=sign_pk, SIG=kaotik.sign(sign_sk, msg, aad), SLH_PK=slh_pk, SLH_SIG=kaotik.slh_sign(slh_sk, msg, aad))

@@ -31,7 +31,8 @@ eklenti ya da derleyici istemez.
 
 Her bağlamada aynı işlevler vardır: rastgele anahtar, simetrik mühürleme (`seal`/`open`), açık
 anahtara şifreleme (`seal_to`/`open_from`, X25519 + ML-KEM-1024), hibrit imza (Ed25519 + ML-DSA-87),
-SLH-DSA imzası, toplu imza (çok mesaja tek hibrit imza, mesaj başına küçük kanıt; FORMAT.md §6c),
+SLH-DSA imzası, toplu imza (çok mesaja tek hibrit imza, mesaj başına küçük kanıt, birleşik kanıt ya da bütün mesajlar
+elde ise kanıtsız doğrulama; FORMAT.md §6c),
 Argon2id parola özeti ve parolalı dosya şifrelemesi. Oturum ve grup sohbeti
 (Double Ratchet) şimdilik C ve Rust'tan kullanılır.
 

@@ -17,6 +17,8 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] SQLite ve PostgreSQL eklentileri, işletim sistemsiz çipler için `embedded/` (sanal Cortex-M4 ve RV32IMC'de sınanır), sanal Android / iPhone testleri.
 - [x] Toplu imza (`batchsig`): çok mesaja tek hibrit imza, mesaj başına SHA-512 Merkle kanıtı (64 baytlık düğüm,
       güvenlik tek imzanınkiyle aynı); C arayüzü, yedi dil bağlaması ve çipte doğrulama.
+- [x] Toplu imzada küçültme, güvenlik aynı: kök başlıktan çıktı (kanıttan kurulur, −64 bayt), bütün mesajlar
+      elde ise kanıtsız doğrulama, birleşik kanıt (ortak düğümler bir kez), sıra numarası varint.
 - [x] Dil bağlamaları: Python, C#, Java/Kotlin, Go, Swift, Ruby, PHP; her dil aynı ortak değerleri açar (CI `languages`).
 - [x] Güçlü Argon2id profili (2 GiB, `--strong-kdf`), kalıp farkındalıklı parola gücü ölçümü.
 - [x] Üç kaynaklı entropi (işletim sistemi + RDSEED/RDRAND + zamanlama titreşimi).

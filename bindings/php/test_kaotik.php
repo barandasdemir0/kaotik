@@ -26,6 +26,10 @@ check(Kaotik::decryptWithPassword($v["password_file"], $pw) === $msg, "decryptWi
 refused(fn() => Kaotik::open($v["key"], $v["sealed"]), "open without the aad");
 check(Kaotik::batchVerify($v["batch_public"], $v["batch_message"], $v["batch_header"], $v["batch_proof"], $aad), "batchVerify");
 check(!Kaotik::batchVerify($v["batch_public"], $msg, $v["batch_header"], $v["batch_proof"], $aad), "batchVerify refuses");
+$bm = array_map(fn($i) => "blok 7 islem $i", [0, 1, 2]);
+check(Kaotik::batchVerifyMany($v["batch_public"], $bm, $v["batch_header"], "", $aad), "batchVerifyMany all");
+check(Kaotik::batchVerifyMany($v["batch_public"], [$bm[0], $bm[2]], $v["batch_header"], $v["batch_merged"], $aad), "batchVerifyMany merged");
+check(!Kaotik::batchVerifyMany($v["batch_public"], [$bm[0], $bm[1]], $v["batch_header"], $v["batch_merged"], $aad), "batchVerifyMany refuses");
 
 $key = Kaotik::generateKey();
 check(strlen($key) === 32 && $key !== Kaotik::generateKey(), "generateKey");
@@ -39,9 +43,13 @@ check(Kaotik::openFrom($ks, Kaotik::sealTo($kp, $msg, $aad), $aad) === $msg, "se
 check(Kaotik::verify($sp, $msg, Kaotik::sign($ss, $msg, $aad), $aad), "sign");
 $batch = [$msg, "", "a\0b", $aad];
 [$bh, $bp] = Kaotik::batchSign($ss, $batch, $aad);
-check(strlen($bh) === 4792 && count($bp) === 4, "batchSign sizes");
+check(strlen($bh) === 4728 && count($bp) === 4, "batchSign sizes");
 foreach ($batch as $i => $m) { check(Kaotik::batchVerify($sp, $m, $bh, $bp[$i], $aad), "batch $i"); }
 check(!Kaotik::batchVerify($sp, $batch[0], $bh, $bp[1], $aad), "batch proof of another message");
+$merged = Kaotik::batchMerge($bh, [$bp[1], $bp[3]]);
+check(strlen($merged) < strlen($bp[1]) + strlen($bp[3]) && Kaotik::batchVerifyMany($sp, [$batch[1], $batch[3]], $bh, $merged, $aad), "batchMerge");
+check(Kaotik::batchVerifyMany($sp, $batch, $bh, "", $aad) && !Kaotik::batchVerifyMany($sp, array_slice($batch, 0, 3), $bh, "", $aad), "batch all");
+refused(fn() => Kaotik::batchMerge($bh, [substr($bp[1], 0, -1)]), "broken proof");
 refused(fn() => Kaotik::batchSign($ss, [], $aad), "empty batch");
 $h = Kaotik::hashPassword("çok gizli");
 check(Kaotik::verifyPassword("çok gizli", $h) && !Kaotik::verifyPassword("cok gizli", $h), "hashPassword");

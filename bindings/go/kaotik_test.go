@@ -68,6 +68,12 @@ func TestInterop(t *testing.T) {
 		BatchVerify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad) {
 		t.Error("batch_verify")
 	}
+	bm := [][]byte{[]byte("blok 7 islem 0"), []byte("blok 7 islem 1"), []byte("blok 7 islem 2")}
+	if !BatchVerifyMany(v["batch_public"], bm, v["batch_header"], nil, aad) ||
+		!BatchVerifyMany(v["batch_public"], [][]byte{bm[0], bm[2]}, v["batch_header"], v["batch_merged"], aad) ||
+		BatchVerifyMany(v["batch_public"], [][]byte{bm[0], bm[1]}, v["batch_header"], v["batch_merged"], aad) {
+		t.Error("batch_verify_many")
+	}
 	if _, err := Open(v["key"], v["sealed"], nil); !errors.Is(err, Error(2)) {
 		t.Errorf("open without the aad: %v", err)
 	}
@@ -99,7 +105,7 @@ func TestRoundTrips(t *testing.T) {
 	}
 	batch := [][]byte{msg, nil, []byte("a\x00b"), aad}
 	bh, bp, err := BatchSign(ss, batch, aad)
-	if err != nil || len(bh) != 4792 || len(bp) != len(batch) {
+	if err != nil || len(bh) != 4728 || len(bp) != len(batch) {
 		t.Fatal("batch_sign", err)
 	}
 	for i, m := range batch {
@@ -109,6 +115,16 @@ func TestRoundTrips(t *testing.T) {
 	}
 	if BatchVerify(sp, batch[0], bh, bp[1], aad) {
 		t.Error("batch proof of another message")
+	}
+	merged := must[[]byte](t)(BatchMerge(bh, [][]byte{bp[1], bp[3]}))
+	if len(merged) >= len(bp[1])+len(bp[3]) || !BatchVerifyMany(sp, [][]byte{batch[1], batch[3]}, bh, merged, aad) {
+		t.Error("batch_merge")
+	}
+	if !BatchVerifyMany(sp, batch, bh, nil, aad) || BatchVerifyMany(sp, batch[:3], bh, nil, aad) {
+		t.Error("batch all")
+	}
+	if _, err := BatchMerge(bh, [][]byte{bp[1][:len(bp[1])-1]}); !errors.Is(err, Error(1)) {
+		t.Errorf("broken proof: %v", err)
 	}
 	if _, _, err := BatchSign(ss, nil, aad); !errors.Is(err, Error(1)) {
 		t.Errorf("empty batch: %v", err)

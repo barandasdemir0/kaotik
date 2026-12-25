@@ -26,6 +26,10 @@ check Kaotik.decrypt_with_password(v["password_file"], pw) == msg, "decrypt_with
 refused("open without the aad") { Kaotik.open(v["key"], v["sealed"]) }
 check Kaotik.batch_verify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad), "batch_verify"
 check !Kaotik.batch_verify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad), "batch_verify refuses"
+bm = (0..2).map { |i| "blok 7 islem #{i}" }
+check Kaotik.batch_verify_many(v["batch_public"], bm, v["batch_header"], "", aad), "batch_verify_many all"
+check Kaotik.batch_verify_many(v["batch_public"], [bm[0], bm[2]], v["batch_header"], v["batch_merged"], aad), "batch_verify_many merged"
+check !Kaotik.batch_verify_many(v["batch_public"], [bm[0], bm[1]], v["batch_header"], v["batch_merged"], aad), "batch_verify_many refuses"
 
 key = Kaotik.generate_key
 check key.bytesize == 32 && key != Kaotik.generate_key, "generate_key"
@@ -39,9 +43,13 @@ ss, sp = Kaotik.sign_keypair
 check Kaotik.verify(sp, msg, Kaotik.sign(ss, msg, aad), aad), "sign"
 batch = [msg, "", "a\0b", aad]
 bh, bp = Kaotik.batch_sign(ss, batch, aad)
-check bh.bytesize == 4792 && bp.size == 4, "batch_sign sizes"
+check bh.bytesize == 4728 && bp.size == 4, "batch_sign sizes"
 batch.each_with_index { |m, i| check Kaotik.batch_verify(sp, m, bh, bp[i], aad), "batch #{i}" }
 check !Kaotik.batch_verify(sp, batch[0], bh, bp[1], aad), "batch proof of another message"
+merged = Kaotik.batch_merge(bh, [bp[1], bp[3]])
+check merged.bytesize < bp[1].bytesize + bp[3].bytesize && Kaotik.batch_verify_many(sp, [batch[1], batch[3]], bh, merged, aad), "batch_merge"
+check Kaotik.batch_verify_many(sp, batch, bh, "", aad) && !Kaotik.batch_verify_many(sp, batch[0, 3], bh, "", aad), "batch all"
+refused("broken proof") { Kaotik.batch_merge(bh, [bp[1].byteslice(0, bp[1].bytesize - 1)]) }
 refused("empty batch") { Kaotik.batch_sign(ss, [], aad) }
 h = Kaotik.hash_password("çok gizli")
 check Kaotik.verify_password("çok gizli", h) && !Kaotik.verify_password("cok gizli", h), "hash_password"

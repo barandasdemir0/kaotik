@@ -35,6 +35,10 @@ final class KaotikTests: XCTestCase {
         XCTAssertEqual(try Kaotik.decrypt(v["password_file"]!, password: pw), msg)
         XCTAssertTrue(Kaotik.batchVerify(publicKey: v["batch_public"]!, message: v["batch_message"]!, header: v["batch_header"]!, proof: v["batch_proof"]!, context: aad))
         XCTAssertFalse(Kaotik.batchVerify(publicKey: v["batch_public"]!, message: msg, header: v["batch_header"]!, proof: v["batch_proof"]!, context: aad))
+        let bm = (0..<3).map { Data("blok 7 islem \($0)".utf8) }
+        XCTAssertTrue(Kaotik.batchVerifyMany(publicKey: v["batch_public"]!, messages: bm, header: v["batch_header"]!, context: aad))
+        XCTAssertTrue(Kaotik.batchVerifyMany(publicKey: v["batch_public"]!, messages: [bm[0], bm[2]], header: v["batch_header"]!, proof: v["batch_merged"]!, context: aad))
+        XCTAssertFalse(Kaotik.batchVerifyMany(publicKey: v["batch_public"]!, messages: [bm[0], bm[1]], header: v["batch_header"]!, proof: v["batch_merged"]!, context: aad))
         XCTAssertThrowsError(try Kaotik.open(key: v["key"]!, sealed: v["sealed"]!)) { XCTAssertEqual(($0 as? KaotikError)?.code, 2) }
     }
 
@@ -52,12 +56,18 @@ final class KaotikTests: XCTestCase {
         XCTAssertTrue(Kaotik.verify(publicKey: sig.publicKey, message: msg, signature: try Kaotik.sign(secretKey: sig.secret, message: msg, context: aad), context: aad))
         let batch = [msg, Data(), Data([0x61, 0, 0x62]), aad]
         let b = try Kaotik.batchSign(secretKey: sig.secret, messages: batch, context: aad)
-        XCTAssertEqual(b.header.count, 4792)
+        XCTAssertEqual(b.header.count, 4728)
         XCTAssertEqual(b.proofs.count, 4)
         for (i, m) in batch.enumerated() {
             XCTAssertTrue(Kaotik.batchVerify(publicKey: sig.publicKey, message: m, header: b.header, proof: b.proofs[i], context: aad))
         }
         XCTAssertFalse(Kaotik.batchVerify(publicKey: sig.publicKey, message: batch[0], header: b.header, proof: b.proofs[1], context: aad))
+        let merged = try Kaotik.batchMerge(header: b.header, proofs: [b.proofs[1], b.proofs[3]])
+        XCTAssertLessThan(merged.count, b.proofs[1].count + b.proofs[3].count)
+        XCTAssertTrue(Kaotik.batchVerifyMany(publicKey: sig.publicKey, messages: [batch[1], batch[3]], header: b.header, proof: merged, context: aad))
+        XCTAssertTrue(Kaotik.batchVerifyMany(publicKey: sig.publicKey, messages: batch, header: b.header, context: aad))
+        XCTAssertFalse(Kaotik.batchVerifyMany(publicKey: sig.publicKey, messages: Array(batch.prefix(3)), header: b.header, context: aad))
+        XCTAssertThrowsError(try Kaotik.batchMerge(header: b.header, proofs: [b.proofs[1].dropLast()])) { XCTAssertEqual(($0 as? KaotikError)?.code, 1) }
         XCTAssertThrowsError(try Kaotik.batchSign(secretKey: sig.secret, messages: [])) { XCTAssertEqual(($0 as? KaotikError)?.code, 1) }
         let h = try Kaotik.hashPassword("çok gizli")
         XCTAssertTrue(Kaotik.verifyPassword("çok gizli", hash: h))

@@ -51,6 +51,8 @@ public static unsafe class Kaotik
     [DllImport(Lib)] static extern int kaotik_slh_verify(byte* k, nuint kl, byte* m, nuint ml, byte* c, nuint cl, byte* s, nuint sl);
     [DllImport(Lib)] static extern int kaotik_batch_sign(byte* k, nuint kl, byte** msgs, nuint* lens, nuint count, byte* c, nuint cl, Buf* header, Buf* proofs);
     [DllImport(Lib)] static extern int kaotik_batch_verify(byte* k, nuint kl, byte* m, nuint ml, byte* c, nuint cl, byte* h, nuint hl, byte* p, nuint pl);
+    [DllImport(Lib)] static extern int kaotik_batch_verify_many(byte* k, nuint kl, byte** msgs, nuint* lens, nuint count, byte* c, nuint cl, byte* h, nuint hl, byte* p, nuint pl);
+    [DllImport(Lib)] static extern int kaotik_batch_merge(byte* h, nuint hl, byte** proofs, nuint* lens, nuint count, Buf* o);
     [DllImport(Lib)] static extern int kaotik_hash_password(byte* p, nuint pl, Buf* o);
     [DllImport(Lib)] static extern int kaotik_verify_password(byte* p, nuint pl, byte* h, nuint hl);
     [DllImport(Lib)] static extern int kaotik_encrypt_aes(byte* d, nuint dl, byte* p, nuint pl, Buf* o);
@@ -141,22 +143,11 @@ public static unsafe class Kaotik
     /// Proofs[i] i. mesajın kanıtıdır.</summary>
     public static (byte[] Header, byte[][] Proofs) BatchSign(ReadOnlySpan<byte> secretKey, IReadOnlyList<byte[]> messages, ReadOnlySpan<byte> ctx = default)
     {
-        // Mesajlar tek tampona yan yana konur; göstericiler o tampona bakar (tek sabitleme yeter).
-        var all = new byte[messages.Sum(m => (long)m.Length)];
-        var offsets = new long[messages.Count];
-        long at = 0;
-        for (int i = 0; i < messages.Count; i++) { offsets[i] = at; messages[i].CopyTo(all, at); at += messages[i].Length; }
-        var ptrs = new byte*[messages.Count];
-        var lens = new nuint[messages.Count];
         Buf h = default, p = default;
         int rc;
-        fixed (byte* k = secretKey, c = ctx, a = all)
-        fixed (byte** pp = ptrs)
-        fixed (nuint* pl = lens)
-        {
-            for (int i = 0; i < messages.Count; i++) { ptrs[i] = a + offsets[i]; lens[i] = (nuint)messages[i].Length; }
-            rc = kaotik_batch_sign(k, (nuint)secretKey.Length, pp, pl, (nuint)messages.Count, c, (nuint)ctx.Length, &h, &p);
-        }
+        using (var m = new NativeArray(messages))
+        fixed (byte* k = secretKey, c = ctx)
+            rc = kaotik_batch_sign(k, (nuint)secretKey.Length, m.Ptrs, m.Lens, m.Count, c, (nuint)ctx.Length, &h, &p);
         if (rc != 0) { kaotik_buf_free(&h); kaotik_buf_free(&p); throw new KaotikException(rc); }
         var header = Take(&h);
         var blob = Take(&p);
@@ -168,6 +159,60 @@ public static unsafe class Kaotik
             o += 4 + n;
         }
         return (header, proofs);
+    }
+
+    /// Bayt dizileri yerel bellekte: gösterici ve uzunluk dizileriyle (C'nin `const uint8_t *const *`).
+    /// Bırakılırken içerik sıfırlanır.
+    sealed class NativeArray : IDisposable
+    {
+        public readonly byte** Ptrs;
+        public readonly nuint* Lens;
+        public readonly nuint Count;
+        readonly byte* data;
+        readonly nuint size;
+
+        public NativeArray(IReadOnlyList<byte[]> items)
+        {
+            Count = (nuint)items.Count;
+            size = (nuint)items.Sum(m => (long)m.Length);
+            data = (byte*)NativeMemory.Alloc(size == 0 ? 1 : size);
+            Ptrs = (byte**)NativeMemory.Alloc((nuint)Math.Max(items.Count, 1), (nuint)sizeof(byte*));
+            Lens = (nuint*)NativeMemory.Alloc((nuint)Math.Max(items.Count, 1), (nuint)sizeof(nuint));
+            nuint at = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                items[i].CopyTo(new Span<byte>(data + at, items[i].Length));
+                Ptrs[i] = items[i].Length == 0 ? null : data + at;
+                Lens[i] = (nuint)items[i].Length;
+                at += (nuint)items[i].Length;
+            }
+        }
+
+        public void Dispose()
+        {
+            NativeMemory.Clear(data, size);
+            NativeMemory.Free(data);
+            NativeMemory.Free(Ptrs);
+            NativeMemory.Free(Lens);
+        }
+    }
+
+    /// <summary>Birkaç mesajı birleşik kanıtla; proof boşsa toplu işin bütün mesajlarını (imza sırasıyla) kanıtsız doğrular.</summary>
+    public static bool BatchVerifyMany(ReadOnlySpan<byte> publicKey, IReadOnlyList<byte[]> messages, ReadOnlySpan<byte> header, ReadOnlySpan<byte> proof = default, ReadOnlySpan<byte> ctx = default)
+    {
+        using var m = new NativeArray(messages);
+        fixed (byte* k = publicKey, c = ctx, h = header, p = proof)
+            return kaotik_batch_verify_many(k, (nuint)publicKey.Length, m.Ptrs, m.Lens, m.Count, c, (nuint)ctx.Length,
+                h, (nuint)header.Length, p, (nuint)proof.Length) == 1;
+    }
+
+    /// <summary>Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez).</summary>
+    public static byte[] BatchMerge(ReadOnlySpan<byte> header, IReadOnlyList<byte[]> proofs)
+    {
+        Buf o = default;
+        using var m = new NativeArray(proofs);
+        fixed (byte* h = header)
+            return One(kaotik_batch_merge(h, (nuint)header.Length, m.Ptrs, m.Lens, m.Count, &o), &o);
     }
 
     public static bool BatchVerify(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> msg, ReadOnlySpan<byte> header, ReadOnlySpan<byte> proof, ReadOnlySpan<byte> ctx = default)

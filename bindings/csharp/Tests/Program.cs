@@ -31,6 +31,10 @@ Check(K.DecryptWithPassword(v["password_file"], pw).SequenceEqual(msg), "decrypt
 Refused(() => K.Open(v["key"], v["sealed"], "x"u8), "open with another aad");
 Check(K.BatchVerify(v["batch_public"], v["batch_message"], v["batch_header"], v["batch_proof"], aad), "batch_verify");
 Check(!K.BatchVerify(v["batch_public"], msg, v["batch_header"], v["batch_proof"], aad), "batch_verify refuses another message");
+byte[][] bm = [.. Enumerable.Range(0, 3).Select(i => Encoding.UTF8.GetBytes($"blok 7 islem {i}"))];
+Check(K.BatchVerifyMany(v["batch_public"], bm, v["batch_header"], default, aad), "batch_verify_many all");
+Check(K.BatchVerifyMany(v["batch_public"], [bm[0], bm[2]], v["batch_header"], v["batch_merged"], aad), "batch_verify_many merged");
+Check(!K.BatchVerifyMany(v["batch_public"], [bm[0], bm[1]], v["batch_header"], v["batch_merged"], aad), "batch_verify_many refuses");
 
 var key = K.GenerateKey();
 Check(key.Length == 32 && !key.SequenceEqual(K.GenerateKey()), "generate_key");
@@ -42,9 +46,13 @@ var (ss, sp) = K.SignKeypair();
 Check(K.Verify(sp, msg, K.Sign(ss, msg, aad), aad), "sign");
 byte[][] batch = [msg, [], "a\0b"u8.ToArray(), aad];
 var (bh, bp) = K.BatchSign(ss, batch, aad);
-Check(bh.Length == 4792 && bp.Length == 4, "batch_sign sizes");
+Check(bh.Length == 4728 && bp.Length == 4, "batch_sign sizes");
 for (int i = 0; i < batch.Length; i++) Check(K.BatchVerify(sp, batch[i], bh, bp[i], aad), $"batch {i}");
 Check(!K.BatchVerify(sp, batch[0], bh, bp[1], aad), "batch proof of another message");
+var merged = K.BatchMerge(bh, [bp[1], bp[3]]);
+Check(merged.Length < bp[1].Length + bp[3].Length && K.BatchVerifyMany(sp, [batch[1], batch[3]], bh, merged, aad), "batch_merge");
+Check(K.BatchVerifyMany(sp, batch, bh, default, aad) && !K.BatchVerifyMany(sp, batch[..3], bh, default, aad), "batch all");
+Refused(() => K.BatchMerge(bh, [bp[1][..^1]]), "broken proof");
 Refused(() => K.BatchSign(ss, Array.Empty<byte[]>()), "empty batch");
 var h = K.HashPassword("çok gizli");
 Check(K.VerifyPassword("çok gizli", h) && !K.VerifyPassword("cok gizli", h), "hash_password");

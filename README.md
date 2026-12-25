@@ -96,7 +96,9 @@ onlar yalnızca doğru parola ya da anahtarla açılarak doğrulanır.
   (`rekey`), ana anahtarla onaylı kartlar (`certify`, `seal --trust`).
 - **Gönderen imzası** şifrenin içinde (`--sign-with`, `--from`).
 - **Toplu imza** (kütüphane ve C arayüzü): çok sayıda mesaj tek hibrit imzayla imzalanır, mesaj başına
-  yalnızca SHA-512 Merkle kanıtı eklenir (1.024 mesajda 644, bir milyonda 1.284 bayt; tek imza 4.691 bayt).
+  yalnızca SHA-512 Merkle kanıtı eklenir (1.024 mesajda en çok 643, bir milyonda 1.284 bayt; tek imza 4.691 bayt).
+  Ortak başlık 4.728 bayttır. Mesajların hepsi elde ise (blok, güncelleme paketi) kanıt gerekmez; birkaçı
+  için kanıtlar birleştirilir, ortak düğümler bir kez yazılır.
   Güvenlik tek imzanınkiyle aynıdır: [FORMAT.md §6c](FORMAT.md#6c-toplu-imza-bir-hibrit-imza-mesaj-başına-merkle-kanıtı).
 - **Klasör şifreleme:** dosya adları ve yapı da gizli.
 - **İnkâr edilebilir dosya** (iki parola, iki içerik), **Reed–Solomon onarım verisi** (`--repair 5`),

@@ -27,7 +27,7 @@ pub mod ffi;
 
 /// Paylaşılan dosyaların ana kütüphanede std'den aldığı adlar.
 mod prelude {
-    pub use alloc::{boxed::Box, vec, vec::Vec};
+    pub use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
     /// Çipte iş parçacığı yoktur; bu yüzden gizli anahtar türü burada `Sync` değildir.
     pub use core::cell::OnceCell as OnceLock;
     /// Panik geri sarılmaz: `abort` çağrılır.

@@ -48,6 +48,13 @@ public final class KaotikTest {
         refused(() -> Kaotik.open(v.get("key"), v.get("sealed")), "open without the aad");
         check(Kaotik.batchVerify(v.get("batch_public"), v.get("batch_message"), v.get("batch_header"), v.get("batch_proof"), aad), "batchVerify");
         check(!Kaotik.batchVerify(v.get("batch_public"), msg, v.get("batch_header"), v.get("batch_proof"), aad), "batchVerify refuses");
+        byte[][] bm = new byte[3][];
+        for (int i = 0; i < 3; i++) {
+            bm[i] = ("blok 7 islem " + i).getBytes(StandardCharsets.UTF_8);
+        }
+        check(Kaotik.batchVerifyMany(v.get("batch_public"), bm, v.get("batch_header"), new byte[0], aad), "batchVerifyMany all");
+        check(Kaotik.batchVerifyMany(v.get("batch_public"), new byte[][] {bm[0], bm[2]}, v.get("batch_header"), v.get("batch_merged"), aad), "batchVerifyMany merged");
+        check(!Kaotik.batchVerifyMany(v.get("batch_public"), new byte[][] {bm[0], bm[1]}, v.get("batch_header"), v.get("batch_merged"), aad), "batchVerifyMany refuses");
 
         byte[] key = Kaotik.generateKey();
         check(key.length == 32 && !Arrays.equals(key, Kaotik.generateKey()), "generateKey");
@@ -60,11 +67,17 @@ public final class KaotikTest {
         check(Kaotik.verify(sig.publicKey(), msg, Kaotik.sign(sig.secret(), msg, aad), aad), "sign");
         byte[][] batch = {msg, new byte[0], "a\0b".getBytes(StandardCharsets.UTF_8), aad};
         Kaotik.Batch b = Kaotik.batchSign(sig.secret(), batch, aad);
-        check(b.header().length == 4792 && b.proofs().length == 4, "batchSign sizes");
+        check(b.header().length == 4728 && b.proofs().length == 4, "batchSign sizes");
         for (int i = 0; i < batch.length; i++) {
             check(Kaotik.batchVerify(sig.publicKey(), batch[i], b.header(), b.proofs()[i], aad), "batch " + i);
         }
         check(!Kaotik.batchVerify(sig.publicKey(), batch[0], b.header(), b.proofs()[1], aad), "batch proof of another message");
+        byte[] merged = Kaotik.batchMerge(b.header(), new byte[][] {b.proofs()[1], b.proofs()[3]});
+        check(merged.length < b.proofs()[1].length + b.proofs()[3].length, "batchMerge smaller");
+        check(Kaotik.batchVerifyMany(sig.publicKey(), new byte[][] {batch[1], batch[3]}, b.header(), merged, aad), "batchMerge verifies");
+        check(Kaotik.batchVerifyMany(sig.publicKey(), batch, b.header(), new byte[0], aad), "batch all");
+        check(!Kaotik.batchVerifyMany(sig.publicKey(), java.util.Arrays.copyOf(batch, 3), b.header(), new byte[0], aad), "batch all refuses part");
+        refused(() -> Kaotik.batchMerge(b.header(), new byte[][] {java.util.Arrays.copyOf(b.proofs()[1], b.proofs()[1].length - 1)}), "broken proof");
         refused(() -> Kaotik.batchSign(sig.secret(), new byte[0][], aad), "empty batch");
         String h = Kaotik.hashPassword("çok gizli");
         check(Kaotik.verifyPassword("çok gizli", h) && !Kaotik.verifyPassword("cok gizli", h), "hashPassword");

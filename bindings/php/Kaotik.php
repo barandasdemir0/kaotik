@@ -40,6 +40,10 @@ final class Kaotik
                                   const char *c, size_t cl, KaotikBuf *header_out, KaotikBuf *proofs_out);
         int32_t kaotik_batch_verify(const char *k, size_t kl, const char *m, size_t ml, const char *c, size_t cl,
                                     const char *h, size_t hl, const char *p, size_t pl);
+        int32_t kaotik_batch_verify_many(const char *k, size_t kl, const uint8_t *const *msgs, const size_t *lens, size_t count,
+                                         const char *c, size_t cl, const char *h, size_t hl, const char *p, size_t pl);
+        int32_t kaotik_batch_merge(const char *h, size_t hl, const uint8_t *const *proofs, const size_t *lens, size_t count,
+                                   KaotikBuf *out);
         int32_t kaotik_hash_password(const char *p, size_t pl, KaotikBuf *out);
         int32_t kaotik_verify_password(const char *p, size_t pl, const char *h, size_t hl);
         int32_t kaotik_encrypt_aes(const char *d, size_t dl, const char *p, size_t pl, KaotikBuf *out);
@@ -123,22 +127,12 @@ final class Kaotik
     public static function batchSign(string $secretKey, array $msgs, string $ctx = ""): array
     {
         $f = self::ffi();
-        $n = count($msgs);
-        $all = implode("", $msgs);
-        $buf = $f->new("uint8_t[" . max(strlen($all), 1) . "]");
-        FFI::memcpy($buf, $all, strlen($all));
-        $ptrs = $f->new("uint8_t *[" . max($n, 1) . "]");
-        $lens = $f->new("size_t[" . max($n, 1) . "]");
-        $at = 0;
-        foreach (array_values($msgs) as $i => $m) {
-            $ptrs[$i] = $m === "" ? null : $f->cast("uint8_t *", FFI::addr($buf[$at]));
-            $lens[$i] = strlen($m);
-            $at += strlen($m);
-        }
+        [$ptrs, $lens, $n, $keep] = self::cArray($msgs);
         $h = $f->new("KaotikBuf");
         $p = $f->new("KaotikBuf");
-        $rc = $f->kaotik_batch_sign($secretKey, strlen($secretKey), $f->cast("const uint8_t *const *", $ptrs), $lens, $n,
+        $rc = $f->kaotik_batch_sign($secretKey, strlen($secretKey), $ptrs, $lens, $n,
             $ctx, strlen($ctx), FFI::addr($h), FFI::addr($p));
+        unset($keep);
         try {
             if ($rc !== 0) {
                 throw new KaotikException($rc);
@@ -160,6 +154,57 @@ final class Kaotik
     public static function batchVerify(string $publicKey, string $msg, string $header, string $proof, string $ctx = ""): bool
     {
         return self::call("kaotik_batch_verify", 0, $publicKey, $msg, $ctx, $header, $proof) === 1;
+    }
+
+    /**
+     * C'nin (gösterici, uzunluk) dizileri. Dördüncü öge, göstericilerin baktığı bellek: çağrı bitene
+     * kadar tutulmalı.
+     * @param list<string> $items
+     */
+    private static function cArray(array $items): array
+    {
+        $f = self::ffi();
+        $n = count($items);
+        $all = implode("", $items);
+        $buf = $f->new("uint8_t[" . max(strlen($all), 1) . "]");
+        FFI::memcpy($buf, $all, strlen($all));
+        $ptrs = $f->new("uint8_t *[" . max($n, 1) . "]");
+        $lens = $f->new("size_t[" . max($n, 1) . "]");
+        $at = 0;
+        foreach (array_values($items) as $i => $m) {
+            $ptrs[$i] = $m === "" ? null : $f->cast("uint8_t *", FFI::addr($buf[$at]));
+            $lens[$i] = strlen($m);
+            $at += strlen($m);
+        }
+        return [$f->cast("const uint8_t *const *", $ptrs), $lens, $n, [$buf, $ptrs]];
+    }
+
+    /** Birkaç mesajı birleşik kanıtla; $proof boşsa toplu işin bütün mesajlarını (imza sırasıyla) kanıtsız doğrular. */
+    public static function batchVerifyMany(string $publicKey, array $msgs, string $header, string $proof = "", string $ctx = ""): bool
+    {
+        [$ptrs, $lens, $n, $keep] = self::cArray($msgs);
+        $rc = self::ffi()->kaotik_batch_verify_many($publicKey, strlen($publicKey), $ptrs, $lens, $n, $ctx, strlen($ctx),
+            $header, strlen($header), $proof, strlen($proof));
+        unset($keep);
+        return $rc === 1;
+    }
+
+    /** Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez). */
+    public static function batchMerge(string $header, array $proofs): string
+    {
+        $f = self::ffi();
+        [$ptrs, $lens, $n, $keep] = self::cArray($proofs);
+        $o = $f->new("KaotikBuf");
+        $rc = $f->kaotik_batch_merge($header, strlen($header), $ptrs, $lens, $n, FFI::addr($o));
+        unset($keep);
+        try {
+            if ($rc !== 0) {
+                throw new KaotikException($rc);
+            }
+            return FFI::string($o->ptr, $o->len);
+        } finally {
+            $f->kaotik_buf_free(FFI::addr($o));
+        }
     }
 
     /** Argon2id PHC dizesi. */

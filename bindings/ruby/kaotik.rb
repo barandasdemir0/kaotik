@@ -84,17 +84,31 @@ module Kaotik
   BATCH_SIGN = Fiddle::Function.new(LIB["kaotik_batch_sign"], [P, N, P, P, N, P, N, P, P], Fiddle::TYPE_INT)
 
   # Toplu imza: mesajlar tek hibrit imzayla imzalanır. [ortak başlık, mesajların sırasıyla kanıtları].
-  def self.batch_sign(secret_key, msgs, ctx = "")
-    msgs = msgs.map(&:b)
-    blob = msgs.join.b
+  BATCH_VERIFY_MANY = Fiddle::Function.new(LIB["kaotik_batch_verify_many"], [P, N, P, P, N, P, N, P, N, P, N], Fiddle::TYPE_INT)
+  BATCH_MERGE = Fiddle::Function.new(LIB["kaotik_batch_merge"], [P, N, P, P, N, P], Fiddle::TYPE_INT)
+
+  # C'nin (gösterici, uzunluk) dizileri; bayt dizileri blok süresince yan yana durur.
+  def self.with_array(items)
+    items = items.map(&:b)
+    blob = items.join.b
     base = Fiddle::Pointer[blob]
-    offs = msgs.each_with_object([0]) { |m, a| a << a.last + m.bytesize }
+    offs = items.each_with_object([0]) { |m, a| a << a.last + m.bytesize }
     ptrs = offs[0...-1].map { |o| (base + o).to_i }.pack("J*")
-    lens = msgs.map(&:bytesize).pack("J*")
-    bufs = Array.new(2) { Fiddle::Pointer.malloc(BUF, Fiddle::RUBY_FREE).tap { |b| b[0, BUF] = "\0" * BUF } }
+    lens = items.map(&:bytesize).pack("J*")
+    yield ptrs.empty? ? 0 : ptrs, lens.empty? ? 0 : lens, items.size
+  end
+  private_class_method :with_array
+
+  def self.buffers(count) = Array.new(count) { Fiddle::Pointer.malloc(BUF, Fiddle::RUBY_FREE).tap { |b| b[0, BUF] = "\0" * BUF } }
+  private_class_method :buffers
+
+  def self.bytes(s) = s.empty? ? 0 : s
+  private_class_method :bytes
+
+  def self.batch_sign(secret_key, msgs, ctx = "")
+    bufs = buffers(2)
     key, c = secret_key.b, ctx.b
-    rc = BATCH_SIGN.call(key, key.bytesize, ptrs.empty? ? 0 : ptrs, lens.empty? ? 0 : lens, msgs.size,
-                         c.empty? ? 0 : c, c.bytesize, *bufs)
+    rc = with_array(msgs) { |ptrs, lens, n| BATCH_SIGN.call(key, key.bytesize, ptrs, lens, n, bytes(c), c.bytesize, *bufs) }
     begin
       raise Error, rc unless rc.zero?
 
@@ -112,6 +126,29 @@ module Kaotik
   end
 
   def self.batch_verify(public_key, msg, header, proof, ctx = "") = call(:batch_verify, 0, public_key, msg, ctx, header, proof) == 1
+
+  # Birkaç mesajı birleşik kanıtla; proof boşsa toplu işin bütün mesajlarını (imza sırasıyla) kanıtsız doğrular.
+  def self.batch_verify_many(public_key, msgs, header, proof = "", ctx = "")
+    k, h, p, c = public_key.b, header.b, proof.b, ctx.b
+    with_array(msgs) do |ptrs, lens, n|
+      BATCH_VERIFY_MANY.call(bytes(k), k.bytesize, ptrs, lens, n, bytes(c), c.bytesize, bytes(h), h.bytesize, bytes(p), p.bytesize)
+    end == 1
+  end
+
+  # Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez).
+  def self.batch_merge(header, proofs)
+    out = buffers(1)[0]
+    h = header.b
+    rc = with_array(proofs) { |ptrs, lens, n| BATCH_MERGE.call(bytes(h), h.bytesize, ptrs, lens, n, out) }
+    begin
+      raise Error, rc unless rc.zero?
+
+      ptr, len = out[0, BUF].unpack("J2")
+      Fiddle::Pointer.new(ptr)[0, len]
+    ensure
+      FREE.call(out)
+    end
+  end
 
   # Argon2id PHC dizesi.
   def self.hash_password(password) = call(:hash_password, 1, password).force_encoding(Encoding::UTF_8)

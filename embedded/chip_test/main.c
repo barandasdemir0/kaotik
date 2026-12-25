@@ -163,6 +163,18 @@ int main(void) {
     RUN("batch_verify", kaotik_batch_verify(B(SIGN_PK), B(BATCH_MSG), B(AAD), B(BATCH_HEADER), B(BATCH_PROOF)) == 1);
     RUN("batch_verify_refuses_other_proof",
         kaotik_batch_verify(B(SIGN_PK), B(BATCH_MSG), B(AAD), B(BATCH_HEADER), B(BATCH_OTHER_PROOF)) == 0);
+    {
+        const uint8_t *all[] = {BATCH_PART0, BATCH_PART1, BATCH_MSG, BATCH_PART3};
+        const size_t all_len[] = {sizeof BATCH_PART0, sizeof BATCH_PART1, sizeof BATCH_MSG, sizeof BATCH_PART3};
+        RUN("batch_verify_all_without_proof",
+            kaotik_batch_verify_many(B(SIGN_PK), all, all_len, 4, B(AAD), B(BATCH_HEADER), NULL, 0) == 1);
+        RUN("batch_verify_all_refuses_three",
+            kaotik_batch_verify_many(B(SIGN_PK), all, all_len, 3, B(AAD), B(BATCH_HEADER), NULL, 0) == 0);
+        RUN("batch_verify_two_with_merged_proof",
+            kaotik_batch_verify_many(B(SIGN_PK), all + 1, all_len + 1, 2, B(AAD), B(BATCH_HEADER), B(BATCH_MERGED)) == 1);
+        RUN("batch_verify_merged_refuses_other_pair",
+            kaotik_batch_verify_many(B(SIGN_PK), all + 2, all_len + 2, 2, B(AAD), B(BATCH_HEADER), B(BATCH_MERGED)) == 0);
+    }
     RUN("slh_verify", kaotik_slh_verify(B(SLH_PK), B(MSG), B(AAD), SLH_SIG, sizeof SLH_SIG) == 1);
     SECRET("slh_keypair", kaotik_slh_keypair(&sk, &pk) == KAOTIK_OK);
     kaotik_buf_free(&sk);

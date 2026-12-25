@@ -94,6 +94,10 @@ public final class Kaotik {
     private static final MethodHandle BATCH_SIGN = handle("kaotik_batch_sign", FunctionDescriptor.of(JAVA_INT,
             ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
     private static final MethodHandle BATCH_VERIFY = fn("kaotik_batch_verify", 5, 0);
+    private static final MethodHandle BATCH_VERIFY_MANY = handle("kaotik_batch_verify_many", FunctionDescriptor.of(JAVA_INT,
+            ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG));
+    private static final MethodHandle BATCH_MERGE = handle("kaotik_batch_merge", FunctionDescriptor.of(JAVA_INT,
+            ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
     private static final MethodHandle HASH_PASSWORD = fn("kaotik_hash_password", 1, 1);
     private static final MethodHandle VERIFY_PASSWORD = fn("kaotik_verify_password", 2, 0);
     private static final MethodHandle ENCRYPT_AES = fn("kaotik_encrypt_aes", 2, 1);
@@ -242,13 +246,8 @@ public final class Kaotik {
     public static Batch batchSign(byte[] secretKey, byte[][] messages, byte[] ctx) {
         int n = messages.length;
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment ptrs = arena.allocate(ADDRESS, Math.max(n, 1));
-            MemorySegment lens = arena.allocate(JAVA_LONG, Math.max(n, 1));
-            for (int i = 0; i < n; i++) {
-                MemorySegment m = messages[i].length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, messages[i]);
-                ptrs.setAtIndex(ADDRESS, i, m);
-                lens.setAtIndex(JAVA_LONG, i, messages[i].length);
-            }
+            MemorySegment[] arr = array(arena, messages);
+            MemorySegment ptrs = arr[0], lens = arr[1];
             MemorySegment key = arena.allocateFrom(JAVA_BYTE, secretKey);
             MemorySegment c = ctx.length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, ctx);
             MemorySegment h = arena.allocate(BUF), p = arena.allocate(BUF);
@@ -282,6 +281,55 @@ public final class Kaotik {
 
     public static boolean batchVerify(byte[] publicKey, byte[] msg, byte[] header, byte[] proof, byte[] ctx) {
         return yes(BATCH_VERIFY, publicKey, msg, ctx, header, proof);
+    }
+
+    /** C'nin (gösterici, uzunluk) dizileri. */
+    private static MemorySegment[] array(Arena arena, byte[][] items) {
+        MemorySegment ptrs = arena.allocate(ADDRESS, Math.max(items.length, 1));
+        MemorySegment lens = arena.allocate(JAVA_LONG, Math.max(items.length, 1));
+        for (int i = 0; i < items.length; i++) {
+            ptrs.setAtIndex(ADDRESS, i, items[i].length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, items[i]));
+            lens.setAtIndex(JAVA_LONG, i, items[i].length);
+        }
+        return new MemorySegment[] {ptrs, lens};
+    }
+
+    private static MemorySegment bytes(Arena arena, byte[] b) {
+        return b.length == 0 ? MemorySegment.NULL : arena.allocateFrom(JAVA_BYTE, b);
+    }
+
+    /** Birkaç mesajı birleşik kanıtla; proof boşsa toplu işin bütün mesajlarını (imza sırasıyla) kanıtsız doğrular. */
+    public static boolean batchVerifyMany(byte[] publicKey, byte[][] messages, byte[] header, byte[] proof, byte[] ctx) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment[] m = array(arena, messages);
+            return (int) BATCH_VERIFY_MANY.invokeExact(bytes(arena, publicKey), (long) publicKey.length, m[0], m[1],
+                    (long) messages.length, bytes(arena, ctx), (long) ctx.length, bytes(arena, header), (long) header.length,
+                    bytes(arena, proof), (long) proof.length) == 1;
+        } catch (Throwable t) {
+            throw new IllegalStateException(t);
+        }
+    }
+
+    /** Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez). */
+    public static byte[] batchMerge(byte[] header, byte[][] proofs) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment[] m = array(arena, proofs);
+            MemorySegment out = arena.allocate(BUF);
+            int rc;
+            try {
+                rc = (int) BATCH_MERGE.invokeExact(bytes(arena, header), (long) header.length, m[0], m[1], (long) proofs.length, out);
+            } catch (Throwable t) {
+                throw new IllegalStateException(t);
+            }
+            try {
+                if (rc != 0) {
+                    throw new KaotikException(rc);
+                }
+                return bufBytes(out);
+            } finally {
+                free(out);
+            }
+        }
     }
 
     private static byte[] bufBytes(MemorySegment buf) {
