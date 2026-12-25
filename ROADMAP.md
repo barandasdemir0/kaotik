@@ -41,7 +41,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,
       `archive`, `cert`, `paper`, `shamir`, `lib`, `stream`, `password`, `passhash`, `signfile`,
       `hashsig`, `keystore`, `crypto`, `entropy`, `ratchet`, `timelock`, `repair`, `group`, `qr`, `date`,
-      `par`, `memlock` tarandı ve boşluklar testle kapatıldı. Kalan atlananlar eşdeğer (sonucu değiştirmeyen
+      `par`, `memlock`, `format` tarandı ve boşluklar testle kapatıldı. Kalan atlananlar eşdeğer (sonucu değiştirmeyen
       sınır ya da işleç, ör. ayrık bitlerde `|` → `^`, `% 2` içinde `+` → `-`) ya da yalnızca Kani'nin
       çalıştırdığı kanıt işlevleri.
 - [x] Eski biçimlerin sabit dosyalarla uyumluluk testi; bayt düzeyinde biçim belgesi ve onu
@@ -52,8 +52,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ## Sürenler
 
-- [ ] Mutasyon testi, kalan: `format` (ikinci geçiş, kullanan modüllerin testleriyle); `memlock`'un
-      Windows'a özgü kolu Windows'ta.
+- [ ] Mutasyon testi: `memlock`'un Windows'a özgü kolu (yalnızca Windows'ta derlenir) Windows'ta.
 
 ## Dış gelişmelere bağlı
 
