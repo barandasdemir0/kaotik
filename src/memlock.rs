@@ -234,7 +234,7 @@ mod tests {
 
     /// Bırakılan tampon sayfa sayacından düşer (kilit kalkar). 1 MiB'lik tampon ayrıcı tarafından ayrı
     /// eşlenir: sayfalarını başka testin tamponu paylaşmaz.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(unix, not(miri)))]
     #[test]
     fn dropping_the_only_user_unlocks_its_pages() {
         let b = Locked::new(Zeroizing::new(vec![3u8; 1 << 20]));
@@ -245,7 +245,8 @@ mod tests {
         let size = sys::page_size();
         let (first, last) = (b.as_ptr() as usize / size, (b.as_ptr() as usize + (1 << 20) - 1) / size);
         let held = |pg| PAGES.lock().unwrap().get(&pg).copied();
-        assert!(kernel_says_locked(b.as_ptr() as usize) && held(first) == Some(1) && held(last) == Some(1));
+        // Çekirdeğin gördüğü kilit üstteki testlerde; burada sayaç (ASan `mlock`'u yutar ama sayaç yine işler).
+        assert_eq!((held(first), held(last)), (Some(1), Some(1)));
         drop(b);
         assert_eq!((held(first), held(last)), (None, None));
     }
