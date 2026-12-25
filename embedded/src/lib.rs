@@ -1,6 +1,6 @@
 //! Kaotik'in hibrit çekirdeği, işletim sistemi olmayan çipler için (`no_std` + `alloc`).
 //!
-//! `hybrid`, `stealth` ve `hashsig` ana kütüphanenin **aynı dosyalarıdır**: çipte şifrelenen bilgisayarda
+//! `hybrid`, `stealth`, `hashsig` ve `batchsig` ana kütüphanenin **aynı dosyalarıdır**: çipte şifrelenen bilgisayarda
 //! açılır, bilgisayarda imzalanan çipte doğrulanır.
 //!
 //! Rastgelelik çipe özeldir ve bağlama sırasında istenir: program [`kaotik_random`]'ı tanımlamazsa
@@ -8,6 +8,8 @@
 #![no_std]
 extern crate alloc;
 
+#[path = "../../src/batchsig.rs"]
+pub mod batchsig;
 mod crypto;
 mod error;
 #[path = "../../src/hashsig.rs"]
@@ -25,7 +27,7 @@ pub mod ffi;
 
 /// Paylaşılan dosyaların ana kütüphanede std'den aldığı adlar.
 mod prelude {
-    pub use alloc::{boxed::Box, vec, vec::Vec};
+    pub use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
     /// Çipte iş parçacığı yoktur; bu yüzden gizli anahtar türü burada `Sync` değildir.
     pub use core::cell::OnceCell as OnceLock;
     /// Panik geri sarılmaz: `abort` çağrılır.

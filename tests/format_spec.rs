@@ -152,3 +152,123 @@ fn fresh_v12_file_opens_with_the_published_spec() {
     let (got, _) = parse_frames(&open_v12_by_spec(&ct, PASSWORD));
     assert_eq!(got, data);
 }
+
+/// FORMAT.md §6d: `msg.batch` kütüphanenin doğrulayıcısı olmadan, belgedeki adımlarla doğrulanır.
+/// ML-DSA imzası başka bir uygulamayla (RustCrypto `ml-dsa`) denetlenir.
+#[test]
+fn batch_signature_verifies_by_spec() {
+    use sha2::Sha512;
+    let file = std::fs::read(format!("{FX}/msg.batch")).unwrap();
+    let (header, mut rest) = file.split_at(4728);
+    let mut proofs = Vec::new();
+    while !rest.is_empty() {
+        let k = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        proofs.push(&rest[4..4 + k]);
+        rest = &rest[4 + k..];
+    }
+    assert_eq!(header[0], 1);
+    let n = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+    let (salt, sig) = (&header[5..37], &header[37..]);
+    assert_eq!((n, proofs.len()), (5, 5));
+
+    let h = |parts: &[&[u8]]| -> Vec<u8> {
+        let mut d = Sha512::new();
+        parts.iter().for_each(|p| d.update(p));
+        d.finalize().to_vec()
+    };
+    let leaf = |i: usize| h(&[&[0], b"kaotik-batch-v1", salt, &(i as u32).to_be_bytes(), format!("kaotik batch fixture {i}").as_bytes()]);
+    let node = |k: usize, j: usize, a: &[u8], b: &[u8]| h(&[&[1], b"kaotik-batch-v1", salt, &[k as u8], &(j as u32).to_be_bytes(), a, b]);
+    // Ağacın tamamı belgedeki kuralla: tek kalan düğüm aynen üst katmana geçer.
+    let mut layer: Vec<Vec<u8>> = (0..n).map(leaf).collect();
+    let mut k = 0;
+    while layer.len() > 1 {
+        k += 1;
+        layer = layer.chunks(2).enumerate().map(|(j, c)| if c.len() == 2 { node(k, j, &c[0], &c[1]) } else { c[0].clone() }).collect();
+    }
+    let root = layer[0].clone();
+
+    // Kanıt: varint k ‖ varint sıra farkları ‖ düğümler; düğümler belgedeki sırayla tüketilir.
+    let from_proof = |p: &[u8]| -> Vec<u8> {
+        let varint = |b: &mut &[u8]| {
+            let (mut v, mut s) = (0usize, 0);
+            loop {
+                let x = b[0];
+                *b = &b[1..];
+                v |= ((x & 0x7f) as usize) << s;
+                s += 7;
+                if x & 0x80 == 0 {
+                    return v;
+                }
+            }
+        };
+        let mut b = p;
+        let count = varint(&mut b);
+        let mut known = Vec::new();
+        let mut next = 0;
+        for _ in 0..count {
+            let i = next + varint(&mut b);
+            known.push((i, leaf(i)));
+            next = i + 1;
+        }
+        let (nodes, extra) = b.as_chunks::<64>();
+        assert!(extra.is_empty());
+        let mut nodes = nodes.iter();
+        let (mut len, mut level) = (n, 0);
+        while len > 1 {
+            let mut up = Vec::new();
+            let mut t = 0;
+            while t < known.len() {
+                let (j, x) = &known[t];
+                if j % 2 == 1 {
+                    up.push((j / 2, node(level + 1, j / 2, &nodes.next().unwrap()[..], x)));
+                } else if known.get(t + 1).is_some_and(|y| y.0 == j + 1) {
+                    up.push((j / 2, node(level + 1, j / 2, x, &known[t + 1].1)));
+                    t += 1;
+                } else if j + 1 < len {
+                    up.push((j / 2, node(level + 1, j / 2, x, &nodes.next().unwrap()[..])));
+                } else {
+                    up.push((j / 2, x.clone()));
+                }
+                t += 1;
+            }
+            known = up;
+            len = len.div_ceil(2);
+            level += 1;
+        }
+        assert!(nodes.next().is_none());
+        known.remove(0).1
+    };
+    for p in &proofs {
+        assert_eq!(from_proof(p), root);
+    }
+    // Kanıt uzunlukları: n = 5'te 0–3'ün üç kardeşi var, 4'ün yalnızca bir (iki katmanda tek kalır).
+    let lens: Vec<usize> = proofs.iter().map(|p| p.len()).collect();
+    assert_eq!(lens, [194, 194, 194, 194, 66]);
+    let root_msg = [&header[..37], &root].concat();
+
+    // İmza: ROOT_SUITE || |bağlam| || bağlam || kök_iletisi, ML-DSA bağlamı = bağlam.
+    let ctx = b"fixture";
+    let bound = [&b"KAOTIK-BATCH-v1/Ed25519+MLDSA87/SHA512-Merkle"[..], &[ctx.len() as u8], ctx, &root_msg].concat();
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]).verifying_key();
+    assert!(ed.verify_strict(&bound, &ed25519_dalek::Signature::from_slice(&sig[..64]).unwrap()).is_ok());
+    use ml_dsa::{ExpandedSigningKey, MlDsa87};
+    let vk = ExpandedSigningKey::<MlDsa87>::from_seed(&[0x22u8; 32].into()).verifying_key();
+    let ml = ml_dsa::Signature::<MlDsa87>::decode(sig[64..].try_into().unwrap()).unwrap();
+    assert!(vk.verify_with_context(&bound, ctx, &ml));
+
+    // Kütüphane de aynı dosyayı kabul eder; sıradan imza olarak kabul etmez.
+    let key = [ed.to_bytes().as_slice(), &vk.encode()[..]].concat();
+    let vk = kaotik::hybrid::HybridVerifyingKey::from_bytes(&key).unwrap();
+    let msgs: Vec<Vec<u8>> = (0..n).map(|i| format!("kaotik batch fixture {i}").into_bytes()).collect();
+    for (i, p) in proofs.iter().enumerate() {
+        assert!(kaotik::batchsig::verify(&vk, &msgs[i], ctx, header, p), "{i}");
+        assert!(!kaotik::batchsig::verify(&vk, &msgs[i], b"fixturE", header, p));
+    }
+    assert!(!vk.verify(&root_msg, ctx, sig));
+    // Kütüphanenin birleştirdiği kanıt belgedeki kuralla aynı köke varır; bütün mesajlar kanıtsız doğrulanır.
+    let merged = kaotik::batchsig::merge_proofs(header, &[proofs[1], proofs[2], proofs[4]]).unwrap();
+    assert_eq!(merged.len(), 4 + 2 * 64);
+    assert_eq!(from_proof(&merged), root);
+    let all: Vec<&[u8]> = msgs.iter().map(|m| &m[..]).collect();
+    assert!(kaotik::batchsig::VerifiedBatch::open_all(&vk, ctx, header, &all).is_some());
+}

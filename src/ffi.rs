@@ -405,6 +405,82 @@ mod tests {
         }
     }
 
+    /// Toplu imza C arayüzü: imzala, tek tek / birleşik / kanıtsız doğrula, birleştir, hatalı girdiler.
+    #[test]
+    fn ffi_batch_signatures() {
+        unsafe {
+            let (rc, [spk, ssk]) = call(|[p, s]| kaotik_sign_keypair(s, p));
+            assert_eq!(rc, KAOTIK_OK);
+            let msgs: [&[u8]; 5] = [b"a", b"", b"ccc", b"d", b"e"];
+            let ptrs: Vec<*const u8> = msgs.iter().map(|m| if m.is_empty() { ptr::null() } else { m.as_ptr() }).collect();
+            let lens: Vec<usize> = msgs.iter().map(|m| m.len()).collect();
+            let ctx = b"ctx";
+            let sign = |count: usize, ptrs: *const *const u8, lens: *const usize, ctx: &[u8]| {
+                call(|[h, p]| kaotik_batch_sign(ssk.as_ptr(), ssk.len(), ptrs, lens, count, ctx.as_ptr(), ctx.len(), h, p))
+            };
+            let (rc, [header, blob]) = sign(5, ptrs.as_ptr(), lens.as_ptr(), ctx);
+            assert_eq!((rc, header.len()), (KAOTIK_OK, crate::batchsig::HEADER_LEN));
+            let mut proofs = Vec::new();
+            let mut rest = &blob[..];
+            while !rest.is_empty() {
+                let k = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                proofs.push(rest[4..4 + k].to_vec());
+                rest = &rest[4 + k..];
+            }
+            assert_eq!(proofs.len(), 5);
+            let one = |m: &[u8], c: &[u8], h: &[u8], p: &[u8]| {
+                kaotik_batch_verify(spk.as_ptr(), spk.len(), m.as_ptr(), m.len(), c.as_ptr(), c.len(), h.as_ptr(), h.len(), p.as_ptr(), p.len())
+            };
+            let vk = hybrid::HybridVerifyingKey::from_bytes(&spk).unwrap();
+            for (i, m) in msgs.iter().enumerate() {
+                assert_eq!(one(m, ctx, &header, &proofs[i]), 1, "{i}");
+                assert!(crate::batchsig::verify(&vk, m, ctx, &header, &proofs[i]));
+                assert_eq!(one(m, b"ctY", &header, &proofs[i]), 0);
+                assert_eq!(one(m, ctx, &header, &proofs[(i + 1) % 5]), 0);
+            }
+            // Hatalı imzalama girdileri: boş, NULL diziler, fazla mesaj, iç bağlam, bozuk anahtar.
+            assert_eq!(sign(0, ptrs.as_ptr(), lens.as_ptr(), ctx).0, KAOTIK_ERR_ARG);
+            assert_eq!(sign(5, ptr::null(), lens.as_ptr(), ctx).0, KAOTIK_ERR_ARG);
+            assert_eq!(sign(5, ptrs.as_ptr(), ptr::null(), ctx).0, KAOTIK_ERR_ARG);
+            assert_eq!(sign(crate::batchsig::MAX_BATCH + 1, ptrs.as_ptr(), lens.as_ptr(), ctx).0, KAOTIK_ERR_ARG);
+            let null_msg = [ptr::null::<u8>()];
+            assert_eq!(sign(1, null_msg.as_ptr(), [3usize].as_ptr(), ctx).0, KAOTIK_ERR_ARG);
+            assert_eq!(sign(1, null_msg.as_ptr(), [0usize].as_ptr(), ctx).0, KAOTIK_OK);
+            assert_eq!(sign(5, ptrs.as_ptr(), lens.as_ptr(), &[7u8; 256]).0, KAOTIK_ERR_CRYPTO);
+            assert_eq!(call(|[h, p]| kaotik_batch_sign(ssk.as_ptr(), 5, ptrs.as_ptr(), lens.as_ptr(), 5, ptr::null(), 0, h, p)).0, KAOTIK_ERR_CRYPTO);
+
+            let many = |idx: &[usize], proof: &[u8]| {
+                let p: Vec<*const u8> = idx.iter().map(|&i| ptrs[i]).collect();
+                let l: Vec<usize> = idx.iter().map(|&i| lens[i]).collect();
+                kaotik_batch_verify_many(spk.as_ptr(), spk.len(), p.as_ptr(), l.as_ptr(), idx.len(), ctx.as_ptr(), ctx.len(), header.as_ptr(), header.len(), proof.as_ptr(), proof.len())
+            };
+            let merge = |list: &[&[u8]]| {
+                let p: Vec<*const u8> = list.iter().map(|x| x.as_ptr()).collect();
+                let l: Vec<usize> = list.iter().map(|x| x.len()).collect();
+                call(|[o]| kaotik_batch_merge(header.as_ptr(), header.len(), p.as_ptr(), l.as_ptr(), list.len(), o))
+            };
+            assert_eq!(many(&[0, 1, 2, 3, 4], &[]), 1);
+            assert_eq!(many(&[0, 1, 2, 3], &[]), 0);
+            assert_eq!(many(&[0, 2, 1, 3, 4], &[]), 0);
+            assert_eq!(many(&[], &[]), 0);
+            let (rc, [merged]) = merge(&[&proofs[1], &proofs[3]]);
+            assert_eq!(rc, KAOTIK_OK);
+            assert!(merged.len() < proofs[1].len() + proofs[3].len());
+            assert_eq!(many(&[1, 3], &merged), 1);
+            assert_eq!(many(&[1, 2], &merged), 0);
+            assert_eq!(many(&[3], &proofs[3]), 1);
+            assert_eq!(kaotik_batch_verify_many(spk.as_ptr(), spk.len(), ptr::null(), lens.as_ptr(), 5, ctx.as_ptr(), 3, header.as_ptr(), header.len(), ptr::null(), 0), 0);
+            // Birleştirme hataları: kırık kanıt, boş liste, NULL dizi, fazla kanıt.
+            assert_eq!(merge(&[&proofs[1][..proofs[1].len() - 1]]).0, KAOTIK_ERR_ARG);
+            assert_eq!(merge(&[]).0, KAOTIK_ERR_ARG);
+            assert_eq!(call(|[o]| kaotik_batch_merge(header.as_ptr(), header.len(), ptr::null(), lens.as_ptr(), 1, o)).0, KAOTIK_ERR_ARG);
+            let max: Vec<&[u8]> = vec![&proofs[4][..]; crate::batchsig::MAX_BATCH];
+            assert_eq!(merge(&max), (KAOTIK_OK, [proofs[4].clone()]));
+            let over: Vec<&[u8]> = vec![&proofs[4][..]; crate::batchsig::MAX_BATCH + 1];
+            assert_eq!(merge(&over).0, KAOTIK_ERR_ARG);
+        }
+    }
+
     #[test]
     fn ffi_group() {
         unsafe {

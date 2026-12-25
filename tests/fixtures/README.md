@@ -24,6 +24,7 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `msg.v2.kpq` | `seal`, üç alıcı (`test2.key`, `test.key`, `test3` payları) | bu sürüm |
 | `msg.v3.kpq` | `seal` v3, iki alıcı (`test2.key`, `test.key`), `test.sigkey` ile imzalı | bu sürüm |
 | `test.sigkey/.sigpub` | üçlü imza test anahtarı | bu sürüm |
+| `msg.batch` | toplu imza (FORMAT.md §6d): başlık ve `kaotik batch fixture 0` … `4` iletilerinin kanıtları (`u32 uzunluk ‖ kanıt`, kanıt biçimi FORMAT.md §6d), bağlam `fixture`; hibrit gizli anahtar `0x11 × 32 ‖ 0x22 × 32` (yalnızca sınama) | bu sürüm |
 | `test4.key/.pub/.words` | v2 (tohumlu) anahtar, v2 kartı ve 27 kelimelik kâğıt yedeği | bu sürüm |
 | `test4.strong.key` | test4 gizli anahtarı, güçlü Argon2id profiliyle (2 GiB, `--protect --strong-kdf`) kilitli KKEY | bu sürüm |
 | `test4.v3.pub` | aynı anahtarın v3 kartı (HQC-256 dahil; `kaotik card` / `paper-restore` çıktısı) | bu sürüm |

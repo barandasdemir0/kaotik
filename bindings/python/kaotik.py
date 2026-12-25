@@ -48,6 +48,10 @@ for _name, _args in {
     "kaotik_slh_keypair": [_B, _B],
     "kaotik_slh_sign": [_P, _N, _P, _N, _P, _N, _B],
     "kaotik_slh_verify": [_P, _N, _P, _N, _P, _N, _P, _N],
+    "kaotik_batch_sign": [_P, _N, ctypes.POINTER(_P), ctypes.POINTER(_N), _N, _P, _N, _B, _B],
+    "kaotik_batch_verify": [_P, _N, _P, _N, _P, _N, _P, _N, _P, _N],
+    "kaotik_batch_verify_many": [_P, _N, ctypes.POINTER(_P), ctypes.POINTER(_N), _N, _P, _N, _P, _N, _P, _N],
+    "kaotik_batch_merge": [_P, _N, ctypes.POINTER(_P), ctypes.POINTER(_N), _N, _B],
 }.items():
     _f = getattr(_lib, _name)
     _f.argtypes = _args
@@ -153,3 +157,40 @@ def slh_sign(secret_key: bytes, msg: bytes, ctx: bytes = b"") -> bytes:
 
 def slh_verify(public_key: bytes, msg: bytes, sig: bytes, ctx: bytes = b"") -> bool:
     return _lib.kaotik_slh_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx), sig, len(sig)) == 1
+
+
+def batch_sign(secret_key: bytes, msgs, ctx: bytes = b""):
+    """Mesajları tek hibrit imzayla imzalar: (ortak başlık, mesaj sırasıyla kanıtlar)."""
+    ptrs, lens, n = _array(msgs)
+    header, blob = _call(_lib.kaotik_batch_sign, secret_key, len(secret_key), ptrs, lens, n, ctx, len(ctx), outs=2)
+    proofs, i = [], 0
+    while i < len(blob):
+        k = int.from_bytes(blob[i:i + 4], "big")
+        proofs.append(blob[i + 4:i + 4 + k])
+        i += 4 + k
+    return header, proofs
+
+
+def batch_verify(public_key: bytes, msg: bytes, header: bytes, proof: bytes, ctx: bytes = b"") -> bool:
+    return _lib.kaotik_batch_verify(public_key, len(public_key), msg, len(msg), ctx, len(ctx),
+                                    header, len(header), proof, len(proof)) == 1
+
+
+def batch_verify_many(public_key: bytes, msgs, header: bytes, proof: bytes = b"", ctx: bytes = b"") -> bool:
+    """Birkaç mesajı birleşik kanıtla doğrular; `proof` boşsa toplu işin bütün mesajlarını
+    (imzalandıkları sırayla) kanıtsız."""
+    ptrs, lens, n = _array(msgs)
+    return _lib.kaotik_batch_verify_many(public_key, len(public_key), ptrs, lens, n, ctx, len(ctx),
+                                         header, len(header), proof, len(proof)) == 1
+
+
+def batch_merge(header: bytes, proofs) -> bytes:
+    """Aynı toplu işin kanıtlarını tek kanıtta birleştirir (ortak düğümler bir kez)."""
+    ptrs, lens, n = _array(proofs)
+    return _call(_lib.kaotik_batch_merge, header, len(header), ptrs, lens, n)
+
+
+def _array(items):
+    items = [bytes(x) for x in items]
+    n = len(items)
+    return (_P * n)(*items), (_N * n)(*map(len, items)), n

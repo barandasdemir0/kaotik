@@ -21,7 +21,8 @@ belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve
 5. [Anahtarlı dosya: seal v4 (etiketsiz)](#5-anahtarlı-dosya-seal-v4), [seal v5 (üç aile)](#5b-anahtarlı-dosya-seal-v5-üç-matematik-ailesi)
    ve [seal v6/v7 (dosya anahtarına bağlı)](#5c-anahtarlı-dosya-seal-v6--v7-dosya-anahtarına-bağlı)
 6. [Açık anahtar kartı ve sertifika](#6-açık-anahtar-kartı-ve-sertifika), [TPM'e mühürlü gizli anahtar](#6b-tpme-mühürlü-gizli-anahtar-ktpm),
-   [tek parça kutu ve KKEY](#6c-tek-parça-kutu-ve-parolalı-gizli-anahtar-kkey)
+   [tek parça kutu ve KKEY](#6c-tek-parça-kutu-ve-parolalı-gizli-anahtar-kkey),
+   [toplu imza](#6d-toplu-imza-bir-hibrit-imza-mesaj-başına-merkle-kanıtı)
 7. [Klasör arşivi (KDIR v2)](#7-klasör-arşivi-kdir-v2)
 8. [Onarım verisi (.krep)](#8-onarım-verisi-krep)
 9. [Zaman kilidi (.ktl)](#9-zaman-kilidi-ktl)
@@ -384,6 +385,52 @@ başlık = "KKEY" || 1 || tuz(32) || m(u32 BE, KiB) || t(u32 BE) || p(u32 BE)
 dosya  = başlık || kutu(Argon2id(parola, tuz, m, t, p), AAD = başlık, gizli dosya)
 ```
 
+## 6d. Toplu imza (bir hibrit imza, mesaj başına Merkle kanıtı)
+
+`src/batchsig.rs`. `n` mesaj (1 ≤ n ≤ 2^20) tek hibrit imzayla (Ed25519 + ML-DSA-87) imzalanır.
+Tamsayılar büyük sonludur, `H` = SHA-512 (64 bayt), `tuz` toplu iş başına 32 rastgele bayttır.
+
+```
+yaprak(i)        = H(0x00 || "kaotik-batch-v1" || tuz || u32 i || mesaj_i)
+düğüm(k, j, a, b) = H(0x01 || "kaotik-batch-v1" || tuz || u8 k || u32 j || a || b)
+```
+
+Katman 0 yapraklardır. Katman `k`'nin `j`. düğümü, katman `k − 1`'in `2j` ve `2j + 1`. düğümlerinin
+`düğüm(k, j, …)`'sidir; katmanın sonunda tek kalan düğüm özetlenmeden aynen bir üst katmana geçer.
+Tek düğüm kalınca o köktür (`n = 1`'de kök yapraktır).
+
+```
+kök_iletisi = 1 || u32 n || tuz || kök                                  (101 bayt; saklanmaz)
+başlık      = 1 || u32 n || tuz || imza                                  (4728 bayt)
+imza        = hibrit imza(ROOT_SUITE || u8 |bağlam| || bağlam || kök_iletisi), ML-DSA bağlamı = bağlam
+ROOT_SUITE  = "KAOTIK-BATCH-v1/Ed25519+MLDSA87/SHA512-Merkle"
+kanıt       = varint k || varint i₁ || varint (i₂ − i₁ − 1) || … || varint (i_k − i_{k−1} − 1) || düğümler
+```
+
+Kök başlıkta yoktur: doğrulayan onu mesajlardan ve kanıttan kurar, `kök_iletisi`'ni yeniden yazar ve
+imzayı onun üzerinde denetler (64 bayt kazanç; kök yanlışsa imza tutmaz). Kanıt `k ≥ 1` mesajı
+(sıra numaraları artan, `i_k < n`) birlikte kapsar. `varint` en kısa yazımlı LEB128'dir (7 bitlik
+gruplar, düşük grup önce, son baytın üst biti 0), en çok 3 bayt; en kısa olmayan yazım reddedilir.
+
+`düğümler`, bilinen düğümlerden (başta kapsanan yapraklar) köke çıkarken eksik kalan kardeşlerdir:
+katman katman aşağıdan yukarı, katman içinde soldan sağa. Bir katmanda, sıralı bilinen düğümlerin her
+biri için: `j` tekse sol kardeş `j − 1` (her zaman eksiktir: bilinseydi bir önceki adımda eşleşirdi)
+düğümlere eklenir; `j` çift ve `j + 1` de biliniyorsa ikisi eşleşir (düğüm eklenmez); değilse ve
+`j + 1 <` katman boyuysa sağ kardeş eklenir; değilse düğüm aynen üste çıkar. Her düğüm tam bir kez
+kullanılmalı: fazla ya da eksik bayt reddedilir. Böylece her kanıtın tek bir geçerli yazımı vardır.
+
+- Tek mesaj (`k = 1`): en çok `4 + 64 × ⌈log2 n⌉` bayt (1.024 mesajda 643, 2^20 mesajda 1.284).
+- Birkaç mesaj: ortak kardeşler bir kez yazılır, birbirinden hesaplanabilenler hiç yazılmaz
+  (ör. 1.024 mesajlık bir işin ardışık 8 mesajı: 8 düğüm, 521 bayt; 8 ayrı kanıt 5.136 bayt).
+- Bütün mesajlar imza sırasıyla elde ise kanıt gerekmez: kök doğrudan kurulur.
+
+Hibrit imza sıradan imzanın aynısıdır (`hybrid::SUITE` yerine `ROOT_SUITE`): iki suite 7. baytta
+ayrılır, sıradan imza başlık yerine, başlık sıradan imza yerine geçemez. Doğrulayan; başlığın
+uzunluğunu, sürümünü (1), `1 ≤ n ≤ 2^20`'yi, kanıtı ve imzayı denetler. C arayüzünde
+(`kaotik_batch_sign`) kanıtlar sırayla, her biri `u32 uzunluk || kanıt` olarak tek tamponda döner;
+`kaotik_batch_merge` aynı toplu işin kanıtlarını birleştirir, `kaotik_batch_verify_many` birleşik
+kanıtı ya da (kanıt boşsa) bütün mesajları doğrular.
+
 ## 7. Klasör arşivi (KDIR v2)
 
 Klasör şifrelenirken düz metin bu arşivdir; çerçevede `META = "kaotik-dir-v1"` bulunur.
@@ -433,6 +480,7 @@ Akışın düz metni dosyanın kendisidir: §2'nin çerçeveleri **yoktur** (dol
 | Ne | Nerede |
 |---|---|
 | §1–§3'ün kendisi: v12 dosyası yalnızca bu belgedeki adımlarla (kütüphanenin çözücüsü olmadan) açılır | `tests/format_spec.rs` |
+| §6d: toplu imza örneği (`msg.batch`) belgedeki adımlarla doğrulanır | `tests/format_spec.rs` → `batch_signature_verifies_by_spec` |
 | §2, §5–§6c, §8, §9: bağımsız ikinci uygulama (Python + OpenSSL, HQC-256 dâhil; Kaotik kodu yok) test dosyalarını ve ikilinin yeni yazdıklarını açar | `scripts/spec_decode.py` |
 | Her biçimden bilinen dosyalar (parola `kX9#vL2qT!m8Rz4$wP7n`, test anahtarları) | `tests/fixtures/`, açıklama `tests/fixtures/README.md`; `scripts/compat_check.sh` hepsini açar |
 | Elligator 2 eşlemesi: RFC 9380 Ek J.4 (15 vektör) | `src/stealth.rs` → `elligator_map_matches_rfc9380_vectors` |

@@ -1,0 +1,5 @@
+module CKaotik [system] {
+    header "shim.h"
+    link "kaotik"
+    export *
+}
