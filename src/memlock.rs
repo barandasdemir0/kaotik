@@ -102,7 +102,7 @@ fn unlock(p: *const u8, n: usize) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod sys {
     pub fn page_size() -> usize {
         // SAFETY: yan etkisiz sorgu.
@@ -120,7 +120,7 @@ mod sys {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod sys {
     use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
     /// Windows'un desteklenen tüm mimarilerinde 4 KiB.
@@ -139,7 +139,8 @@ mod sys {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+// Miri `mlock` / `VirtualLock` bilmez: orada kilit yok sayılır, sıfırlama ve sayaçlar yine sınanır.
+#[cfg(any(miri, not(any(unix, windows))))]
 mod sys {
     pub fn page_size() -> usize {
         1 << 16
@@ -211,10 +212,43 @@ mod tests {
         let b = Locked::read_file(path.to_str().unwrap()).unwrap();
         assert_eq!(&b[..], b"gizli anahtar");
         // Küçük tampon RLIMIT_MEMLOCK içinde kalır (Linux varsayılanı ≥ 64 KiB).
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(miri)))]
         assert!(b.is_locked());
         drop(b);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Normal dosyada sınır tam 16 MiB; boş tampon kilitlenmez.
+    #[test]
+    fn regular_file_limit_is_exact_and_empty_is_unlocked() {
+        let path = std::env::temp_dir().join(format!("kaotik-memlock-big-{}", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(1 << 24).unwrap();
+        assert_eq!(Locked::read_file(path.to_str().unwrap()).unwrap().len(), 1 << 24);
+        f.set_len((1 << 24) + 1).unwrap();
+        assert!(Locked::read_file(path.to_str().unwrap()).is_err());
+        drop(f);
+        std::fs::remove_file(path).unwrap();
+        assert!(!Locked::new(Zeroizing::new(Vec::new())).is_locked());
+    }
+
+    /// Bırakılan tampon sayfa sayacından düşer (kilit kalkar). 1 MiB'lik tampon ayrıcı tarafından ayrı
+    /// eşlenir: sayfalarını başka testin tamponu paylaşmaz.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn dropping_the_only_user_unlocks_its_pages() {
+        let b = Locked::new(Zeroizing::new(vec![3u8; 1 << 20]));
+        if !b.is_locked() {
+            eprintln!("skipped: RLIMIT_MEMLOCK too low");
+            return;
+        }
+        let size = sys::page_size();
+        let (first, last) = (b.as_ptr() as usize / size, (b.as_ptr() as usize + (1 << 20) - 1) / size);
+        let held = |pg| PAGES.lock().unwrap().get(&pg).copied();
+        // Çekirdeğin gördüğü kilit üstteki testlerde; burada sayaç (ASan `mlock`'u yutar ama sayaç yine işler).
+        assert_eq!((held(first), held(last)), (Some(1), Some(1)));
+        drop(b);
+        assert_eq!((held(first), held(last)), (None, None));
     }
 
     /// Aynı sayfadaki tamponlardan biri bırakılınca diğerleri kilitli kalmalı.
@@ -267,7 +301,8 @@ mod tests {
     fn reads_fifo_fully_and_bounds_it() {
         let dir = std::env::temp_dir().join(format!("kaotik-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, data) in [("small", vec![7u8; 5000]), ("big", vec![1u8; STREAM_MAX + 1])] {
+        assert_eq!(STREAM_MAX, 1 << 20);
+        for (name, data, ok) in [("small", vec![7u8; 5000], true), ("limit", vec![2u8; STREAM_MAX], true), ("big", vec![1u8; STREAM_MAX + 1], false)] {
             let path = dir.join(name);
             let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
             // SAFETY: geçerli, NUL ile biten yol.
@@ -279,7 +314,7 @@ mod tests {
                 let _ = std::fs::OpenOptions::new().write(true).open(&p2).and_then(|mut f| f.write_all(&d2));
             });
             let r = Locked::read_file(path.to_str().unwrap());
-            if data.len() <= STREAM_MAX {
+            if ok {
                 assert_eq!(&r.unwrap()[..], &data[..]);
             } else {
                 assert!(r.is_err(), "over-limit stream must be refused");

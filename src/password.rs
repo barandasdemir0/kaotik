@@ -740,6 +740,15 @@ mod tests {
         // Ayna: ilk yarı + 1; tek uzunlukta ortadaki karakter de ödenir.
         bits_eq("qmzrkvtxxtvkrzmq", 8.0 * l26 + 1.0);
         bits_eq("qmzrkvtxpxtvkrzmq", 9.0 * l26 + 1.0);
+        // Sezar kaydırması alfabenin sonunda başa sarar ("xyz" → "bcd"): ilk yarı + 6. Kaydırma 4: başa
+        // saran ve sarmayan çiftlerin farkı 26 ayrıdır, yalnızca mod 26 aynı değeri verir.
+        let half: Vec<char> = "xyzqmrkw".chars().collect();
+        bits_eq("xyzqmrkwbcduqvoa", estimate_core(&half) + 6.0);
+        // Sabitin listedeki basamaklarının tamamı ve ötesi: liste sonunda durulur.
+        for c in CONSTANT_DIGITS {
+            let digits: Vec<char> = format!("{c}{c}").chars().collect();
+            assert_eq!(match_constant(&digits, 0), c.len(), "{c}");
+        }
         // Telefon: işletmeci kodu 6 bit + 7 rakam.
         bits_eq("05327391846", 6.0 + 7.0 * 10f64.log2());
         // Ayırıcılı sözcükler: her biri en çok WORD_BITS, büyük harfle +1.
@@ -786,6 +795,186 @@ mod tests {
         let q = "Dragonmonkeyhellosecretwinter1999";
         assert!(estimate_bits(q) < MIN_STRENGTH_BITS);
         assert!(validate_password(q).is_err());
+    }
+
+    /// Kalıp üreten belirlenimci derlem (tarih, telefon, sabit, sayma, adım, klavye dizisi, sözcük,
+    /// leet, ayırıcılı sözcükler, ayna, Shift, kaydırma, Sezar, yineleme, iç içe geçme, birleştirici
+    /// işaret; sınırların iki yanı) ve tahminlerin özeti. Tahmin politikanın kendisidir: bir kuralın
+    /// sınırı ya da bedeli sessizce değişemez. Kasıtlı değişiklikte özet bilerek güncellenir.
+    #[test]
+    fn estimates_of_a_pattern_corpus_are_pinned() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut r = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        let pick = |r: &mut dyn FnMut(u64) -> usize, s: &str| -> char {
+            let v: Vec<char> = s.chars().collect();
+            v[r(v.len() as u64)]
+        };
+        const CLASSES: [&str; 6] = [
+            "abcdefghijklmnopqrstuvwxyz",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "0123456789",
+            "!@#$%^&*()_+-=[];',./~`{}|:<>?",
+            "çğıöşüÇĞİÖŞÜéßж😀",
+            "\u{301}\u{200b}\u{200d}\u{fe0f}\u{ad}\u{e0101}",
+        ];
+        let words: Vec<&str> = COMMON_WORDS.iter().copied().chain(crate::paper::LIST.lines().take(64)).collect();
+        let seg = |r: &mut dyn FnMut(u64) -> usize| -> String {
+            let d2 = |v: usize| format!("{v:02}");
+            match r(11) {
+                0 => (0..1 + r(6))
+                    .map(|_| {
+                        let class = CLASSES[r(6)];
+                        pick(r, class)
+                    })
+                    .collect(),
+                1 => {
+                    let w = words[r(words.len() as u64)];
+                    let caps = r(4);
+                    w.chars()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let c = match (r(5), c) {
+                                (0, 'a') => '4',
+                                (0, 'e') => '3',
+                                (0, 'i') => '!',
+                                (0, 'o') => '0',
+                                (0, 's') => '$',
+                                (0, 't') => '7',
+                                _ => c,
+                            };
+                            if caps == 1 && i == 0 || caps == 2 || caps == 3 && r(2) == 0 { c.to_ascii_uppercase() } else { c }
+                        })
+                        .collect()
+                }
+                2 => format!("{}", 1898 + r(204)),
+                3 => {
+                    let (d, m, y) = (r(33), r(14), 1898 + r(204));
+                    let sep = pick(r, ".-/_");
+                    let sep2 = if r(4) == 0 { pick(r, ".-/") } else { sep };
+                    match r(4) {
+                        0 => format!("{}{sep}{}{sep2}{y}", d2(d), d2(m)),
+                        1 => format!("{y}{sep}{}{sep2}{}", d2(m), d2(d)),
+                        2 => format!("{}{}{y}", d2(d), d2(m)),
+                        _ => format!("{y}{}{}", d2(m), d2(d)),
+                    }
+                }
+                4 => {
+                    let pre = ["+905", "905", "05", "5", "+90", "06"][r(6)];
+                    let tail: String = (0..7 + r(4)).map(|_| pick(r, "0123456789")).collect();
+                    format!("{pre}{}{tail}", r(10))
+                }
+                5 => {
+                    let c: Vec<char> = CONSTANT_DIGITS[r(5)].chars().take(3 + r(10)).collect();
+                    let mut s: String = c.iter().collect();
+                    if r(2) == 0 {
+                        s.insert(1 + r(2), pick(r, ".,;"));
+                    }
+                    if r(4) == 0 {
+                        s.push(pick(r, "0123456789"));
+                    }
+                    s
+                }
+                6 => {
+                    let (a, d) = ([r(10), r(100), r(1000), r(10000)][r(4)], r(13));
+                    (0..2 + r(4)).map(|k| (a + k * d).to_string()).collect()
+                }
+                7 => {
+                    let c0 = pick(r, "acegkmqtwz0259!A{");
+                    let d = r(57) as i64 - 28;
+                    (0..2 + r(6) as i64).filter_map(|k| char::from_u32((c0 as i64 + k * d).clamp(0, 0x10ffff) as u32)).collect()
+                }
+                8 => {
+                    let q: Vec<char> = SEQUENCES[r(SEQUENCES.len() as u64)].chars().collect();
+                    let (a, n) = (r(q.len() as u64), 2 + r(8));
+                    let mut s: Vec<char> = q[a..(a + n).min(q.len())].to_vec();
+                    if r(2) == 0 {
+                        s.reverse();
+                    }
+                    if r(3) == 0 {
+                        s[0] = s[0].to_ascii_uppercase();
+                    }
+                    s.into_iter().collect()
+                }
+                9 => {
+                    let class = CLASSES[r(5)];
+                    std::iter::repeat_n(pick(r, class), 1 + r(5)).collect()
+                }
+                _ => {
+                    let sep = pick(r, " -._1é\u{200b}#");
+                    let n = 2 + r(4);
+                    let ws: Vec<String> = (0..n)
+                        .map(|_| {
+                            let w: String = if r(2) == 0 {
+                                words[r(words.len() as u64)].into()
+                            } else {
+                                (0..r(8)).map(|_| pick(r, "qmzrkvtxpwyçş")).collect()
+                            };
+                            match r(5) {
+                                0 => w.to_uppercase(),
+                                1 => w.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c }).collect(),
+                                2 => w.chars().enumerate().map(|(i, c)| if i == 1 { c.to_ascii_uppercase() } else { c }).collect(),
+                                3 => format!("{w}{}", r(10)),
+                                _ => w,
+                            }
+                        })
+                        .collect();
+                    ws.join(&sep.to_string())
+                }
+            }
+        };
+        let shift = |c: char| {
+            const PLAIN: &str = "`1234567890-=[]\\;',./";
+            const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+            match PLAIN.chars().position(|p| p == c) {
+                Some(k) => SHIFTED.chars().nth(k).unwrap_or(c),
+                None => c.to_ascii_uppercase(),
+            }
+        };
+        let mut digest = 0u64;
+        let mut samples = 0;
+        for _ in 0..2500 {
+            let base: String = (0..1 + r(3)).map(|_| seg(&mut r)).collect();
+            let b: Vec<char> = base.chars().collect();
+            let middle = if r(3) == 0 { pick(&mut r, "x5!ç") .to_string() } else { String::new() };
+            let p: String = match r(12) {
+                0 => format!("{base}{middle}{}", b.iter().rev().collect::<String>()),
+                1 => format!("{base}{middle}{}", b.iter().rev().map(|c| c.to_ascii_uppercase()).collect::<String>()),
+                2 => format!("{base}{middle}{}", b.iter().map(|&c| shift(c)).collect::<String>()),
+                3 => {
+                    let d = r(131) as i64 - 65;
+                    let t: String = b.iter().filter_map(|&c| char::from_u32((c as i64 + d).clamp(0, 0x10ffff) as u32)).collect();
+                    format!("{base}{middle}{t}")
+                }
+                4 => {
+                    let d = 1 + r(25) as u8;
+                    let t: String = b.iter().map(|&c| if c.is_ascii_lowercase() { (b'a' + (c as u8 - b'a' + d) % 26) as char } else { c }).collect();
+                    format!("{base}{middle}{t}")
+                }
+                5 => {
+                    let k = 1 + r(3);
+                    let mix = r(2) == 0;
+                    b.iter().flat_map(|&c| (0..k).map(move |j| if mix && j == 1 { c.to_ascii_uppercase() } else { c })).collect()
+                }
+                6 => {
+                    let o: Vec<char> = seg(&mut r).chars().collect();
+                    (0..b.len().max(o.len())).flat_map(|i| [b.get(i), o.get(i)]).flatten().collect()
+                }
+                7 => b.iter().rev().collect(),
+                8 => format!("{}{}", base.repeat(2 + r(3)), if r(2) == 0 { seg(&mut r) } else { String::new() }),
+                9 => format!("{base}{}{base}", seg(&mut r)),
+                _ => base,
+            };
+            let bits = estimate_bits(&p);
+            assert!(bits.is_finite() && bits >= 0.0, "{p:?}");
+            digest = digest.rotate_left(9) ^ (bits * 1e4).round() as u64 ^ (p.chars().count() as u64) << 48;
+            samples += usize::from(bits < MIN_STRENGTH_BITS);
+        }
+        assert_eq!((digest, samples), (2861425388057089202, 1834));
     }
 
     #[test]

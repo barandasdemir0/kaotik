@@ -33,9 +33,17 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 ### Güvence ve altyapı
 - [x] Çekirdek / çevre ayrımı; sınırı derleyici denetler (`--no-default-features`).
 - [x] Resmî vektörler (NIST ACVP, HQC KAT, RFC 9380), her açılışta öz test.
-- [x] Kani biçimsel kanıtları, libFuzzer hedefleri, dudect zamanlama testleri.
+- [x] Kani biçimsel kanıtları, ProVerif protokol kanıtları (seal kapsülü, ratchet, grup), libFuzzer
+      hedefleri, dudect zamanlama testleri.
+- [x] Sır izi (valgrind), AddressSanitizer, Miri, FORMAT.md'den bağımsız çözücü ve bozuk dosyalarda
+      onunla fark karşılaştırması, arıza enjeksiyonu,
+      rastgele komut dizileri.
 - [x] Mutasyon testi (cargo-mutants): `chaotic`, `stealth`, `cascade`, `keyfile`, `hybrid`, `frame`,
-      `archive`, `cert`, `paper`, `shamir`, `lib` tarandı ve boşluklar testle kapatıldı.
+      `archive`, `cert`, `paper`, `shamir`, `lib`, `stream`, `password`, `passhash`, `signfile`,
+      `hashsig`, `keystore`, `crypto`, `entropy`, `ratchet`, `timelock`, `repair`, `group`, `qr`, `date`,
+      `par`, `memlock`, `format` tarandı ve boşluklar testle kapatıldı. Kalan atlananlar eşdeğer (sonucu değiştirmeyen
+      sınır ya da işleç, ör. ayrık bitlerde `|` → `^`, `% 2` içinde `+` → `-`) ya da yalnızca Kani'nin
+      çalıştırdığı kanıt işlevleri.
 - [x] Eski biçimlerin sabit dosyalarla uyumluluk testi; bayt düzeyinde biçim belgesi ve onu
       koddan bağımsız sınayan test (`tests/format_spec.rs`).
 - [x] CI: Windows/macOS/Linux, ARM64, yalnızca çekirdek, en düşük Rust sürümü (msrv), clippy, `cargo audit`, Kani, fuzz,
@@ -44,9 +52,7 @@ bulgularının ayrıntılı listesi [GUVENLIK_MODELI.md](GUVENLIK_MODELI.md)'ded
 
 ## Sürenler
 
-- [ ] Mutasyon testi, kalan modüller: `stream`, `password`, `passhash`, `signfile`,
-      `hashsig`, `keystore`, `format`, `crypto`, `entropy`, `timing`; ardından `ratchet`,
-      `timelock`, `repair`, `group`.
+- [ ] Mutasyon testi: `memlock`'un Windows'a özgü kolu (yalnızca Windows'ta derlenir) Windows'ta.
 
 ## Dış gelişmelere bağlı
 

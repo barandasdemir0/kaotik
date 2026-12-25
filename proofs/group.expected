@@ -1,0 +1,5 @@
+RESULT not attacker_p1(m_old[]) is false.
+RESULT not attacker_p1(m_new0[]) is true.
+RESULT not attacker_p1(m_new1[]) is true.
+RESULT event(BAccepts(spk(gskA[]),cid,m)) ==> event(ASent(cid,m)) is true.
+RESULT not event(BAccepts(spk(gskA[]),cid,m_new1[])) is false.

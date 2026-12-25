@@ -150,11 +150,18 @@ cargo test --release --no-default-features             # yalnızca kriptografik 
 cargo test --release --test kat                        # resmî NIST / HQC vektörleri
 cargo test --release --lib timing -- --ignored --test-threads=1   # zamanlama (dudect)
 scripts/compat_check.sh target/release/kaotik          # eski biçimler hâlâ açılıyor mu
+scripts/spec_decode.py live target/release/kaotik      # FORMAT.md'den yazılmış ikinci çözücü (Python)
+scripts/diff_decode.py target/release/kaotik 60        # bozuk dosyalarda iki çözücü aynı kararı veriyor mu
+scripts/fault_inject.py target/release/kaotik          # her dosya çağrısında hata ve SIGKILL (strace)
+scripts/ctgrind.sh                                     # sırra bağlı dal / adres var mı (valgrind)
+scripts/proverif.sh                                    # protokol kanıtları (proofs/*.pv, ProVerif)
+KAOTIK_SEQ=200 cargo test --release --test cli_sequences   # rastgele komut dizileri, veri kaybı arar
 ```
 
 CI (`.github/workflows/ci.yml`) her değişiklikte şunları çalıştırır: Windows/macOS/Linux testleri,
 ARM64 ve 32 bit ARM (qemu), sanal Android telefon ve iPhone, sanal Cortex-M4 ve RISC-V çip, SQLite ve
-PostgreSQL eklentileri, yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, fuzz duman testi, zamanlama,
+PostgreSQL eklentileri, yalnızca çekirdek derlemesi, en düşük Rust sürümü (msrv, 1.89), clippy, `cargo audit`, Kani, ProVerif, fuzz duman testi, zamanlama,
+sır izi (valgrind), AddressSanitizer, Miri, bağımsız çözücü ve onunla fark karşılaştırması, arıza enjeksiyonu, rastgele komut dizileri,
 wasm derlemesi, tekrarlanabilir derleme, vendor bütünlüğü ve sürüm iş akışının kuru koşusu.
 
 Çevrimdışı derleme ve bağımlılık bütünlüğü: [OFFLINE_BUILD.md](OFFLINE_BUILD.md).

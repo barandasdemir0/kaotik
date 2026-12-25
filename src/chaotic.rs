@@ -307,10 +307,36 @@ fn fill_multi<const K: usize>(gens: [&mut ChaosGen; K], outs: [&mut [u64]; K]) {
     p.zeroize();
 }
 
+/// 256 değeri (her biri < 2¹²⁷) küçükten büyüğe sıralar: Batcher'ın tek-çift birleştirme ağı. Karşılaştırılan yerler
+/// sabittir ve değiş tokuş maskeyledir; `sort_unstable`'ın dalları gizli permütasyonu sızdırırdı.
+fn ct_sort256(v: &mut [u128; 256]) {
+    let n = v.len();
+    let mut p = 1;
+    while p < n {
+        let mut k = p;
+        while k > 0 {
+            for j in (k % p..n - k).step_by(2 * k) {
+                for i in j..(j + k).min(n - k) {
+                    if i / (2 * p) == (i + k) / (2 * p) {
+                        let (a, b) = (v[i], v[i + k]);
+                        // b < a ise 1 (dalsız; `black_box`: derleyici koşula çeviremesin).
+                        let borrow = b.wrapping_sub(a) >> 127;
+                        let swap = (a ^ b) & std::hint::black_box(borrow).wrapping_neg();
+                        v[i] = a ^ swap;
+                        v[i + k] = b ^ swap;
+                    }
+                }
+            }
+            k /= 2;
+        }
+        p *= 2;
+    }
+}
+
 /// S-box (256 byte) kaotik orbit ile türetilir: sbox[i] = permütasyon(i).
 /// `head` = dizinin ilk min(n, 256) elemanı (yalnızca bunlar kullanılır).
 fn chaos_sbox(head: &[u64], p: &[u64; 12], layer: u32) -> [u8; 256] {
-    let mut idx_val = Zeroizing::new([(0_u64, 0_u8); 256]);
+    let mut idx_val = Zeroizing::new([0u128; 256]);
     let seq_seed = head.first().copied().unwrap_or(0);
     let mut seed = p[0] ^ p[1] ^ seq_seed ^ ((layer as u64) << 48);
 
@@ -321,25 +347,27 @@ fn chaos_sbox(head: &[u64], p: &[u64; 12], layer: u32) -> [u8; 256] {
             head[i % head.len()]
         };
         seed ^= seq_mix.rotate_left((p[2] as u32 & 31) + 1);
-        *entry = (splitmix64(&mut seed) ^ p[i % p.len()], i as u8);
+        *entry = u128::from(splitmix64(&mut seed) ^ p[i % p.len()]) << 8 | i as u128;
     }
     seed.zeroize();
 
-    // Anahtarlar eşitse bayt değerine göre: eski `sort_by` ile aynı toplam sıra.
-    idx_val.sort_unstable();
+    // (anahtar, bayt) sırası: anahtarlar eşitse bayt değerine göre.
+    ct_sort256(&mut idx_val);
     let mut sbox = [0u8; 256];
-    for (dst, &(_, b)) in sbox.iter_mut().zip(idx_val.iter()) {
-        *dst = b;
+    for (dst, &v) in sbox.iter_mut().zip(idx_val.iter()) {
+        *dst = v as u8;
     }
     sbox
 }
 
 fn inv_sbox(sbox: &[u8; 256]) -> [u8; 256] {
-    let mut inv = [0u8; 256];
-    for (i, &b) in sbox.iter().enumerate() {
-        inv[b as usize] = i as u8;
+    // (sbox[i], i) sıralanınca i'ler tersi verir: `inv[sbox[i]] = i` gizli adrese yazardı.
+    let mut v = Zeroizing::new([0u128; 256]);
+    for (i, (d, &b)) in v.iter_mut().zip(sbox).enumerate() {
+        *d = u128::from(b) << 8 | i as u128;
     }
-    inv
+    ct_sort256(&mut v);
+    std::array::from_fn(|i| v[i] as u8)
 }
 
 /// Fisher–Yates seçimleri: `fy[i] = seq[i] mod (i+1)` (64-bit aritmetik, eski çıktıyla aynı).
@@ -1060,6 +1088,28 @@ mod tests {
         let diff: u32 = x.iter().zip(&y).map(|(p, q)| (p ^ q).count_ones()).sum();
         let frac = diff as f64 / (x.len() * 8) as f64;
         assert!((frac - 0.5).abs() < 0.01, "layer avalanche {frac}");
+    }
+
+    #[test]
+    fn sorting_network_matches_std_sort() {
+        let mut x = 7u64;
+        for round in 0..200u32 {
+            let mut v: [u128; 256] = std::array::from_fn(|i| match round {
+                0 => 255 - i as u128,
+                1 => i as u128,
+                2 => (1 << 127) - 1 - (i as u128 & 1),
+                3..100 => u128::from(splitmix64(&mut x)) << 8 | i as u128,
+                // Az farklı değer: eşitlikler.
+                _ => u128::from(splitmix64(&mut x) % 9),
+            });
+            let mut want = v;
+            want.sort();
+            ct_sort256(&mut v);
+            assert!(v == want, "{round}");
+        }
+        let sbox = chaos_sbox(&[3, 1, 4, 1, 5], &[9; 12], 2);
+        let inv = inv_sbox(&sbox);
+        assert!((0..256).all(|i| inv[sbox[i] as usize] as usize == i));
     }
 
     #[test]

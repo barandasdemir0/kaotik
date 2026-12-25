@@ -192,6 +192,18 @@ mod tests {
         assert_eq!(many.iter().any(|&id| id != many[0]), workers() > 1);
     }
 
+    /// İş parçacığı sayısı makineden gelir (en çok 16), toplu iş çekirdek başına 32 parçadır; `join`
+    /// çok çekirdekte `a`'yı ayrı iş parçacığında çalıştırır.
+    #[test]
+    fn parallelism_follows_the_machine() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(workers(), cores.min(16));
+        assert_eq!(batch_len(), if cores > 1 { cores.min(16) * 32 } else { 1 });
+        let me = std::thread::current().id();
+        let (a, b) = join(|| std::thread::current().id(), || std::thread::current().id());
+        assert_eq!((a != me, b == me), (cores > 1, true));
+    }
+
     #[test]
     fn parallel_matches_serial_and_reports_errors() {
         let mut v: Vec<u64> = (0..10_000).collect();

@@ -21,7 +21,7 @@
 use crate::error::{Error, Result};
 use crate::format::fill;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 4] = b"KREP";
@@ -117,13 +117,18 @@ impl Layout {
         }
         // Özet yükü ~%0.4'ü geçmesin: S ≥ 4 KiB; büyük dosyada parça sayısı ~8000'de kalsın.
         let s = (len / 8192).next_power_of_two().clamp(4096, 1 << 20) as usize;
-        let n = len.div_ceil(s as u64).max(1) as usize;
+        // 32 bitte parça sayısı usize'a sığmalı (kesilseydi gruplar dosyanın yalnızca başını kapsardı).
+        let too_big = || Error::Format("File too large for repair data on this platform".into());
+        let n = usize::try_from(len.div_ceil(s as u64).max(1)).map_err(|_| too_big())?;
         // k + m ≤ 255 (Cauchy noktaları farklı olmalı).
         let kmax = (255 * 100 / (100 + percent as usize)).min(MAX_GROUP);
         let g = n.div_ceil(kmax);
         let k = n.div_ceil(g);
-        let m = (k * percent as usize).div_ceil(100).max(1);
-        Ok(Self { len, s, k, m, g })
+        // En az iki eşlik: tek eşlikte iki parçanın sınırına denk gelen küçük bir bozulma onarılamazdı.
+        let m = (k * percent as usize).div_ceil(100).max(k.min(2));
+        let lay = Self { len, s, k, m, g };
+        lay.checked_header_len().ok_or_else(too_big)?;
+        Ok(lay)
     }
 
     fn shards(&self) -> usize {
@@ -412,7 +417,7 @@ pub fn repair<R: Read + Seek, S: Read + Seek, W: Write>(mut data: R, mut sidecar
         }
         Ok(b)
     };
-    let mut fixed: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut fixed: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     if !whole_ok {
         for grp in 0..lay.g {
             let members: Vec<usize> = lay.members(grp).collect();
@@ -551,6 +556,29 @@ mod tests {
 
     /// Kuyruktan başlık arama dosyanın yalnızca arka yarısını okur (başlık yarıdan uzun olamaz);
     /// boş dosyada hemen döner.
+    /// Yazıcının seçtiği her yerleşim okuyucunun kurallarına uyar ve hiçbir parça açıkta kalmaz.
+    #[test]
+    fn every_new_layout_is_readable() {
+        let lens = (0..9000u64).map(|n| n * 4096 + n % 3).chain((25..64).flat_map(|b| [(1 << b) - 1, 1 << b, (1 << b) + 1]));
+        for len in lens {
+            for percent in 1..=100 {
+                let l = match Layout::new(len, percent) {
+                    Ok(l) => l,
+                    // 2³² parçadan fazlası (≥ 4 PiB) okuyucunun da reddettiği bir başlık olurdu; 32 bitte
+                    // parça sayısı ya da başlık boyu adres alanını aşar. Bölme hatası değil ret.
+                    Err(_) => {
+                        let wide = cfg!(target_pointer_width = "32") && len > u64::from(u32::MAX);
+                        assert!(len > u64::from(u32::MAX) << 20 || wide, "{len} {percent}");
+                        continue;
+                    }
+                };
+                assert!(l.g >= 1 && l.m >= 1 && l.k >= 1 && l.k + l.m <= 255, "{len} {percent} {l:?}");
+                assert!(l.shards() <= l.g * l.k && l.shards() as u128 * l.s as u128 >= u128::from(len), "{len} {percent}");
+            }
+        }
+        assert!(Layout::new(1, 0).is_err() && Layout::new(1, 101).is_err());
+    }
+
     #[test]
     fn tail_scan_reads_only_the_back_half() {
         struct Counted(Cursor<Vec<u8>>, u64);
@@ -737,6 +765,23 @@ mod tests {
         }
     }
 
+    /// Küçük dosya, düşük yüzde: parça sınırına denk gelen bitişik bozulma da onarılır.
+    #[test]
+    fn a_small_burst_across_a_shard_boundary_is_repaired() {
+        for (n, shards) in [(4096, 1), (4097, 2), (4096 * 5, 5), (4096 * 90, 90)] {
+            let d = data(n);
+            let sc = make(&d, 1);
+            assert_eq!(Layout::new(n as u64, 1).unwrap().shards(), shards);
+            for b in 1..shards {
+                let mut bad = d.clone();
+                bad[(b * 4096 - 1)..(b * 4096 + 1).min(n)].iter_mut().for_each(|x| *x ^= 1);
+                let mut out = Vec::new();
+                assert_eq!(repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap(), 2, "{n} {b}");
+                assert_eq!(out, d);
+            }
+        }
+    }
+
     #[test]
     fn layout_prefilter_rejects_each_bad_field() {
         let lay = |b: &[u8]| parse_layout(&b[..FIXED]).map(|l| (l.len, l.s, l.k, l.m, l.g));
@@ -869,5 +914,33 @@ mod tests {
         let mut out = Vec::new();
         repair(Cursor::new(&bad), Cursor::new(&sc), &mut out).unwrap();
         assert_eq!(out, d);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Parça sayısı yerine **her** değer: 64 bitlik bölme çözücüyü kilitler, kanıt ise bölümün ne
+    /// olduğuna dayanmaz (gerçek sonuç bu değerlerden biridir).
+    fn any_quotient(_: u64, d: u64) -> u64 {
+        assert!(d != 0);
+        kani::any()
+    }
+
+    /// `.krep` başlığı doğrulanmadan önce okunan sabit alanlar: hangi baytlar gelirse gelsin panik ve
+    /// taşma yoktur; kabul edilen yerleşim sınırların içindedir.
+    #[kani::proof]
+    #[kani::stub(u64::div_ceil, any_quotient)]
+    fn parse_layout_never_panics() {
+        let h: [u8; FIXED] = kani::any();
+        if let Some(l) = parse_layout(&h) {
+            assert!((1..=1 << 20).contains(&l.s));
+            assert!(l.g >= 1 && l.m >= 1 && l.k + l.m <= 255);
+            // Dosyada başlığın iki kopyası durur: toplamı da taşmaz.
+            if let Some(hl) = l.checked_header_len() {
+                assert!(hl > FIXED + 32 && hl.checked_mul(2).is_some());
+            }
+        }
     }
 }

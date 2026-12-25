@@ -47,8 +47,17 @@ S-kutusu gizli bir dizinle bellekten okunmaz (önbellek zamanlaması hangi bayt�
 - x86-64 (SSSE3/AVX2) ve ARM64 (NEON): tablo yazmaçlarda durur; her bayt için 16 alt tablonun
   hepsine `pshufb` / `tbl` ile bakılır, doğru sonuç maskeyle seçilir.
 - Diğer hedefler: tablo her bayt için tamamen taranır (`subtle`).
+- Tablonun kurulması ve tersi: sabit karşılaştırma ağı (`ct_sort256`), dal ve gizli adres yok.
 
-`src/timing.rs` bunu dudect (Welch t-testi) ile ölçer; CI'daki `timing` işi bir gerilemeyi yakalar.
+**Sınır:** Fisher–Yates karıştırması baytları gizli konumlarda yer değiştirir (`permute`,
+`unpermute`) ve seçimler `% (i + 1)` ile alınır: erişilen adresler gizli diziye bağlıdır. Bu biçimin
+parçasıdır, bayt uyumluluğu bozulmadan kaldırılamaz. Aynı makinede önbelleği izleyen biri kaotik
+katmanın permütasyonundan bilgi edinebilir. Dosyanın gizliliği buna dayanmaz: XChaCha20-Poly1305 ve
+AES-256-GCM anahtarları HKDF ile ayrı türetilir ve sabit zamanlı kullanılır.
+
+`src/timing.rs` bunu dudect (Welch t-testi) ile ölçer; `src/ctgrind.rs` ise gizli baytları valgrind ile
+izler ve yukarıdaki sınır dışında hiçbir dal ya da adresin onlara bağlı olmadığını denetler. CI'daki
+`timing` ve `ctgrind` işleri bir gerilemeyi yakalar.
 
 ## Performans
 

@@ -1,0 +1,116 @@
+(* kaotik: anahtarlı dosya kapsülü (seal v4/v6 iki aile, v5/v7 üç aile; FORMAT.md §5, §5b, §5c).
+   Soru: alıcının hangi bileşen anahtarları kırılırsa dosya anahtarı (DEK) ele geçer?
+   Beklenen: v4 için X25519 ya da ML-KEM'den biri, v5 için üç aileden biri sağlam kaldıkça içerik gizli.
+   Saldırgan etkindir: ağın tamamını görür, yeni dosya üretip alıcıya verebilir.
+   Simgesel model: özet/KDF çarpışmasız tek yönlü fonksiyon, AEAD ideal. Kemeleon ve Elligator
+   kodlaması (yalnızca görünüşü değiştirir) modelde yoktur. *)
+free c: channel.
+
+type key.
+type G.
+type exponent.
+type kskey.
+type kpkey.
+type qskey.
+type qpkey.
+type coins.
+
+(* X25519: Diffie-Hellman *)
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ML-KEM-1024 ve HQC-256: genel KEM *)
+fun mpk(kskey): kpkey.
+fun mct(kpkey, coins): bitstring.
+fun mss(kpkey, coins): key.
+reduc forall sk: kskey, r: coins; mdec(sk, mct(mpk(sk), r)) = mss(mpk(sk), r).
+fun qpk(qskey): qpkey.
+fun qct(qpkey, coins): bitstring.
+fun qss(qpkey, coins): key.
+reduc forall sk: qskey, r: coins; qdec(sk, qct(qpk(sk), r)) = qss(qpk(sk), r).
+
+(* ss = HKDF(SUITE, ss_m || ss_x, SHA-512(u, pk_x, ct_m, pk_m)) *)
+fun combine(key, G, G, G, bitstring, kpkey): key.
+(* ss3 = derive(ss_h || ss_q, "kaotik-kem3/...", SHA-512(ct_h, ct_q', pk_q)) *)
+fun combine3(key, key, bitstring, bitstring, qpkey): key.
+fun derive(key, bitstring, bitstring): key.
+const l_wrap4, l_wrap5, l_mask5, l_check5, empty: bitstring.
+
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, m: bitstring, a: bitstring; aead_open(k, aead(k, m, a), a) = m.
+(* yükün değer alanı ⊕ maske *)
+fun masked(key, key): bitstring.
+reduc forall d: key, k: key; unmask(masked(d, k), k) = d.
+fun plain(key): bitstring [data].
+
+event Opened4(bitstring).
+event Opened5(bitstring).
+
+let Seal4(pkx: G, pkm: kpkey, s: bitstring) =
+  new e: exponent; new rm: coins; new dek: key;
+  let u = exp(g, e) in
+  let ctm = mct(pkm, rm) in
+  let ssh = combine(mss(pkm, rm), exp(pkx, e), u, pkx, ctm, pkm) in
+  let cth = (u, ctm) in
+  out(c, (cth, aead(derive(ssh, l_wrap4, cth), plain(dek), cth), aead(dek, s, empty))).
+
+let Open4(skx: exponent, skm: kskey) =
+  in(c, (cth: bitstring, w: bitstring, body: bitstring));
+  let (u: G, ctm: bitstring) = cth in
+  let ssh = combine(mdec(skm, ctm), exp(u, skx), u, exp(g, skx), ctm, mpk(skm)) in
+  let plain(dek) = aead_open(derive(ssh, l_wrap4, cth), w, cth) in
+  event Opened4(aead_open(dek, body, empty)).
+
+let Seal5(pkx: G, pkm: kpkey, pkq: qpkey, s: bitstring) =
+  new e: exponent; new rm: coins; new rq: coins; new dek: key;
+  let u = exp(g, e) in
+  let ctm = mct(pkm, rm) in
+  let ssh = combine(mss(pkm, rm), exp(pkx, e), u, pkx, ctm, pkm) in
+  let cth = (u, ctm) in
+  let ctq = qct(pkq, rq) in
+  let ss3 = combine3(ssh, qss(pkq, rq), cth, ctq, pkq) in
+  let stanza = (cth, aead(derive(ssh, l_wrap5, cth), masked(dek, derive(ss3, l_mask5, cth)), cth)) in
+  out(c, (stanza, ctq, aead(derive(ss3, l_check5, cth), empty, (stanza, ctq)), aead(dek, s, empty))).
+
+let Open5(skx: exponent, skm: kskey, skq: qskey) =
+  in(c, (stanza: bitstring, ctq: bitstring, check: bitstring, body: bitstring));
+  let (cth: bitstring, w: bitstring) = stanza in
+  let (u: G, ctm: bitstring) = cth in
+  let ssh = combine(mdec(skm, ctm), exp(u, skx), u, exp(g, skx), ctm, mpk(skm)) in
+  let mv = aead_open(derive(ssh, l_wrap5, cth), w, cth) in
+  let ss3 = combine3(ssh, qdec(skq, ctq), cth, ctq, qpk(skq)) in
+  if aead_open(derive(ss3, l_check5, cth), check, (stanza, ctq)) = empty then
+  let dek = unmask(mv, derive(ss3, l_mask5, cth)) in
+  event Opened5(aead_open(dek, body, empty)).
+
+(* Alıcı başına: hangi bileşen gizli anahtarları saldırgana verildi. *)
+let Party4(lx: bool, lm: bool, s: bitstring) =
+  new skx: exponent; new skm: kskey;
+  out(c, (exp(g, skx), mpk(skm)));
+  (if lx = true then out(c, skx)) | (if lm = true then out(c, skm)) |
+  Seal4(exp(g, skx), mpk(skm), s) | !Open4(skx, skm).
+
+let Party5(lx: bool, lm: bool, lq: bool, s: bitstring) =
+  new skx: exponent; new skm: kskey; new skq: qskey;
+  out(c, (exp(g, skx), mpk(skm), qpk(skq)));
+  (if lx = true then out(c, skx)) | (if lm = true then out(c, skm)) | (if lq = true then out(c, skq)) |
+  Seal5(exp(g, skx), mpk(skm), qpk(skq), s) | !Open5(skx, skm, skq).
+
+(* Adlar: v4_<kırılan aileler>, v5_<kırılan aileler>; x = X25519, m = ML-KEM, q = HQC. *)
+free v4_none, v4_x, v4_m, v4_xm: bitstring [private].
+free v5_none, v5_x, v5_m, v5_q, v5_xm, v5_xq, v5_mq, v5_xmq: bitstring [private].
+query attacker(v4_none). query attacker(v4_x). query attacker(v4_m).
+query attacker(v4_xm).  (* beklenen: ele geçer, iki aile de kırık *)
+query attacker(v5_none). query attacker(v5_x). query attacker(v5_m). query attacker(v5_q).
+query attacker(v5_xm). query attacker(v5_xq). query attacker(v5_mq).
+query attacker(v5_xmq). (* beklenen: ele geçer, üç aile de kırık *)
+(* Doğruluk: alıcı dürüst dosyayı açabiliyor (olay erişilebilir olmalı). *)
+query event(Opened4(v4_none)).
+query event(Opened5(v5_none)).
+
+process
+  Party4(false, false, v4_none) | Party4(true, false, v4_x) | Party4(false, true, v4_m) | Party4(true, true, v4_xm) |
+  Party5(false, false, false, v5_none) | Party5(true, false, false, v5_x) | Party5(false, true, false, v5_m) |
+  Party5(false, false, true, v5_q) | Party5(true, true, false, v5_xm) | Party5(true, false, true, v5_xq) |
+  Party5(false, true, true, v5_mq) | Party5(true, true, true, v5_xmq)
