@@ -142,13 +142,21 @@ Argon2id maliyeti biçimin parçasıdır ve etiketsiz dosyada yazmaz. Yeni şifr
 2. **Farklı uygulamalarla karşılaştırma:** libcrux ile RustCrypto `ml-kem` / `ml-dsa` rastgele
    girdilerde bayt bayt aynı sonucu vermelidir.
 3. **Biçimsel doğrulama:** libcrux ML-KEM (hax/F*); Kani ile Shamir doğruluğu, çerçeve sıra
-   kuralları, ayrıştırıcıların paniksizliği, PADMÉ sınırları.
+   kuralları, ayrıştırıcıların (imza, eşik parçası, `.krep` başlığı, C ABI girdisi) paniksizliği, PADMÉ
+   sınırları.
 4. **Uyumluluk:** her eski biçimden sabit test dosyaları her CI koşusunda açılır.
-5. **Fuzz:** libFuzzer hedefleri (anahtar dosyaları, ayrıştırıcılar, biçimler, ratchet).
+5. **Fuzz:** libFuzzer hedefleri (anahtar dosyaları, ayrıştırıcılar, biçimler, seal, ratchet, grup,
+   onarım, CLI ek katmanları, C ABI'si); geçerli dosyalardan yapısal bozma ile.
 6. **Mutasyon testi:** cargo-mutants ile test takımının yakalayamadığı değişiklikler aranır ve
    kapatılır; ayrıca bozuk dosyanın asla farklı içerikle açılmadığı rastgele testlerle sınanır.
-7. **Zamanlama:** dudect (Welch t-testi) ile S-kutusu, GF(2⁸), Shamir ve etiket karşılaştırması.
-8. **Her açılışta öz test:** bilinen-cevap denetimi; kalıcı donanım hatası şifrelemeyi sessizce bozamaz.
+7. **Zamanlama:** dudect (Welch t-testi) ile S-kutusu, GF(2⁸), Shamir ve etiket karşılaştırması;
+   valgrind sır iziyle KEM, imza, AEAD, Shamir ve kaotik katmanda sırra bağlı dal ve adres araması.
+8. **İkinci uygulama:** `scripts/spec_decode.py` yalnızca FORMAT.md'den yazılmıştır (HQC-256, Elligator 2 ve
+   Kemeleon dahil) ve programın o anda yazdığı dosyaları açar.
+9. **Arıza enjeksiyonu:** her dosya sistemi çağrısında hata ve SIGKILL; veri kaybı ve yarım dosya aranır.
+   Rastgele komut dizileri bir modelle karşılaştırılır.
+10. **Bellek:** bütün testler AddressSanitizer ile, seçilmiş testler Miri ile (büyük-uçlu s390x) koşar.
+11. **Her açılışta öz test:** bilinen-cevap denetimi; kalıcı donanım hatası şifrelemeyi sessizce bozamaz.
 
 ## 7. Sınırlamalar
 

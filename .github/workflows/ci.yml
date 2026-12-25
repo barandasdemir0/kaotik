@@ -137,10 +137,17 @@ jobs:
       - name: Use crates.io (fuzz deps are not vendored)
         run: rm .cargo/config.toml
       - run: cargo install cargo-fuzz --locked
+      # Yalnızca bu işin kopyasında: Argon2id'nin maliyeti düşürülür, yoksa parolalı hedefler
+      # dakikada birkaç yüz deneme yapar.
+      - run: fuzz/fast_kdf.sh .
       - name: Fuzz each target for 60s
         run: |
           cd fuzz
-          for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done
+          # Tohum havuzu: her biçimin gerçek örnekleri (tests/fixtures, salt okunur).
+          for t in $(cargo fuzz list); do
+            mkdir -p "corpus/$t"
+            cargo fuzz run "$t" "corpus/$t" ../tests/fixtures -- -max_total_time=60
+          done
 
   # Zamanlama sızıntısı (dudect): S-kutusu, GF(2⁸), Shamir birleştirme, AEAD etiket denetimi.
   # Sabit / rastgele girdi sınıfları arasında Welch t-testi; |t| > 10 üç ölçümde birden → başarısız.
@@ -151,6 +158,89 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: lscpu | grep -E 'Model name|MHz|Flags' | cut -c1-120
       - run: KAOTIK_TIMING_VERBOSE=1 cargo test --release --offline --lib timing -- --ignored --nocapture --test-threads=1
+
+  # Sır izi (ctgrind yöntemi): valgrind gizli baytları izler; bir dal ya da bellek adresi onlara bağlıysa
+  # (izin listesi dışında) başarısız. Bağımlılıkların derlenmiş kodunu da kapsar, gürültüsüzdür.
+  ctgrind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: scripts/ctgrind.sh
+
+  # AddressSanitizer: bağımlılıklar ve C ABI'si dahil bütün testler. `mlock` ASan altında boş bir
+  # işlevdir; onu sınayan testler atlanır. Bütün süreç belleğini tarayan test de: ASan'ın gölge belleği
+  # terabaytlarcadır. Yığın artığı derlemeye bağlıdır: `password_files_leave_nothing` yalnızca yayın
+  # derlemesinde (`test` işi) anlamlıdır.
+  asan:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      # `cleanup::leak_path` bilerek serbest bırakmaz (sinyal işleyicisi yolu her an okuyabilir).
+      # Yığın silme testi burada anlamsız: ASan her çerçeveye kendi kaydını yazar (emekli çerçeve
+      # imi 0x45E0360E, tanım ve kod adresi), test bunu artık sayar; test öbür işlerin hepsinde koşar.
+      - run: |
+          echo "leak:leak_path" > "$RUNNER_TEMP/lsan.supp"
+          export LSAN_OPTIONS="suppressions=$RUNNER_TEMP/lsan.supp:print_suppressions=0"
+          export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | head -1)"
+          cargo test --release --offline --features ffi --target x86_64-unknown-linux-gnu -- \
+            --skip dropping_one_buffer_keeps \
+            --skip nothing_secret_stays_in_the_process --skip password_files_leave_nothing \
+            --skip secret_operations_wipe_all_the_stack_they_used
+
+  # Miri: `unsafe` blokların ve C ABI'sinin tanımsız davranış denetimi (yavaş: seçilmiş testler). Hedef
+  # büyük-uçlu s390x: bayt sırası hataları da görülür ve x86'nın `cpuid`'i (Miri desteklemez) gerekmez.
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      # Standart kütüphanenin bağımlılıkları vendored değildir: depo dışında kur.
+      - run: cd "$RUNNER_TEMP" && cargo miri setup --target s390x-unknown-linux-gnu
+      - run: |
+          cargo miri test --offline --features ffi --lib --target s390x-unknown-linux-gnu -- --exact \
+            ffi::tests::ffi_group \
+            chaotic::tests::chaos_gen_state_is_wiped_on_drop \
+            memlock::tests::locked_buffer_reads_and_locks \
+            memlock::tests::dropping_one_buffer_keeps_neighbours_locked \
+            shamir::tests::field_axioms
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          # C kaynakları (yalnızca eski PQClean okuyucusu) derlenir ama Miri'de çağrılmaz.
+          CC_s390x_unknown_linux_gnu: cc
+          AR_s390x_unknown_linux_gnu: ar
+          CRATE_CC_NO_DEFAULTS: 1
+
+  # Kaotik koduna hiç dokunmayan ikinci çözücü (yalnızca FORMAT.md), dosya sistemi hataları ve
+  # SIGKILL, rastgele komut dizileri.
+  robustness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y strace swtpm tpm2-tools
+      - run: cargo build --release --offline
+      - name: Independent decoder (FORMAT.md)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install cryptography==50.0.1
+          "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py selftest
+          "$RUNNER_TEMP/venv/bin/python" scripts/spec_decode.py live target/release/kaotik
+      - name: Differential decoding (mutated files, Rust vs. spec_decode)
+        run: '"$RUNNER_TEMP/venv/bin/python" scripts/diff_decode.py target/release/kaotik 120 "$GITHUB_RUN_NUMBER"'
+      - name: Fault injection (every 8th fault, random start)
+        run: SAMPLE=8 python3 scripts/fault_inject.py target/release/kaotik
+      - name: Random command sequences
+        run: KAOTIK_SEQ=40 KAOTIK_SEQ_SEED=$GITHUB_RUN_NUMBER cargo test --release --offline --test cli_sequences
 
   # ARM64 (NEON S-kutusu yolu, kaotik altın vektörler, libcrux NEON) qemu altında.
   arm64:
@@ -169,6 +259,22 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+
+  # Protokol kanıtları (proofs/*.pv): hibrit KEM / seal kapsülü, ratchet, grup; etkin saldırgana karşı
+  # sınırsız oturum. ProVerif nixpkgs ikili önbelleğinden, sabitlenmiş kanal ve sağlamayla.
+  proverif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install ProVerif 2.05
+        run: |
+          sudo apt-get update && sudo apt-get install -y nix-bin
+          curl -sSfL -o "$RUNNER_TEMP/nixexprs.tar.xz" https://releases.nixos.org/nixos/26.11/nixos-26.11.3468.a70507a5bf7d/nixexprs.tar.xz
+          echo "b2bcca16231c71a840f45b9b0f0297d9035c5bcef5cacf14b9639b78e0a13887  $RUNNER_TEMP/nixexprs.tar.xz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/np" && tar -xJf "$RUNNER_TEMP/nixexprs.tar.xz" -C "$RUNNER_TEMP/np" --strip-components=1
+          printf 'experimental-features = nix-command\nbuild-users-group =\nsandbox = false\n' > "$RUNNER_TEMP/nix.conf"
+          sudo env NIX_USER_CONF_FILES="$RUNNER_TEMP/nix.conf" nix-build "$RUNNER_TEMP/np" -A proverif -o "$RUNNER_TEMP/pv"
+      - run: PROVERIF="$RUNNER_TEMP/pv/bin/proverif" scripts/proverif.sh
 
   # 32 bit ARM (Raspberry Pi 2/3/Zero 2, eski telefonlar, araç bilgisayarları): usize 32 bittir.
   armv7:
@@ -331,4 +437,4 @@ jobs:
       # Depo klasöründe `cargo install` vendored kaynağa (.cargo/config.toml) takılır: dışarıda kur.
       - name: Install Kani
         run: cd "$RUNNER_TEMP" && cargo install --locked kani-verifier && cargo kani setup
-      - run: cargo kani --output-format terse
+      - run: cargo kani -Z stubbing --features ffi --output-format terse

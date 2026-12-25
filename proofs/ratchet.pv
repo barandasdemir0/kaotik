@@ -1,0 +1,116 @@
+(* kaotik: kuantum sonrası Double Ratchet (src/ratchet.rs): imzalı ön anahtar, init iletisi,
+   Alice'in ilk iletisi ve Bob'un yeni KEM turuyla yanıtı.
+   Hibrit KEM ve hibrit imza burada tek bir KEM / tek bir imza olarak modellenir (hibrit KEM'in
+   bileşen bazında güvenliği hybrid_kem.pv'de). Saldırgan etkindir ve kendi kimlikleriyle de oynar.
+   Soru: gizlilik, kimlik doğrulama, ileri gizlilik (kimlik anahtarları ve Bob'un sonraki durumu
+   ele geçse de geçmiş iletiler gizli) ve bilinen sınır: init iletisinin tekrar oynatılması. *)
+free c: channel.
+
+type key.
+type sskey.
+type spkey.
+type kskey.
+type kpkey.
+type coins.
+
+fun spk(sskey): spkey.
+fun sign(sskey, bitstring): bitstring.
+reduc forall sk: sskey, m: bitstring; verify(spk(sk), m, sign(sk, m)) = true.
+
+fun kpk(kskey): kpkey.
+fun kct(kpkey, coins): bitstring.
+fun kss(kpkey, coins): key.
+reduc forall sk: kskey, r: coins; kdec(sk, kct(kpk(sk), r)) = kss(kpk(sk), r).
+
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, m: bitstring, a: bitstring; aead_open(k, aead(k, m, a), a) = m.
+
+fun adfor(spkey, spkey): bitstring.          (* SHA-256(SUITE, "ratchet-ad", vk_A, vk_B) *)
+fun root0(bitstring): key.                   (* derive(ad, "ratchet-root0") *)
+fun rk1(key, key): key.                      (* kdf_rk: yeni kök *)
+fun rk2(key, key): key.                      (* kdf_rk: zincir anahtarı *)
+fun rk3(key, key): key.                      (* kdf_rk: sonraki başlık anahtarı *)
+fun derive(key, bitstring): key.
+const l_hka, l_nhkb, l_mk, l_ck, CTX_PREKEY, CTX_INIT, HDR, n0: bitstring.
+
+free skA, skB: sskey [private].
+free secA, secB: bitstring [private].
+
+event AliceInit(spkey, spkey, kpkey, kpkey, bitstring).
+event BobAccept(spkey, spkey, kpkey, kpkey, bitstring).
+event AliceSends(spkey, spkey, bitstring).
+event BobRecv(spkey, spkey, bitstring).
+event BobSends(spkey, spkey, bitstring).
+event AliceRecv(spkey, spkey, bitstring).
+
+table bobstate(key, key, kskey).
+
+(* Alice yalnızca Bob'la konuşur; bundle'ı ağdan alır, kimliği Bob'un kimliği olmalı. *)
+let Alice =
+  in(c, (bid: spkey, ppk: kpkey, bsig: bitstring));
+  if bid = spk(skB) then
+  if verify(bid, (ppk, CTX_PREKEY), bsig) = true then
+  let vkA = spk(skA) in
+  let ad = adfor(vkA, bid) in
+  new myskA: kskey; new r: coins;
+  let ct = kct(ppk, r) in
+  let ss = kss(ppk, r) in
+  let root = rk1(root0(ad), ss) in
+  let ck = rk2(root0(ad), ss) in
+  event AliceInit(vkA, bid, ppk, kpk(myskA), ct);
+  out(c, (vkA, kpk(myskA), ct, sign(skA, ((ppk, kpk(myskA), ct), CTX_INIT))));
+  let eh = aead(derive(ss, l_hka), (kpk(myskA), ct, n0, n0), (ad, HDR)) in
+  event AliceSends(vkA, bid, secA);
+  out(c, (eh, aead(derive(ck, l_mk), secA, (ad, eh))));
+  in(c, (eh2: bitstring, body2: bitstring));
+  let (pkB2: kpkey, ct2: bitstring, pn: bitstring, n: bitstring) = aead_open(derive(ss, l_nhkb), eh2, (ad, HDR)) in
+  let ss2 = kdec(myskA, ct2) in
+  let m2 = aead_open(derive(rk2(root, ss2), l_mk), body2, (ad, eh2)) in
+  event AliceRecv(vkA, bid, m2).
+
+(* Bob tek ön anahtarı birden çok init için kullanır (uygulama silmezse): tekrar oynatma sınırı. *)
+let Bob =
+  new pre: kskey;
+  out(c, (spk(skB), kpk(pre), sign(skB, (kpk(pre), CTX_PREKEY))));
+  !(
+  in(c, (aid: spkey, apk: kpkey, ct: bitstring, asig: bitstring));
+  if verify(aid, ((kpk(pre), apk, ct), CTX_INIT), asig) = true then
+  let vkB = spk(skB) in
+  let ad = adfor(aid, vkB) in
+  let ss = kdec(pre, ct) in
+  let root = rk1(root0(ad), ss) in
+  let ck = rk2(root0(ad), ss) in
+  event BobAccept(aid, vkB, kpk(pre), apk, ct);
+  in(c, (eh: bitstring, body: bitstring));
+  let (hpk: kpkey, hct: bitstring, pn: bitstring, n: bitstring) = aead_open(derive(ss, l_hka), eh, (ad, HDR)) in
+  if n = n0 then
+  let m1 = aead_open(derive(ck, l_mk), body, (ad, eh)) in
+  event BobRecv(aid, vkB, m1);
+  if aid = spk(skA) then
+  new newsk: kskey; new r2: coins;
+  let ct2 = kct(hpk, r2) in
+  let ss2 = kss(hpk, r2) in
+  let ck2 = rk2(root, ss2) in
+  let eh2 = aead(derive(ss, l_nhkb), (kpk(newsk), ct2, n0, n0), (ad, HDR)) in
+  event BobSends(aid, vkB, secB);
+  out(c, (eh2, aead(derive(ck2, l_mk), secB, (ad, eh2))));
+  (* Yanıttan sonraki durum: yeni kök, sonraki gönderme zinciri anahtarı, yeni KEM gizli anahtarı. *)
+  insert bobstate(rk1(root, ss2), derive(ck2, l_ck), newsk)
+  ).
+
+query attacker(secA).
+query attacker(secB).
+query p: kpkey, a: kpkey, x: bitstring; event(BobAccept(spk(skA), spk(skB), p, a, x)) ==> event(AliceInit(spk(skA), spk(skB), p, a, x)).
+(* Beklenen: yanlış. Aynı ön anahtara aynı init yeniden gönderilebilir; tek kullanımlık ön anahtar
+   uygulamanın işidir (GUVENLIK_MODELI.md). *)
+query p: kpkey, a: kpkey, x: bitstring; inj-event(BobAccept(spk(skA), spk(skB), p, a, x)) ==> inj-event(AliceInit(spk(skA), spk(skB), p, a, x)).
+query m: bitstring; event(BobRecv(spk(skA), spk(skB), m)) ==> event(AliceSends(spk(skA), spk(skB), m)).
+query m: bitstring; event(AliceRecv(spk(skA), spk(skB), m)) ==> event(BobSends(spk(skA), spk(skB), m)).
+(* Doğruluk: tam konuşma gerçekleşebiliyor. *)
+query event(AliceRecv(spk(skA), spk(skB), secB)).
+
+process
+  out(c, (spk(skA), spk(skB)));
+  ( !Alice | Bob |
+    (* İleri gizlilik: oturumlardan sonra iki kimlik anahtarı ve Bob'un güncel durumu sızar. *)
+    phase 1; out(c, (skA, skB)); get bobstate(r, k, s) in out(c, (r, k, s)) )

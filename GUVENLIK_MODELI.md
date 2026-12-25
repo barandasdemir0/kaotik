@@ -167,7 +167,7 @@ Kriptografik olmayan (yalnızca kolaylık) özellikler — güvenlik sağladıkl
 | İmza | Ed25519 + ML-DSA-87 + SLH-DSA: sahtecilik için üç ailenin üçü de kırılmalı. |
 | Anahtar saklama | Shamir k-of-n (k−1 pay bilgi-kuramsal olarak hiçbir şey söylemez), YubiKey (anahtar cihazdan çıkmaz), parola kilidi. |
 | Tedarik zinciri | Vendor hash denetimi, tekrarlanabilir derleme, üçlü imzalı sürümler. |
-| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da; Kani biçimsel kanıtları (Shamir doğruluğu ve tek payın bilgi sızdırmaması, çerçeve sıra kuralları, ayrıştırıcıların paniksizliği, PADMÉ sınırları). |
+| Uygulama | Sabit dosyalarla uyumluluk, mutasyon testi, libFuzzer, istatistik testleri CI'da; Kani biçimsel kanıtları (Shamir doğruluğu ve tek payın bilgi sızdırmaması, çerçeve sıra kuralları, ayrıştırıcıların paniksizliği, PADMÉ sınırları); ProVerif protokol kanıtları (aşağıda). |
 | Rastgelelik | İşletim sistemi + CPU donanım üreteci + kaotik zamanlama titreşimi; biri bozulsa diğerleri korur. |
 
 ### Aynı parola, her seferinde farklı anahtar (öngörülemezlik)
@@ -306,6 +306,31 @@ GF(2⁸) çarpmada t bazen ~7'ye çıkar; ölçülen fark işlem başına ~0,002
 dal yoktur (`cmov`), yani gürültüdür. Bu bir istatistik testidir, kanıt değil; amaç bir gerilemeyi
 CI'da yakalamaktır.
 
+### Sır izi (valgrind)
+`scripts/ctgrind.sh` gizli baytları valgrind'e "tanımsız" bildirir: bir dal ya da bellek adresi onlara
+bağlıysa derlenmiş kodda (bağımlılıklar dahil) yeri gösterilir. KEM (X25519, ML-KEM, HQC), gizli kapsül,
+AEAD, HKDF, Shamir, imza ve kaotik katman kapsanır. İzin verilen yerler tek tek gerekçesiyle
+`scripts/ctgrind.allow` içindedir: açık değerler, zaten görünen kararlar, standardın reddetme
+örneklemesi ve aşağıdaki Fisher–Yates sınırı. x86-64 kodunu, koşulan yollarda sınar; mikromimari
+(güç, spekülatif yürütme) sızıntılarını görmez.
+
+### Protokol kanıtları (ProVerif)
+`proofs/*.pv`, `scripts/proverif.sh` (CI'da her değişiklikte). Saldırgan etkindir (ağı okur, değiştirir,
+kendi anahtar ve kimlikleriyle oynar), oturum sayısı sınırsızdır. Kanıtlanan:
+- **seal kapsülü** (`hybrid_kem.pv`): v4/v6'da X25519 ya da ML-KEM'den biri, v5/v7'de üç aileden biri
+  sağlam kaldıkça dosya anahtarı gizli. Hepsi kırılınca ele geçer (model boş değil).
+- **ratchet** (`ratchet.pv`): iletilerin gizliliği; Bob'un kabul ettiği init ve ilk ileti gerçekten
+  Alice'ten, Alice'in kabul ettiği yanıt gerçekten Bob'dan; iki kimlik anahtarı ve Bob'un yanıttan
+  sonraki durumu sonradan ele geçse de geçmiş iletiler gizli.
+- **grup** (`group.pv`): zinciri bilen kötü niyetli üye bile göndericinin adına ileti üretemez;
+  çıkarılan üye yeni zinciri okuyamaz; zincir anahtarı sonradan ele geçse de geçmiş iletiler gizli.
+
+Beklenen "yanlış" sonuçlar bilinçli sınırlardır: aynı ön anahtar yeniden kullanılırsa init tekrar
+oynatılabilir (aşağıda). Model simgeseldir: özet ve KDF ideal tek yönlü fonksiyon, AEAD ve imza
+ideal, hibrit imza ve ratchet'teki hibrit KEM tek ilkel olarak; ele geçirme sonrası iyileşme,
+atlanan anahtar önbelleği ve Kemeleon/Elligator kodlaması modelde yoktur. Kod ile model arasındaki
+eşleme elle yapılmıştır; bayt düzeyindeki uyumu `tests/format_spec.rs` ve `scripts/spec_decode.py` sınar.
+
 ### Hâlâ bilinen sınırlar (dürüstçe)
 
 - ML-KEM-1024 ve ML-DSA-87 Cryspen **libcrux** ile çalışır (sürüm sabit, `=0.0.13`). ML-KEM'in
@@ -332,8 +357,9 @@ CI'da yakalamaktır.
   bir durumun geri yüklenmesi fark edilmez: depoya yazabilen biri iki kaydın yerini değiştirebilir
   ya da eski kaydı geri koyabilir (alıcı tarafta eski mesaj yeniden açılır). Kayıtları kişiye
   bağlı anahtarlarla ayrı ayrı saklayın ve depoyu yazmaya karşı koruyun.
-- Kaotik katmanın karıştırma ve S-kutusu kurulumu anahtara bağlı bellek erişimi yapar (S-kutusunun
-  kendisi sabit zamanlıdır); bu yalnızca en iç, standart dışı katmanı ilgilendirir.
+- Kaotik katmanın Fisher–Yates karıştırması anahtara bağlı bellek erişimi yapar (S-kutusunun kurulması
+  ve uygulanması sabit zamanlıdır); biçimin parçası olduğundan bayt uyumluluğu bozulmadan kaldırılamaz
+  ve yalnızca en iç, standart dışı katmanı ilgilendirir.
 - "Kırılması imkânsız" kanıtlanamaz: üç ailenin de birlikte kırılması bugün bilinen hiçbir yöntemle
   mümkün değildir, ama bu bir kanıt değil, en iyi bilinen durumdur.
 - Bellek silme en iyi çabadır: `sha2`, `hmac` ve `hkdf` paketleri özet durumlarını kendileri silmez

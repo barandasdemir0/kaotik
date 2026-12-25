@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const PW: &str = "kX9#vL2qT!m8Rz4$wP7n";
+/// CLI'nin `PW` için kullandığı parola: PW ‖ "|CTX:" ‖ SHA-256(PW) ilk 16 hane ‖ "A1!".
+const CLI_PW: &str = "kX9#vL2qT!m8Rz4$wP7n|CTX:ec30c4b10ef6294eA1!";
 
 struct Tmp(PathBuf);
 impl Tmp {
@@ -172,6 +174,30 @@ fn stale_repair_data_is_not_applied_in_place() {
     assert!(!d.join("v.bin.damaged").exists());
 }
 
+/// İki parçalık dosya (4097–8192 bayt): parça sınırına düşen küçük bozulma ya da sonun kesilmesi iki
+/// parçayı da bozar; bu, eski sürümün onarım verisi sanılmaz, yerinde onarılır.
+#[test]
+fn two_shard_file_damaged_in_both_shards_is_repaired_in_place() {
+    let t = Tmp::new("twoshard");
+    let d = &t.0;
+    let f = d.join("k.bin");
+    let good: Vec<u8> = (0..4300u32).map(|i| (i * 7 % 253) as u8).collect();
+    for bad in [
+        [&good[..4090], &[0u8; 12][..], &good[4102..]].concat(), // sınırın iki yanı
+        good[..4050].to_vec(),                                    // ikinci parça tümüyle ve birincinin sonu kesik
+    ] {
+        std::fs::write(&f, &good).unwrap();
+        ok(d, &["repair-create", "-i", "k.bin"]);
+        std::fs::write(&f, &bad).unwrap();
+        ok(d, &["repair-fix", "-i", "k.bin"]);
+        assert!(std::fs::read(&f).unwrap() == good);
+        assert!(std::fs::read(d.join("k.bin.damaged")).unwrap() == bad);
+        for x in ["k.bin.damaged", "k.bin.krep"] {
+            std::fs::remove_file(d.join(x)).unwrap();
+        }
+    }
+}
+
 #[test]
 fn ignored_options_are_refused_before_any_output() {
     let t = Tmp::new("opts");
@@ -235,16 +261,20 @@ mod unix {
         let d = &t.0;
         std::fs::write(d.join("a"), "satirsonuyok").unwrap();
         ok(d, &["encrypt", "-i", "a", "-o", "a.kao"]);
-        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let s = Command::new(env!("CARGO_BIN_EXE_kaotik"))
-            .current_dir(d)
-            .env("KAOTIK_PASSWORD", PW)
-            .args(["decrypt", "-i", "a.kao", "-o", "-"])
-            .stdout(full)
-            .output()
-            .unwrap();
-        assert!(!s.status.success());
-        assert!(String::from_utf8_lossy(&s.stderr).contains("No space left"), "{s:?}");
+        // Veri de metin çıktısı da (ör. anahtar yazıldıktan sonraki parmak izi) panik değil, olağan hatadır.
+        for args in [&["decrypt", "-i", "a.kao", "-o", "-"][..], &["keygen", "-o", "k"], &["selftest"]] {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let s = Command::new(env!("CARGO_BIN_EXE_kaotik"))
+                .current_dir(d)
+                .env("KAOTIK_PASSWORD", PW)
+                .args(args)
+                .stdout(full)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&s.stderr);
+            assert!(s.status.code() == Some(1) && err.contains("No space left") && !err.contains("panicked"), "{s:?}");
+        }
+        assert!(d.join("k.key").exists() && d.join("k.pub").exists());
     }
 
     #[test]
@@ -391,4 +421,68 @@ mod unix {
         ok(d, &["repair-fix", "-i", "k.kao", "-o", "kopya"]);
         assert!(std::fs::read(d.join("kopya")).unwrap() == good);
     }
+}
+
+/// Bir dosyanın üzerine yeni sürümü yazan her komut yanındaki eski `.krep`'i de kaldırmalı: yoksa
+/// `repair-fix` sağlam dosyayı "bozuk" görüp eskisine çevirirdi (`rekey`'de çıkarılan alıcı geri gelirdi).
+#[test]
+fn rewriting_a_file_drops_its_old_repair_data() {
+    let t = Tmp::new("stale-krep");
+    let d = &t.0;
+    let krep = d.join("f.krep");
+    std::fs::write(d.join("src"), b"icerik").unwrap();
+    for n in ["a", "b"] {
+        ok(d, &["keygen", "-o", n]);
+    }
+    ok(d, &["seal", "-i", "src", "-o", "f", "--to", "a.pub", "--repair", "50"]);
+    assert!(krep.exists());
+    ok(d, &["rekey", "-i", "f", "-o", "f", "--key", "a.key", "--to", "b.pub"]);
+    assert!(!krep.exists());
+    fails(d, &["open", "-i", "f", "-o", "x", "--key", "a.key"], "");
+    ok(d, &["open", "-i", "f", "-o", "x", "--key", "b.key"]);
+
+    // `migrate`: yerinde yazar. Başka bir dosyaya yazan komut girdinin onarım verisine dokunmaz.
+    std::fs::copy(d.join("src"), &krep).unwrap();
+    ok(d, &["encrypt", "-i", "src", "-o", "g", "--mode", "aes"]);
+    assert!(krep.exists());
+    std::fs::copy(d.join("g"), d.join("f")).unwrap();
+    ok(d, &["migrate", "-i", "f", "-o", "f"]);
+    assert!(!krep.exists());
+}
+
+#[test]
+fn an_existing_certificate_is_not_overwritten() {
+    let t = Tmp::new("cert-exists");
+    let d = &t.0;
+    ok(d, &["keygen", "-o", "k"]);
+    ok(d, &["sign-keygen", "-o", "s"]);
+    let certify = ["certify", "--card", "k.pub", "--with", "s.sigkey"];
+    ok(d, &certify);
+    let before = std::fs::read(d.join("k.pub.cert")).unwrap();
+    fails(d, &certify, "k.pub.cert already exists; refusing to overwrite");
+    assert_eq!(std::fs::read(d.join("k.pub.cert")).unwrap(), before);
+}
+
+/// `migrate` aynı imzacıda kütüphaneyle yazılmış imzalı bağlamı korur ve yeni dosyayı da doldurur
+/// (PADMÉ: 1000 ve 1001 baytlık içerik aynı boyda dosya verir).
+#[test]
+fn migrate_keeps_the_signed_context_and_pads() {
+    let t = Tmp::new("migrate-ctx");
+    let d = &t.0;
+    ok(d, &["sign-keygen", "-o", "s"]);
+    let sk = kaotik::signfile::SigningKey::from_bytes(&std::fs::read(d.join("s.sigkey")).unwrap(), None).unwrap();
+    let mut sizes = Vec::new();
+    for n in [1000, 1001] {
+        let opts = kaotik::frame::FrameOptions { signer: Some(&sk), ctx: b"alicilar".to_vec(), ..Default::default() };
+        let mut f = Vec::new();
+        kaotik::encrypt_kaotik_with(&vec![7u8; n][..], &mut f, CLI_PW, opts).unwrap();
+        std::fs::write(d.join("f"), f).unwrap();
+        ok(d, &["migrate", "-i", "f", "-o", "g", "--to", "kaotik", "--sign-with", "s.sigkey"]);
+        let g = std::fs::read(d.join("g")).unwrap();
+        let mut plain = Vec::new();
+        let info = kaotik::decrypt_kaotik_full(&g[..], &mut plain, CLI_PW).unwrap().unwrap();
+        assert_eq!((plain.len(), &info.ctx[..]), (n, &b"alicilar"[..]));
+        sizes.push(g.len());
+    }
+    assert_eq!(sizes[0], sizes[1]);
 }

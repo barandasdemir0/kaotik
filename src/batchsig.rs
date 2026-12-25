@@ -17,7 +17,7 @@
 //! (sıra numaraları, düğüm sayısı) tek anlamlıdır: aynı mesajlar için ikinci bir geçerli kanıt yazılamaz.
 //!
 //! Kök, sıradan imzadan ayrı bir suite ile imzalanır ([`ROOT_SUITE`]): sıradan bir imza toplu imza
-//! başlığı yerine, başlık da sıradan imza yerine geçemez. Biçim: `FORMAT.md` §6c.
+//! başlığı yerine, başlık da sıradan imza yerine geçemez. Biçim: `FORMAT.md` §6d.
 use crate::error::{Error, Result};
 use crate::hybrid::{HybridSigningKey, HybridVerifyingKey, SIGNATURE_LEN};
 use crate::prelude::*;

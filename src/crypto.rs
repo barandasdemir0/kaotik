@@ -104,7 +104,10 @@ pub fn aes_gcm_decrypt_aad(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ciphert
 /// zamanlama gürültüsü karıştırılır (bkz. [`crate::entropy`]); biri bozuk ya da arka kapılı olsa
 /// bile diğerleri çıktıyı korur.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    clean_stack(|| crate::entropy::fill(buf))
+    clean_stack(|| crate::entropy::fill(buf))?;
+    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+    crate::ctgrind::on_random(buf);
+    Ok(())
 }
 
 pub fn gen_salt() -> Result<[u8; SALT_LEN]> {
@@ -228,6 +231,19 @@ mod tests {
             assert!(dirty.is_empty(), "bytes left on the stack: {dirty:?}");
         };
         std::thread::Builder::new().stack_size(8 << 20).spawn(job).unwrap().join().unwrap();
+    }
+
+    /// Her dosya kendi tuzunu ve nonce'unu alır: aynı parola aynı anahtarı vermez.
+    #[test]
+    fn salts_and_nonces_are_fresh() {
+        let salts: Vec<_> = (0..4).map(|_| gen_salt().unwrap()).collect();
+        let nonces: Vec<_> = (0..4).map(|_| gen_nonce().unwrap()).collect();
+        for i in 0..4 {
+            assert!(salts[i].iter().any(|&b| b != salts[i][0]) && nonces[i].iter().any(|&b| b != nonces[i][0]));
+            for j in 0..i {
+                assert!(salts[i] != salts[j] && nonces[i] != nonces[j]);
+            }
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {

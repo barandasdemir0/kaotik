@@ -26,8 +26,27 @@ macro_rules! eprint {
         let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!($($t)*));
     }};
 }
+/// Sonuçlar stdout'a: std'nin `println!`'i yazma hatasında (disk dolu, kapanan boru) panik verir. Hata
+/// burada saklanır, komut işini bitirir ve `main` onu olağan bir hata olarak bildirir (çıkış kodu 1).
+static STDOUT_ERROR: std::sync::OnceLock<io::Error> = std::sync::OnceLock::new();
+
+fn stdout_write(args: std::fmt::Arguments) {
+    if STDOUT_ERROR.get().is_none() {
+        if let Err(e) = io::stdout().write_fmt(args) {
+            let _ = STDOUT_ERROR.set(e);
+        }
+    }
+}
+macro_rules! println {
+    () => { crate::stdout_write(format_args!("\n")) };
+    ($($t:tt)*) => { crate::stdout_write(format_args!("{}\n", format_args!($($t)*))) };
+}
+macro_rules! print {
+    ($($t:tt)*) => { crate::stdout_write(format_args!($($t)*)) };
+}
 
 mod cli_ext;
+mod ktpm;
 
 const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
 const NEW_PASSWORD_ENV: &str = "KAOTIK_NEW_PASSWORD";
@@ -47,10 +66,33 @@ fn create_new_private(path: impl AsRef<std::path::Path>) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Yeni gizli dosya: yazılır ve diske indirilir (`fsync`). Yazma yarıda kalırsa (disk dolu) bu
-/// çağrının oluşturduğu yarım dosya silinir: boş ya da kesik bir anahtar dosyası kalmaz.
+/// Dosyanın **adını** da diske indirir: `fsync(dosya)` yalnızca içeriği garanti eder, elektrik
+/// kesilirse yeni ya da yeniden adlandırılmış dosya klasörde görünmeyebilir. Bazı dosya sistemleri
+/// klasör `fsync`'ini desteklemez; veri tam olduğundan bu hata sayılmaz.
+fn sync_parent(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Yeni gizli dosya (0600).
 fn write_new_private(path: &str, data: &[u8]) -> io::Result<()> {
-    let mut f = create_new_private(path).map_err(|e| match e.kind() {
+    write_new(path, data, create_new_private(path))
+}
+
+/// Yeni açık dosya: kart, imza açık anahtarı, sertifika (olağan izinlerle).
+fn write_new_public(path: &str, data: &[u8]) -> io::Result<()> {
+    write_new(path, data, std::fs::OpenOptions::new().write(true).create_new(true).open(path))
+}
+
+/// Yeni dosya yazılır ve diske indirilir (`fsync`). Yazma yarıda kalırsa (disk dolu) bu çağrının
+/// oluşturduğu yarım dosya silinir: boş ya da kesik bir anahtar ya da kart kalmaz.
+fn write_new(path: &str, data: &[u8], opened: io::Result<File>) -> io::Result<()> {
+    let mut f = opened.map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => io::Error::new(e.kind(), format!("{path} already exists; refusing to overwrite")),
         _ => e,
     })?;
@@ -58,13 +100,10 @@ fn write_new_private(path: &str, data: &[u8]) -> io::Result<()> {
     if res.is_err() {
         drop(f);
         let _ = std::fs::remove_file(path);
+    } else {
+        sync_parent(std::path::Path::new(path));
     }
     res
-}
-
-/// Açık veriyi (kart, sertifika) yeni bir dosyaya yazar; var olanın üzerine yazmaz.
-fn write_new(path: &str, data: &[u8]) -> io::Result<()> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(data)
 }
 
 /// `encrypt --mode kyber --key-out`: çıktı yerine konana kadar yeni gizli anahtar dosyası. Arada bir
@@ -1146,7 +1185,7 @@ fn format_day(days: u32) -> String {
 /// Yeni anahtarın açık kartını yazar (üzerine yazmadan) ve parmak izini gösterir.
 fn write_public_card(km: &KeyMaterial, pub_path: &str) -> kaotik::Result<()> {
     let card = km.public_card();
-    write_new(pub_path, &card)?;
+    write_new_public(pub_path, &card)?;
     eprintln!("Public key: {pub_path} (share this)");
     if km.expires_days() != 0 {
         eprintln!("Expires: {}", format_day(km.expires_days()));
@@ -1367,10 +1406,7 @@ mod tpm {
     use std::process::{Command, Stdio};
     use zeroize::Zeroizing;
 
-    const MAGIC: &[u8; 4] = b"KTPM";
-    const FLAG_PIN: u8 = 1;
-    const FLAG_PCR: u8 = 2;
-    const V2_FIXED: usize = 4 + 1 + 1 + 4 + 32 + 12;
+    use super::ktpm::{parse, FLAG_PCR, FLAG_PIN, MAGIC, V2_FIXED};
 
     pub fn is_sealed(b: &[u8]) -> bool {
         b.len() > 13 && &b[..4] == MAGIC && (b[4] == 1 || b[4] == 2)
@@ -1659,41 +1695,20 @@ mod tpm {
 
     pub fn unseal(blob: &[u8], pin: Option<&str>) -> kaotik::Result<Zeroizing<Vec<u8>>> {
         let bad = || err("not a TPM-sealed key".into());
-        let v2 = blob.get(4) == Some(&2);
-        let start = if v2 { V2_FIXED } else { 5 };
-        if blob.len() < start {
-            return Err(bad());
-        }
-        let (flags, mask) = if v2 { (blob[5], u32::from_be_bytes(blob[6..10].try_into().expect("4"))) } else { (0, 0) };
-        if flags & !(FLAG_PIN | FLAG_PCR) != 0 || (flags & FLAG_PCR != 0) != (mask != 0) || mask >> 24 != 0 {
-            return Err(bad());
-        }
-        let mut rest = &blob[start..];
-        let mut take = || -> kaotik::Result<Vec<u8>> {
-            let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().expect("4")) as usize;
-            let f = rest.get(4..4 + n).ok_or_else(bad)?.to_vec();
-            rest = &rest[4 + n..];
-            Ok(f)
-        };
-        let (pub_b, priv_b) = (take()?, take()?);
-        let body_at = blob.len() - rest.len();
-        if !v2 && !rest.is_empty() {
-            return Err(bad());
-        }
-        let a = if flags & FLAG_PIN != 0 {
+        let f = parse(blob).ok_or_else(bad)?;
+        let (flags, mask) = (f.flags, f.mask);
+        let a = if let Some((salt, params)) = f.kdf {
             let pin = pin.filter(|p| !p.is_empty()).ok_or_else(|| {
                 kaotik::Error::Password("This TPM key needs its PIN (--password-file or KAOTIK_PASSWORD)".into())
             })?;
-            let num = |i: usize| u32::from_be_bytes(blob[42 + i * 4..46 + i * 4].try_into().expect("4"));
-            let params = kaotik::keystore::KdfParams { m_cost_kib: num(0), t_cost: num(1), p_cost: num(2) };
-            Some(pin_secret(pin, &blob[10..42], params)?)
+            Some(pin_secret(pin, salt, params)?)
         } else {
             None
         };
         let w = work()?;
         let (pubf, privf, ctx) = (p(&w, "seal.pub"), p(&w, "seal.priv"), p(&w, "seal.ctx"));
-        std::fs::write(&pubf, pub_b)?;
-        std::fs::write(&privf, priv_b)?;
+        std::fs::write(&pubf, f.public)?;
+        std::fs::write(&privf, f.private)?;
         primary(&w)?;
         let loaded = run(&["tpm2_load", "-C", &p(&w, "primary.ctx"), "-u", &pubf, "-r", &privf, "-c", &ctx, "-Q"], None);
         flush(&w);
@@ -1723,11 +1738,11 @@ mod tpm {
         };
         flush(&w);
         let out = out?;
-        if !v2 {
+        if !f.v2 {
             return Ok(out);
         }
         let key = file_key(&out[..], a.as_deref());
-        kaotik::hybrid::open(&key, &blob[body_at..], &blob[..body_at]).map_err(|_| err("the key file is corrupted".into()))
+        kaotik::hybrid::open(&key, f.body, f.aad).map_err(|_| err("the key file is corrupted".into()))
     }
 }
 
@@ -1905,9 +1920,9 @@ impl AtomicOutput {
         drop(f);
         std::fs::rename(&self.tmp, &self.target)?;
         self.done = true;
+        sync_parent(&self.target);
         Ok(())
     }
-
 }
 
 /// Yazma izni (Unix: gerçek kullanıcıyla `access(W_OK)`, root için her zaman evet).
@@ -1954,6 +1969,23 @@ impl AtomicOutput {
     }
 }
 
+/// Açılan klasörün içeriğini diske indirir (tek dosya çıktısındaki `fsync`'in karşılığı). Çok küçük
+/// dosyalı arşivlerde dosya başına `fsync` dakikalar sürebilir: dosya sistemi tek çağrıyla eşitlenir.
+fn sync_tree(dir: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let d = File::open(dir)?;
+        // SAFETY: `d` bu çağrı boyunca açık olan geçerli bir tanımlayıcıdır.
+        if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Arşivi önce gizli bir ara klasöre açar, başarıda hedef ada taşır (yarım klasör bırakmaz).
 fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
     let t = std::path::Path::new(target);
@@ -1963,10 +1995,11 @@ fn extract_dir_to<R: Read>(r: R, target: &str) -> kaotik::Result<()> {
     let staging = staging_path(t, "kaotik-dir")?;
     let _deferred = cleanup::defer_signals();
     let (dirs, files) = kaotik::archive::extract(r, &staging)?;
-    if let Err(e) = std::fs::rename(&staging, t) {
+    if let Err(e) = sync_tree(&staging).and_then(|()| std::fs::rename(&staging, t)) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.into());
     }
+    sync_parent(t);
     eprintln!("Folder restored: {target} ({files} files, {dirs} folders)");
     Ok(())
 }
@@ -2242,7 +2275,11 @@ fn env_password(name: &str) -> Option<Zeroizing<String>> {
 fn main() {
     harden_process();
     let passwords = PASSWORD_ENVS.map(take_env_password);
-    if let Err(e) = run(passwords) {
+    let result = run(passwords).and_then(|()| {
+        let flushed = io::stdout().flush();
+        Ok(STDOUT_ERROR.get().map_or(flushed, |e| Err(io::Error::new(e.kind(), format!("stdout: {e}"))))?)
+    });
+    if let Err(e) = result {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
@@ -2271,8 +2308,19 @@ fn run(env: [kaotik::Result<Option<Zeroizing<String>>>; PASSWORD_ENVS.len()]) ->
     };
     // Onarım verisi istenmeden yazılan çıktının yanındaki eski `.krep` önceki dosyayı anlatır:
     // `repair-fix` onunla yeni dosyayı eski içeriğe döndürebilirdi. Başarılı yazımdan sonra silinir.
+    // `rekey` gövdeyi değiştirmediğinden özellikle tehlikelidir: yalnızca başlığı "onarmak" çıkarılan
+    // alıcıyı geri getirir, yenisini dışarıda bırakırdı.
     let stale_repair = match &cli.command {
-        Commands::Encrypt { output, repair: None, .. } | Commands::Seal { output, repair: None, .. } if output != "-" => {
+        Commands::Encrypt { output, repair: None, .. }
+        | Commands::Seal { output, repair: None, .. }
+        | Commands::Rekey { output, .. }
+        | Commands::Migrate { output, .. }
+        | Commands::TimelockLock { output, .. }
+        | Commands::PlausibleCreate { output, .. }
+        | Commands::ChaffPack { output, .. }
+        | Commands::SealSwitch { output, .. }
+            if output != "-" =>
+        {
             Some(format!("{output}.krep"))
         }
         _ => None,
@@ -2355,9 +2403,9 @@ fn make_repair(input: &str, pct: u8, output: Option<String>) -> kaotik::Result<(
     let mut f = File::open(input)?;
     // Onarım verisi dosyanın doğrusal birleşimidir: küçük dosyada içeriğin kendisi olur. Düz gizli
     // anahtar ve paylar için yazılmaz (parolalı / TPM / YubiKey anahtar dosyaları zaten şifrelidir).
-    let mut magic = [0u8; 4];
-    let got = f.read(&mut magic)?;
-    if got == 4 && [b"KPQS", b"KSHR", b"KSGS"].contains(&&magic) {
+    let mut magic = Vec::with_capacity(4);
+    (&f).take(4).read_to_end(&mut magic)?;
+    if [b"KPQS", b"KSHR", b"KSGS"].iter().any(|m| magic == *m) {
         return Err(kaotik::Error::Format(format!(
             "{input} is an unprotected secret key or share; repair data would contain it in the clear"
         )));
@@ -3154,7 +3202,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let secret_out = maybe_lock(sk.to_bytes(), protect, strong_kdf)?;
             write_new_private(&key_path, &secret_out)?;
             let vk = sk.verifying_key();
-            write_new(&pub_path, &vk.to_bytes())?;
+            write_new_public(&pub_path, &vk.to_bytes())?;
             eprintln!("Signing key: {key_path} (keep it private)\nPublic key: {pub_path} (publish this)");
             print_fingerprint(&vk.fingerprint(), false)
         }
@@ -3195,7 +3243,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let sk = load_signing_key(&with)?;
             let cert = kaotik::cert::certify(&sk, &raw, &label, kaotik::keyfile::today_days())?;
             let out = output.unwrap_or_else(|| cert_path(&card));
-            write_new(&out, &cert)?;
+            write_new_public(&out, &cert)?;
             eprintln!(
                 "Certificate: {out} (publish it next to {card})\nCard {} certified by {}",
                 PublicCard::parse(&raw)?.fingerprint(),
@@ -3301,11 +3349,13 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
             let sc = with.unwrap_or_else(|| format!("{input}.krep"));
             let target = output.unwrap_or_else(|| input.clone());
             // Bütün parçalar onarım verisinden farklıysa `.krep` büyük olasılıkla dosyanın eski bir
-            // sürümüne aittir: yerinde onarım yeni içeriği silerdi. Tek parçalık dosyada tek bir bozuk
-            // bayt da bütün parçayı bozar; orada ayırt edilemez (özgün yine `.damaged` olarak kalır).
+            // sürümüne aittir: yerinde onarım yeni içeriği silerdi. Bir ya da iki parçalık dosyada
+            // tek bir küçük bozulma (parça sınırında ya da sonun kesilmesi) da bütün parçaları bozar;
+            // orada ayırt edilemez (özgün yine `.damaged` olarak kalır). Üç ve daha çok parçada hepsini
+            // bozmak için en az bir parça boyu (4 KiB) bozulma gerekir.
             if same_file(&target, &input) {
                 let rep = kaotik::repair::check(io::BufReader::new(File::open(&input)?), File::open(&sc)?)?;
-                if !rep.intact && rep.shards > 1 && rep.bad_data == rep.shards {
+                if !rep.intact && rep.shards > 2 && rep.bad_data == rep.shards {
                     return Err(kaotik::Error::Format(format!(
                         "Every shard of {input} differs from {sc}: it may be repair data for an older version \
                          of the file. Repair into another file with -o and compare"
@@ -3335,6 +3385,7 @@ fn dispatch(cli: Cli) -> kaotik::Result<()> {
                 })?;
                 io::copy(&mut src, &mut dst)?;
                 dst.sync_all()?;
+                sync_parent(std::path::Path::new(&keep));
                 eprintln!("Original kept as {keep}");
             }
             // Yerinde onarım dosyanın izinlerini değiştirmez.

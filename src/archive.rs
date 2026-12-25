@@ -306,7 +306,7 @@ fn extract_entries<R: Read>(mut r: R, dest: &Path, has_time: bool) -> Result<(u6
         files += 1;
     }
     let mut extra = [0u8; 1];
-    if r.read(&mut extra)? != 0 {
+    if crate::format::fill(&mut r, &mut extra)? != 0 {
         return Err(bad("trailing data"));
     }
     for (p, t) in dir_times.iter().rev() {

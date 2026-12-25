@@ -49,6 +49,18 @@ mod tests {
         assert_eq!(days_from_civil(2024, 2, 29), Some(19_782));
         assert_eq!(days_from_civil(2023, 2, 29), None);
         assert_eq!(days_from_civil(2026, 4, 31), None);
+        // Ay ve gün sınırları.
+        for (m, d) in [(0, 1), (13, 1), (1, 0), (12, 32), (2, 30)] {
+            assert_eq!(days_from_civil(2024, m, d), None, "{m}-{d}");
+        }
+        assert_eq!(days_from_civil(2024, 12, 31), Some(20_088));
+        // Yüzyıl kuralı: 1900 ve 2100 artık değil, 2000 ve 2400 artık.
+        assert_eq!(days_from_civil(1900, 2, 29), None);
+        assert_eq!(days_from_civil(2100, 2, 29), None);
+        assert_eq!(days_from_civil(2000, 2, 29), Some(11_016));
+        // 400 yıllık dönemin son günü (2400-02-29) ve ertesi; gün sayıları Python datetime ile aynı.
+        let last = days_from_civil(2400, 2, 29).unwrap();
+        assert_eq!((last, civil_from_days(last), civil_from_days(last + 1)), (157_113, (2400, 2, 29), (2400, 3, 1)));
         for d in (0..2_932_897).step_by(97) {
             let (y, m, dd) = civil_from_days(d);
             assert_eq!(days_from_civil(y, m, dd), Some(d), "{d}");

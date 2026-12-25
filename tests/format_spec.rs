@@ -153,7 +153,7 @@ fn fresh_v12_file_opens_with_the_published_spec() {
     assert_eq!(got, data);
 }
 
-/// FORMAT.md §6c: `msg.batch` kütüphanenin doğrulayıcısı olmadan, belgedeki adımlarla doğrulanır.
+/// FORMAT.md §6d: `msg.batch` kütüphanenin doğrulayıcısı olmadan, belgedeki adımlarla doğrulanır.
 /// ML-DSA imzası başka bir uygulamayla (RustCrypto `ml-dsa`) denetlenir.
 #[test]
 fn batch_signature_verifies_by_spec() {

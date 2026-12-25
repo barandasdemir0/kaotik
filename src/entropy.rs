@@ -63,32 +63,53 @@ fn hardware(out: &mut Vec<u8>) {
     let _ = out;
 }
 
+/// Titreşim ölçümünün bellek gezintisi (saatten bağımsız kısmı; testte sabit vektörle sınanır).
+struct Walk {
+    table: [u64; 512],
+    /// Tent eşlemi x ∈ (0,1), μ ≈ 1.9999: kaotik bölge.
+    x: f64,
+    acc: u64,
+}
+
+impl Walk {
+    fn new() -> Self {
+        Self { table: [0; 512], x: 0.618_033_988_749_894_9, acc: 0 }
+    }
+
+    /// Gezinti uzunluğu ve adresleri, önceki ölçümün titreşimine bağlı (zincirleme).
+    fn walk(&mut self, i: usize) {
+        let Self { table, x, acc } = self;
+        for _ in 0..(32 + (*acc & 31)) {
+            *x = if *x < 0.5 { 1.9999 * *x } else { 1.9999 * (1.0 - *x) };
+            if !(1e-9..1.0 - 1e-9).contains(x) {
+                *x = 0.3819660112501051 + (*acc as f64 / u64::MAX as f64) * 0.1;
+            }
+            let idx = ((*x * 512.0) as usize ^ *acc as usize) & 511;
+            table[idx] = table[idx].wrapping_add(*acc ^ x.to_bits()).rotate_left(7);
+            *acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ table[(idx * 7 + i) & 511];
+        }
+    }
+
+    /// Ölçülen süreyi zincire katar.
+    fn absorb(&mut self, i: usize, dt: u64) {
+        self.acc ^= dt.rotate_left((i % 61) as u32);
+    }
+}
+
 /// Kaotik zamanlama titreşimi: 64 ölçüm, her biri bir önceki ölçüme bağlı bir bellek gezintisi.
 fn chaotic_jitter(out: &mut Vec<u8>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let start = std::time::Instant::now();
-        let mut table = [0u64; 512];
-        // Tent eşlemi x ∈ (0,1), μ ≈ 1.9999: kaotik bölge.
-        let mut x = 0.618_033_988_749_894_9_f64;
-        let mut acc = 0u64;
+        let mut w = Walk::new();
         for i in 0..64 {
             let t0 = start.elapsed().as_nanos() as u64;
-            // Gezinti uzunluğu ve adresleri, önceki ölçümün titreşimine bağlı (zincirleme).
-            for _ in 0..(32 + (acc & 31)) {
-                x = if x < 0.5 { 1.9999 * x } else { 1.9999 * (1.0 - x) };
-                if !(1e-9..1.0 - 1e-9).contains(&x) {
-                    x = 0.3819660112501051 + (acc as f64 / u64::MAX as f64) * 0.1;
-                }
-                let idx = ((x * 512.0) as usize ^ acc as usize) & 511;
-                table[idx] = table[idx].wrapping_add(acc ^ x.to_bits()).rotate_left(7);
-                acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ table[(idx * 7 + i) & 511];
-            }
+            w.walk(i);
             let dt = (start.elapsed().as_nanos() as u64).wrapping_sub(t0);
-            acc ^= dt.rotate_left((i % 61) as u32);
+            w.absorb(i, dt);
             out.extend_from_slice(&dt.to_le_bytes()[..2]);
         }
-        out.extend_from_slice(&acc.to_le_bytes());
+        out.extend_from_slice(&w.acc.to_le_bytes());
         if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             out.extend_from_slice(&d.as_nanos().to_le_bytes());
         }
@@ -146,6 +167,39 @@ mod tests {
         let mut big = vec![0u8; 40_000];
         fill(&mut big).unwrap();
         assert!(big[30_000..].iter().any(|&x| x != 0));
+    }
+
+    /// Gezinti belirlenimcidir: aynı süre dizisi aynı sonucu verir (sabit vektör), tek bir
+    /// nanosaniye farkı ise sonucu tümüyle değiştirir. Çıktı: 64 × 2 bayt süre + 8 bayt durum + 16 bayt saat.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn jitter_walk_is_pinned_and_amplifies_small_differences() {
+        let run = |nudge: u64| {
+            let mut w = Walk::new();
+            for i in 0..64 {
+                w.walk(i);
+                w.absorb(i, 1000 + i as u64 * 37 + u64::from(i == 40) * nudge);
+            }
+            let t: u64 = w.table.iter().fold(0, |h, &v| h.rotate_left(5) ^ v);
+            (w.acc, t, w.x.to_bits())
+        };
+        assert_eq!(run(0), (1749064905798709643, 9856708240513187077, 4606973180665887757));
+        let (a, b) = (run(0), run(1));
+        assert!(a.0 != b.0 && a.1 != b.1 && (a.0 ^ b.0).count_ones() > 10);
+        // Eşlem sıfıra düşünce (μ < 2 olduğundan bire çıkamaz) x zincirden yeniden kurulur: yeni
+        // değer yalnızca acc'ye bağlıdır, düşüşün tam yerine değil.
+        let reset = |x: f64| {
+            let mut w = Walk::new();
+            (w.x, w.acc) = (x, 0x0123_4567_89ab_cdef);
+            w.walk(3);
+            let t: u64 = w.table.iter().fold(0, |h, &v| h.rotate_left(5) ^ v);
+            (w.acc, t, w.x.to_bits())
+        };
+        assert_eq!(reset(1e-12), (9405693456535020646, 886980133629576129, 4594708697678665762));
+        assert_eq!(reset(1e-12), reset(3e-13));
+        let mut out = Vec::new();
+        chaotic_jitter(&mut out);
+        assert_eq!(out.len(), 64 * 2 + 8 + 16);
     }
 
     #[test]

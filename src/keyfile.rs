@@ -2260,3 +2260,24 @@ mod tests {
         assert!(err.to_string().contains("disagree"), "{err}");
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Eşik parçası (`.part`): her uzunluk ve içerikte panik yok; kabul edilen parçada
+    /// 2 ≤ k ≤ n ≤ 255 ve 1 ≤ x ≤ n (x = 0 sırrın kendisi olurdu).
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn parse_part_never_panics() {
+        let b: [u8; PART_LEN + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len());
+        if let Ok(p) = parse_part(&b[..len]) {
+            assert!(len == PART_LEN);
+            assert!((4..=7).contains(&p.version));
+            assert!(p.n <= 255 && p.k >= 2 && usize::from(p.k) <= p.n);
+            assert!(p.x >= 1 && usize::from(p.x) <= p.n);
+        }
+    }
+}

@@ -307,6 +307,12 @@ mod tests {
         for n in [0, 1, 16, 17, 21, SIGNATURE_LEN - 1, SIGNATURE_LEN, SIGNATURE_LEN + 20, empty.len() - 1] {
             assert!(!ok(&empty[..n]), "len {n}");
         }
+        // İmzası geçerli (gönderenin kendisi üretebilir) ama başlıktan ya da AEAD ekinden kısa: panik yok, ret.
+        for keep in [1 + CHAIN_ID_LEN, 5 + CHAIN_ID_LEN, 5 + CHAIN_ID_LEN + hybrid::SEAL_OVERHEAD - 1] {
+            let m = [&[VERSION][..], &a.chain_id, &[0; 4 + hybrid::SEAL_OVERHEAD]].concat()[..keep].to_vec();
+            let sig = a.signer.sign(&[&a.group_id[..], &m].concat(), CTX_GROUP).unwrap();
+            assert!(!ok(&[m, sig].concat()), "keep {keep}");
+        }
     }
 
     #[test]
@@ -359,7 +365,8 @@ mod tests {
         }
 
         let receiver = |raw: &[u8]| GroupReceiver::import(&k, &hybrid::seal(&k, raw, b"kaotik-group-receiver").unwrap());
-        for n in (0..10).chain([base - 36, base - 1]) {
+        // base − 16: `raw.len() − base` taşsaydı 36'nın katı olurdu (2⁶⁴ ≡ 16 mod 36).
+        for n in (0..10).chain([base - 52, base - 36, base - 16, base - 1]) {
             assert!(receiver(&dist[..n]).is_err(), "receiver len {n}");
         }
         assert!(receiver(&dist).unwrap().cached.is_empty());
