@@ -278,20 +278,44 @@ Zarfı açmak:
 kaotik unseal-switch --input belge.switch --output belge.kaos --emergency-key "AcilAnahtar!"
 ```
 
-### 8.4 Steganografi
+### 8.4 Steganografi (resmin içine yazı, resmin içine resim)
 
-Veriyi taşıyıcı bir dosyanın en düşük anlamlı bitlerine (LSB) gömmek. Yük şifrelenmez: önce
-`encrypt` ile şifrelenmiş bir dosya gömün (örnekteki `belge.kaos` gibi):
-
-```bash
-kaotik stego-embed --carrier video.bin --input belge.kaos --output video_stego.bin --password "mavi-kedi-yagmur-kalem-orman"
-```
-
-Gömülü veriyi çıkarmak:
+Bir dosyayı (yazı, başka bir resim, şifreli belge; ne olursa) bir resmin piksellerine gizlemek:
 
 ```bash
-kaotik stego-extract --input video_stego.bin --output belge.kaos --password "mavi-kedi-yagmur-kalem-orman"
+kaotik stego-embed --carrier tatil.png --input gizli.txt --output tatil_yeni.png --password-file parola.txt
 ```
+
+Geri almak:
+
+```bash
+kaotik stego-extract --input tatil_yeni.png --output gizli.txt --password-file parola.txt
+```
+
+- **Resim bozulmaz:** PNG, BMP ve PPM/PGM resimlerde yük yalnızca renk değerlerinin en düşük
+  bitlerine yazılır. Çıktı aynı biçimde, aynı boyutta bir resimdir ve her resim programında açılır;
+  her renk değeri en çok 1 değişir (gözle görülmez). Başlık, alfa kanalı ve PNG'nin öteki parçaları
+  (metin, zaman, renk profili) olduğu gibi kalır. PNG yeniden sıkıştırıldığı için dosya boyu biraz
+  değişebilir; BMP ve PPM'de bayt bayt aynı boydadır.
+- **Desteklenenler:** PNG gri, RGB, gri+alfa ve RGBA (8 ya da 16 bit, taramasız); BMP 24 ve 32 bit
+  (sıkıştırmasız); PPM (P6) ve PGM (P5). Paletli ya da 8 bitten az PNG, taramalı PNG ve sıkıştırılmış
+  BMP açık bir hatayla reddedilir: önce bir resim programıyla RGB PNG olarak kaydedin.
+- **JPEG, GIF ve WebP reddedilir:** bunlar kayıplı ya da paletli biçimlerdir; gizli bitler kayıtta
+  kaybolur ve bozulmuş dosya bir şey gizlendiğini ele verir. JPEG fotoğrafı önce PNG'ye çevirin.
+  Gizlenmiş resmi de PNG olarak gönderin: mesajlaşma uygulamaları ve sosyal ağlar resimleri yeniden
+  sıkıştırır ve gizli veriyi siler (dosya olarak gönderin).
+- **Sığan boyut:** gizlenebilecek en büyük dosya yaklaşık *genişlik × yükseklik × kanal sayısı ÷ 8*
+  bayttan 40 bayt eksiktir. 1920×1080 RGB bir resme yaklaşık 760 KB sığar. Sığmazsa komut kaç bayt
+  sığdığını söyler.
+- **Gizlilik:** yük ve uzunluğu paroladan (Argon2id) türetilen anahtarla ChaCha20-Poly1305 ile
+  şifrelenir ve doğrulanır; değerler resme parolayla seçilen rastgele sırada dağılır. Yanlış parola
+  ya da değiştirilmiş resim hiçbir şey vermez. Gömülen bitler rastgeleden ayırt edilemez ve
+  değerler ±1 değiştirilir (en düşük biti doğrudan yazmanın bıraktığı istatistik izi bırakmaz). Yine
+  de gizlenen yük büyüdükçe istatistiksel çözümlemeyle fark edilme olasılığı artar: resmin
+  kapasitesinin küçük bir kısmını kullanmak en güvenlisidir.
+- **Resim olmayan taşıyıcılar** (ör. `video.bin`) eski bayt biçimini kullanır: yük dosyanın
+  baytlarının en düşük bitlerine yazılır, dosya biçimi korunmaz ve yük şifrelenmez (önce `encrypt`
+  ile şifreleyin). Eski sürümlerle gizlenmiş dosyalar `stego-extract` ile açılmaya devam eder.
 
 ### 8.5 Çok boyutlu anahtar
 
@@ -402,6 +426,7 @@ parmak izi `C239-EE61-E3F4-5585-05EE-7EE4-158A-F927`'dir (`kaotik fingerprint ke
 |---|---|
 | Birim + entegrasyon testleri | `cargo test --release` |
 | Eski/yeni biçim uyumluluğu (sabit dosyalar) | `scripts/compat_check.sh target/release/kaotik` |
+| Resim steganografisi (PNG/BMP/PPM, zlib; bağımsız kodlayıcıların örnekleri `tests/vectors/stego`) | `cargo test --release --bin kaotik stego` |
 | Sürüm sırrı kurulum betiği (sahte `gh` ile) | `scripts/setup_release_test.sh target/release/kaotik` |
 | Mutasyon testi (bozuk dosya asla farklı içerikle açılmaz) | `KAOTIK_MUTATIONS=1000 cargo test --release --test mutation` |
 | Fuzzing (libFuzzer) | `cd fuzz && cargo +nightly fuzz run keyfiles` (hedefler: `cargo fuzz list`) |

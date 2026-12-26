@@ -695,3 +695,26 @@ fn timelock_resumes_from_its_checkpoint() {
     assert_eq!(d.read("c"), "sabir");
     assert!(!exists(d.path("a.progress")));
 }
+
+/// Resmin içine resim: çıktı yine PNG'dir (imza, IHDR ve öteki parçalar aynı), içteki dosya bayt
+/// bayt geri gelir; JPEG taşıyıcı reddedilir ve geride çıktı bırakmaz.
+#[test]
+fn stego_hides_a_picture_inside_a_picture() {
+    let d = Dir::new("stego");
+    let v = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/stego");
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fx.join("msg.stego.png"), d.path("dis.png")).unwrap();
+    std::fs::copy(v.join("ga8.png"), d.path("ic.png")).unwrap();
+    d.ok(&["stego-embed", "--carrier", "dis.png", "-i", "ic.png", "-o", "yeni.png"]);
+    let (old, new) = (std::fs::read(d.path("dis.png")).unwrap(), std::fs::read(d.path("yeni.png")).unwrap());
+    assert_eq!(new[..33], old[..33], "PNG signature and IHDR are kept");
+    assert_ne!(new, old);
+    d.ok(&["stego-extract", "-i", "yeni.png", "-o", "geri.png"]);
+    assert_eq!(std::fs::read(d.path("geri.png")).unwrap(), std::fs::read(d.path("ic.png")).unwrap());
+    let wrong = d.cmd(&["stego-extract", "-i", "yeni.png", "-o", "yanlis"]).env("KAOTIK_PASSWORD", format!("{PW}-yanlis")).output().unwrap();
+    assert!(!wrong.status.success() || std::fs::read(d.path("yanlis")).unwrap() != std::fs::read(d.path("ic.png")).unwrap());
+    std::fs::write(d.path("foto.jpg"), [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[0x40; 5000]].concat()).unwrap();
+    d.fails(&["stego-embed", "--carrier", "foto.jpg", "-i", "ic.png", "-o", "x.jpg"], "JPEG carriers are not supported");
+    assert!(!exists(d.path("x.jpg")));
+    d.fails(&["stego-embed", "--carrier", "ic.png", "-i", "dis.png", "-o", "y.png"], "Carrier image too small");
+}

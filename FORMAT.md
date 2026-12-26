@@ -8,7 +8,7 @@ ve imza dosyalarının çoğu (KKEY, KPQS v1/v2, KSPW, KSGS, KSGP, KSIG, KSHR, K
 ve KTPM §6 / §6b'dedir) ile CLI'ın isteğe bağlı
 katmanlarının (DMS1/DMS2 dead-man zarfı, kuantum kanaryası, polimorfik sarma, entropi zehirleme,
 chaff, stego) bayt düzeni burada anlatılmaz; ilgili modüllerin (`src/cli_ext.rs` dâhil) başındaki
-belgelerdedir.
+belgelerdedir (resim steganografisi: `stego_image_embed` ve `src/stego_image.rs`).
 
 Kurallar: `||` art arda ekleme; `u16/u32/u64 BE` büyük-endian işaretsiz tamsayı; aksi
 belirtilmedikçe uzunluklar bayttır. Tüm etiket (label) dizgileri ASCII'dir ve tırnaksız yazılır.

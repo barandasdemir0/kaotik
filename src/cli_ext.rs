@@ -7,6 +7,7 @@
 //! HMAC-SHA256 ile sabit zamanlı karşılaştırılır. v1 dosyaları yalnızca okunabilir (geri uyum).
 use hmac::{Hmac, Mac};
 use kaotik::{crypto, decrypt_kaotik};
+use crate::stego_image;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -375,13 +376,169 @@ fn get_bits(from: &[u8], data: &mut [u8], at: impl Fn(usize) -> usize) {
     }
 }
 
-/// v2: ilk 128 taşıyıcı baytın LSB'lerinde rastgele tuz; kalan konumlar Argon2id ile
-/// türetilmiş anahtarla karıştırılır (v1'deki SHA-256(parola) tohumunun aksine kaba kuvvete dayanıklı).
+/// Resim taşıyıcı (stego v3). Gizli bitler renk örneklerinin LSB'lerindedir (örnek sırası
+/// [`stego_image`]'da):
+///
+/// - örnek 0..128: 16 baytlık rastgele tuz (bayt bayt, her baytın en düşük biti önce);
+/// - anahtar = Argon2id(parola, tuz) → HKDF(`kaotik-cli-wrap-v2`, `stego-image`) (32 bayt), ondan
+///   HKDF-Expand ile şifre anahtarı, 8 baytlık uzunluk maskesi ve 8 baytlık konum tohumu;
+/// - kalan örnekler tohumla seyrek Fisher–Yates (splitmix64, `% (n − i)`) ile sıralanır; ilk
+///   64 konumda `u64 LE uzunluk ⊕ maske`, ardından ChaCha20-Poly1305(şifre anahtarı, sıfır nonce)
+///   ile şifrelenmiş yük ve 16 baytlık etiket.
+///
+/// Gömülen her şey rastgeleden ayırt edilemez (uzunluk dahil); yanlış parola etiket denetiminde
+/// kalır. Bit değişimi ±1 (LSB eşleme, yön rastgele): LSB değiştirmenin bıraktığı çift değer
+/// izine (ki-kare, RS çözümlemesi) karşı. Yalnızca bit değişecek örneklere dokunulur.
+fn stego_image_embed(mut img: stego_image::Image, secret: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let n = img.samples();
+    let salt_bits = STEGO_SALT_LEN * 8;
+    let needed = secret.len().checked_add(STEGO_LEN_BYTES + 16).and_then(|b| b.checked_mul(8)).ok_or("Payload too large")?;
+    if needed > n.saturating_sub(salt_bits) {
+        let room = n.saturating_sub(salt_bits) / 8;
+        return Err(format!(
+            "Carrier image too small: {} bytes fit, {} needed",
+            room.saturating_sub(STEGO_LEN_BYTES + 16),
+            secret.len()
+        ));
+    }
+    let salt = random::<STEGO_SALT_LEN>()?;
+    let keys = StegoImageKeys::derive(password, &salt)?;
+    let mut data = Zeroizing::new(Vec::with_capacity(needed / 8));
+    data.extend_from_slice(&(secret.len() as u64 ^ keys.len_mask).to_le_bytes());
+    data.extend_from_slice(&keys.seal(secret)?);
+    let mut dirs = vec![0u8; (salt_bits + needed).div_ceil(8)];
+    crypto::random_bytes(&mut dirs).map_err(|e| e.to_string())?;
+    for i in 0..salt_bits {
+        img.set(i, bit_at(&salt, i), bit_at(&dirs, i));
+    }
+    let mut pick = SparseShuffle::new(n - salt_bits, keys.seed);
+    for i in 0..needed {
+        img.set(salt_bits + pick.next(), bit_at(&data, i), bit_at(&dirs, salt_bits + i));
+    }
+    Ok(img.encode())
+}
+
+/// `None`: bu parolayla gömülmüş resim yükü yok (eski biçimler denenebilir).
+fn stego_image_extract(img: &stego_image::Image, password: &str) -> Result<Option<Vec<u8>>, String> {
+    let n = img.samples();
+    let salt_bits = STEGO_SALT_LEN * 8;
+    // Uzunluk ve etiketten sonra kalan bayt; tuza ya da bunlara yetmeyen resimde yük yok.
+    let Some(room) = (n.saturating_sub(salt_bits) / 8).checked_sub(STEGO_LEN_BYTES + 16) else {
+        return Ok(None);
+    };
+    let read = |pick: &mut dyn FnMut() -> usize, out: &mut [u8]| {
+        for i in 0..out.len() * 8 {
+            out[i / 8] |= img.bit(pick()) << (i % 8);
+        }
+    };
+    let mut salt = [0u8; STEGO_SALT_LEN];
+    let mut seq = 0..salt_bits;
+    read(&mut || seq.next().expect("salt"), &mut salt);
+    let keys = StegoImageKeys::derive(password, &salt)?;
+    let mut shuffle = SparseShuffle::new(n - salt_bits, keys.seed);
+    let mut pick = || salt_bits + shuffle.next();
+    let mut len = [0u8; STEGO_LEN_BYTES];
+    read(&mut pick, &mut len);
+    let len = u64::from_le_bytes(len) ^ keys.len_mask;
+    if len > room as u64 {
+        return Ok(None);
+    }
+    let mut sealed = vec![0u8; len as usize + 16];
+    read(&mut pick, &mut sealed);
+    Ok(keys.open(&sealed))
+}
+
+/// `b`'nin `i`. biti (her baytın en düşük biti önce).
+fn bit_at(b: &[u8], i: usize) -> u8 {
+    b[i / 8] >> (i % 8) & 1
+}
+
+struct StegoImageKeys {
+    aead: Zeroizing<[u8; 32]>,
+    len_mask: u64,
+    seed: u64,
+}
+
+impl StegoImageKeys {
+    fn derive(password: &str, salt: &[u8]) -> Result<Self, String> {
+        let k = wrap_key(password, salt, b"stego-image")?;
+        let okm = Zeroizing::new(crypto::hkdf_expand(&k[..], b"kaotik-stego-image-v3", 48, None).map_err(|e| e.to_string())?);
+        let mut aead = Zeroizing::new([0u8; 32]);
+        aead.copy_from_slice(&okm[..32]);
+        let word = |at: usize| u64::from_le_bytes(okm[at..at + 8].try_into().expect("8"));
+        Ok(Self { aead, len_mask: word(32), seed: word(40) })
+    }
+
+    fn cipher(&self) -> chacha20poly1305::ChaCha20Poly1305 {
+        use chacha20poly1305::aead::KeyInit;
+        chacha20poly1305::ChaCha20Poly1305::new((&*self.aead).into())
+    }
+
+    /// Anahtar dosya başına (rastgele tuz) tek kullanımlık: sıfır nonce güvenli.
+    fn seal(&self, msg: &[u8]) -> Result<Vec<u8>, String> {
+        use chacha20poly1305::aead::AeadInOut;
+        let mut buf = msg.to_vec();
+        let tag = self
+            .cipher()
+            .encrypt_inout_detached(&Default::default(), b"", buf.as_mut_slice().into())
+            .map_err(|_| "Stego encryption failed")?;
+        buf.extend_from_slice(&tag);
+        Ok(buf)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        use chacha20poly1305::aead::AeadInOut;
+        let (body, tag) = sealed.split_at(sealed.len().checked_sub(16)?);
+        let mut buf = body.to_vec();
+        let tag = <&chacha20poly1305::Tag>::try_from(tag).ok()?;
+        self.cipher().decrypt_inout_detached(&Default::default(), b"", buf.as_mut_slice().into(), tag).ok()?;
+        Some(buf)
+    }
+}
+
+/// `0..n`'nin anahtarlı rastgele sırasından ilk birkaç öğe; bellek kullanılan öğe sayısıyla orantılı
+/// (büyük resimlerde bütün permütasyon kurulmaz). Fisher–Yates'in baştan yürüyen biçimi.
+struct SparseShuffle {
+    n: usize,
+    i: usize,
+    seed: u64,
+    moved: std::collections::HashMap<usize, usize>,
+}
+
+impl SparseShuffle {
+    fn new(n: usize, seed: u64) -> Self {
+        Self { n, i: 0, seed, moved: Default::default() }
+    }
+
+    fn next(&mut self) -> usize {
+        assert!(self.i < self.n, "shuffle exhausted");
+        let j = self.i + (splitmix64(&mut self.seed) % (self.n - self.i) as u64) as usize;
+        let at = |m: &std::collections::HashMap<usize, usize>, k: usize| *m.get(&k).unwrap_or(&k);
+        let (vi, vj) = (at(&self.moved, self.i), at(&self.moved, j));
+        self.moved.insert(j, vi);
+        self.moved.remove(&self.i);
+        self.i += 1;
+        vj
+    }
+}
+
+/// Taşıyıcı desteklenen bir resimse (PNG, BMP, PPM/PGM) yük yalnızca piksellere gömülür ve çıktı
+/// yine açılan bir resimdir ([`stego_image_embed`]). JPEG, GIF ve WebP reddedilir (yeniden
+/// sıkıştırma bitleri siler, bozuk dosya gizlemeyi ele verir). Diğer dosyalarda v2 bayt biçimi:
+/// ilk 128 taşıyıcı baytın LSB'lerinde rastgele tuz; kalan konumlar Argon2id ile türetilmiş
+/// anahtarla karıştırılır (v1'deki SHA-256(parola) tohumunun aksine kaba kuvvete dayanıklı).
 pub fn stego_embed(carrier: &[u8], secret: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    match stego_image::open(carrier)? {
+        Some(img) => stego_image_embed(img, secret, password),
+        None => stego_embed_bytes(carrier, secret, password),
+    }
+}
+
+fn stego_embed_bytes(carrier: &[u8], secret: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let salt_bits = STEGO_SALT_LEN * 8;
     let payload = [&(secret.len() as u64).to_le_bytes()[..], secret].concat();
     let needed_bits = payload.len().checked_mul(8).ok_or("Payload too large")?;
-    if carrier.len() < salt_bits || needed_bits > carrier.len() - salt_bits {
+    if needed_bits > carrier.len().saturating_sub(salt_bits) {
         return Err("Carrier file too small for payload".into());
     }
 
@@ -409,7 +566,14 @@ fn stego_read(bits: &[u8], pos: &[usize], base: usize) -> Option<Vec<u8>> {
     Some(payload)
 }
 
+/// Önce resim biçimi denenir (doğrulanmış: yanlış parola ya da resim olmayan dosya buradan geçemez),
+/// sonra eski bayt biçimleri (v2, v1).
 pub fn stego_extract(stego: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    if let Ok(Some(img)) = stego_image::open(stego) {
+        if let Some(p) = stego_image_extract(&img, password)? {
+            return Ok(p);
+        }
+    }
     let salt_bits = STEGO_SALT_LEN * 8;
     if stego.len() < STEGO_LEN_BYTES * 8 {
         return Err("Stego file too small".into());
@@ -723,6 +887,166 @@ mod tests {
             assert!(chaff_unpack(&chaff[..n], PW).is_err(), "chaff {n}");
         }
         assert!(polymorphic_unwrap(&poly[..95], PW).is_err());
+    }
+
+    fn ppm(w: usize, h: usize) -> Vec<u8> {
+        let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
+        f.extend((0..w * h * 3).map(|i| (i * 31 % 251) as u8));
+        f
+    }
+
+    fn vector(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/vectors/stego/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Resim taşıyıcı: çıktı yine aynı resim (aynı örnek sayısı, her örnek en çok ±1), yük geri gelir.
+    #[test]
+    fn stego_in_images_keeps_the_picture() {
+        const MSG: &[u8] = b"resim icinde yazi";
+        for carrier in [ppm(40, 30), vector("pil_rgb8.png"), vector("rgb16.png"), vector("ga8.png")] {
+            let before = stego_image::open(&carrier).unwrap().unwrap();
+            let s = stego_embed(&carrier, MSG, PW).unwrap();
+            let after = stego_image::open(&s).unwrap().unwrap();
+            assert_eq!(after.samples(), before.samples());
+            let changed = (0..before.samples()).filter(|&i| before.value(i) != after.value(i)).count();
+            assert!((0..before.samples()).all(|i| before.value(i).abs_diff(after.value(i)) <= 1));
+            // Değişen örnek, yazılan bit sayısından (128 tuz + 8·(8 + 17 + 16)) fazla olamaz.
+            assert!(changed <= 128 + 8 * (8 + MSG.len() + 16), "{changed}");
+            assert!(changed > 0);
+            assert_eq!(stego_extract(&s, PW).unwrap(), MSG);
+            assert_eq!(stego_image_extract(&after, BAD).unwrap(), None);
+            assert_ne!(stego_extract(&s, BAD).ok().as_deref(), Some(MSG));
+            // Tuz ve ±1 yönleri rastgele: iki gömme aynı çıkmaz.
+            assert_ne!(stego_embed(&carrier, MSG, PW).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn stego_image_capacity_is_exact() {
+        // 16×8×3 = 384 örnek: 128 tuz, kalan 32 bayt; 8 uzunluk + 16 etiket → 8 bayt yük.
+        let c = ppm(16, 8);
+        for n in 0..=8 {
+            let data = vec![0xA5; n];
+            assert_eq!(stego_extract(&stego_embed(&c, &data, PW).unwrap(), PW).unwrap(), data);
+        }
+        assert!(stego_embed(&c, &[0; 9], PW).unwrap_err().contains("8 bytes fit, 9 needed"));
+        // Tuza bile yetmeyen resim.
+        assert!(stego_embed(&ppm(4, 4), b"", PW).unwrap_err().contains("0 bytes fit"));
+        // En küçük resim: 128 + 8·(8 + 16) = 320 örnek.
+        assert!(stego_embed(&ppm(4, 26), b"", PW).is_err());
+        assert!(stego_embed(&ppm(4, 27), b"", PW).is_ok());
+        // Okurken de: yük alanı olmayan resim bu biçimde okunmaz (eski biçimlere düşer).
+        assert_eq!(stego_image_extract(&stego_image::open(&ppm(4, 26)).unwrap().unwrap(), PW).unwrap(), None);
+    }
+
+    /// Yükün tek biti değişirse resim yolu reddeder (etiket); uzunluk ya da tuz değişirse de.
+    #[test]
+    fn stego_image_payload_is_authenticated() {
+        let s = stego_embed(&ppm(20, 10), b"dogrulanan yuk", PW).unwrap();
+        let img = stego_image::open(&s).unwrap().unwrap();
+        let mut salt = [0u8; STEGO_SALT_LEN];
+        for i in 0..128 {
+            salt[i / 8] |= img.bit(i) << (i % 8);
+        }
+        let keys = StegoImageKeys::derive(PW, &salt).unwrap();
+        let mut shuffle = SparseShuffle::new(img.samples() - 128, keys.seed);
+        let pos: Vec<usize> = (0..8 * (8 + 14 + 16)).map(|_| 128 + shuffle.next()).collect();
+        assert_eq!(stego_image_extract(&img, PW).unwrap().unwrap(), b"dogrulanan yuk");
+        for &at in [0, 63, 64, 64 + 8 * 14 - 1, 64 + 8 * 14, pos.len() - 1].iter().map(|&k| &pos[k]).chain(&[5]) {
+            let mut bad = stego_image::open(&s).unwrap().unwrap();
+            bad.set(at, bad.bit(at) ^ 1, 1);
+            assert_eq!(stego_image_extract(&bad, PW).unwrap(), None, "{at}");
+        }
+    }
+
+    /// Uzunluk alanı resme sığmayan bir değer gösterirse (bozuk ya da kötü niyetli dosya) okuma
+    /// sınırda durur; tam sınırdaki resim ve yük okunur.
+    #[test]
+    fn stego_image_length_is_bounded() {
+        // 320 örnek: tuz + uzunluk + etiket, yük alanı 0.
+        let mut exact = b"P5 320 1 255\n".to_vec();
+        exact.extend((0..320).map(|i| (i * 7 % 256) as u8));
+        assert_eq!(stego_extract(&stego_embed(&exact, b"", PW).unwrap(), PW).unwrap(), b"");
+        let c = ppm(16, 8);
+        let s = stego_embed(&c, &[1; 8], PW).unwrap();
+        let img = stego_image::open(&s).unwrap().unwrap();
+        let salt: Vec<u8> = (0..STEGO_SALT_LEN).map(|k| (0..8).map(|b| img.bit(k * 8 + b) << b).sum()).collect();
+        let keys = StegoImageKeys::derive(PW, &salt).unwrap();
+        let mut shuffle = SparseShuffle::new(img.samples() - 128, keys.seed);
+        let pos: Vec<usize> = (0..64).map(|_| 128 + shuffle.next()).collect();
+        for (len, ok) in [(8u64, true), (9, false), (40, false), (u64::MAX, false)] {
+            let mut bad = stego_image::open(&s).unwrap().unwrap();
+            let masked = (len ^ keys.len_mask).to_le_bytes();
+            for (i, &at) in pos.iter().enumerate() {
+                bad.set(at, bit_at(&masked, i), 0);
+            }
+            assert_eq!(stego_image_extract(&bad, PW).unwrap().is_some(), ok, "{len}");
+        }
+    }
+
+    /// ±1 yönleri rastgele: artan ve azalan değer sayıları dengeli, yerleri gömmeden gömmeye değişir.
+    #[test]
+    fn stego_image_directions_are_random() {
+        // Orta değerli taşıyıcı (0 ve 255 sınırı yok): her değişen örnek yönünü gösterir.
+        let mut c = b"P5 200 100 255\n".to_vec();
+        c.extend((0..20_000).map(|i| 100 + (i * 13 % 50) as u8));
+        let base = stego_image::open(&c).unwrap().unwrap();
+        let ups = |s: &[u8]| -> Vec<bool> {
+            let img = stego_image::open(s).unwrap().unwrap();
+            (0..base.samples()).filter(|&i| img.value(i) != base.value(i)).map(|i| img.value(i) > base.value(i)).collect()
+        };
+        let a = ups(&stego_embed(&c, &[0x5A; 2000], PW).unwrap());
+        let up = a.iter().filter(|&&u| u).count();
+        assert!(a.len() > 7000 && (a.len() * 2 / 5..a.len() * 3 / 5).contains(&up), "{up}/{}", a.len());
+        // Ardışık değişikliklerin yönleri birbirinden bağımsız: aynı yönlü komşu oranı da ≈ ½.
+        let same = a.windows(2).filter(|w| w[0] == w[1]).count();
+        assert!((a.len() * 2 / 5..a.len() * 3 / 5).contains(&same), "{same}/{}", a.len());
+    }
+
+    /// Eski (bayt) biçimde resme gömülmüş dosyalar açılmaya devam eder; resim olmayan taşıyıcılar
+    /// eskisi gibi bayt biçimini kullanır.
+    #[test]
+    fn stego_old_byte_format_still_opens() {
+        for carrier in [ppm(40, 30), vector("rgb8.png"), [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[7; 2000]].concat()] {
+            let s = stego_embed_bytes(&carrier, b"eski bicim", PW).unwrap();
+            assert_eq!(stego_extract(&s, PW).unwrap(), b"eski bicim");
+        }
+        let raw = stego_embed(&[0x55; 300], b"x", PW).unwrap();
+        assert_eq!(raw.len(), 300);
+        assert!(stego_image::open(&raw).unwrap().is_none());
+        // Kayıplı biçimler reddedilir: bitler yeniden sıkıştırmada kaybolur, bozuk dosya gizlemeyi ele verir.
+        for lossy in [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"GIF89a"] {
+            let c = [lossy, &[0x55; 3000][..]].concat();
+            assert!(stego_embed(&c, b"x", PW).unwrap_err().contains("not supported"));
+        }
+    }
+
+    #[test]
+    fn sparse_shuffle_is_a_keyed_permutation() {
+        for n in [1, 2, 10, 1000] {
+            let mut a = SparseShuffle::new(n, 42);
+            let mut got: Vec<usize> = (0..n).map(|_| a.next()).collect();
+            assert!(a.moved.is_empty());
+            let first = got.clone();
+            got.sort_unstable();
+            assert_eq!(got, (0..n).collect::<Vec<_>>());
+            let mut b = SparseShuffle::new(n, 42);
+            assert!(first.iter().all(|&v| v == b.next()));
+            if n >= 10 {
+                let mut c = SparseShuffle::new(n, 43);
+                assert_ne!(first, (0..n).map(|_| c.next()).collect::<Vec<_>>());
+                assert_ne!(first, (0..n).collect::<Vec<_>>());
+            }
+        }
+        // Bellek çekilen öğe sayısıyla orantılı.
+        let mut big = SparseShuffle::new(usize::MAX / 2, 7);
+        for _ in 0..100 {
+            assert!(big.next() < usize::MAX / 2);
+        }
+        assert!(big.moved.len() <= 100);
+        let mut done = SparseShuffle::new(1, 0);
+        done.next();
+        assert!(std::panic::catch_unwind(move || done.next()).is_err());
     }
 
     #[test]

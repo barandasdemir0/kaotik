@@ -1,4 +1,4 @@
-//! CLI ek katmanları (chaff, dead-man, stego, entropy-poison, polymorphic, canary, PDN1), inkâr
+//! CLI ek katmanları (chaff, dead-man, stego ve resim çözücü, entropy-poison, polymorphic, canary, PDN1), inkâr
 //! edilebilir dosya ve parolalı akışlar: geçerli çıktı bozulur; doğrulanan katman ya özgün içeriği
 //! verir ya hata döner, hiçbiri panik yaratmaz.
 //!
@@ -9,6 +9,9 @@ mod common;
 #[path = "../../src/cli_ext.rs"]
 #[allow(dead_code)]
 mod cli_ext;
+#[path = "../../src/stego_image.rs"]
+#[allow(dead_code)]
+mod stego_image;
 use common::{mutate, Src, PW, PW2};
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
@@ -42,6 +45,7 @@ fn bases() -> &'static [Vec<u8>] {
             v12,
             v11,
             aes,
+            cli_ext::stego_embed(include_bytes!("../../tests/vectors/stego/pil_rgb8.png"), MSG, PW).unwrap(),
         ]
     })
 }
@@ -65,6 +69,7 @@ fuzz_target!(|data: &[u8]| {
         4 => (cli_ext::polymorphic_unwrap(&bad, PW), MSG, true),
         5 => (cli_ext::quantum_canary_unwrap(&bad, PW), MSG, true),
         6 => (cli_ext::plausible_open(&bad, PW), MSG, true),
+        11 => (cli_ext::stego_extract(&bad, PW), MSG, false),
         n => {
             let mut out = Vec::new();
             let r = match n {
@@ -80,6 +85,12 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(r.as_deref(), Ok(want));
     } else if let (Ok(p), true) = (&r, auth) {
         assert_eq!(p, want, "bozuk katman farklı içerik verdi (seçim {sel})");
+    }
+    // Resim çözücü: açılan her resim kendi çıktımızdan aynı örneklerle yeniden açılır.
+    if let Ok(Some(img)) = stego_image::open(&bad) {
+        let before: Vec<u8> = (0..img.samples()).map(|i| img.value(i)).collect();
+        let again = stego_image::open(&img.encode()).expect("own output opens").expect("still an image");
+        assert!(before.iter().enumerate().all(|(i, &v)| again.value(i) == v));
     }
     let _ = cli_ext::generate_honey_decoy(&bad, PW, if c & 1 == 0 { "kaotik" } else { "aes" });
 });

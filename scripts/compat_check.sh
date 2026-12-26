@@ -49,6 +49,8 @@ if "$BIN" open -i "$FX/msg.thr.kpq" -o "$OUT/out" --key "$FX/test.key" >/dev/nul
 check "inkâr: görünen"       empty.bin "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"
 check "inkâr: gizli"         msg.bin env KAOTIK_PASSWORD='Hd7!qZ2#pM9vL4$xR8wT' "$BIN" decrypt -i "$FX/msg.deniable.kao" -o "$OUT/out"
 check "chaff CHFF2 (eski)" msg.bin "$BIN" chaff-unpack --input "$FX/msg.chff2" --output "$OUT/out"
+check "stego v2 bayt biçimi (eski, BMP)" msg.bin "$BIN" stego-extract --input "$FX/msg.stego-v2.bmp" --output "$OUT/out"
+check "stego v3 resim (PNG)" msg.bin "$BIN" stego-extract --input "$FX/msg.stego.png" --output "$OUT/out"
 check "kaotik v12 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v12.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
 check "kaotik v11 signed --from" msg.bin "$BIN" decrypt -i "$FX/msg.v11.kao" -o "$OUT/out" -m kaotik --from "$FX/test.sigpub"
 # Parola dosyadan / süreç ikamesinden (boyut bildirmeyen kaynak); ortamla birlikte verilirse ret.

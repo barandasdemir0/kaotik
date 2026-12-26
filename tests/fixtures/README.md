@@ -15,6 +15,8 @@ Parola: `kX9#vL2qT!m8Rz4$wP7n`.
 | `msg.v4.kpq` | `seal` v4 etiketsiz (Elligator 2 + Kemeleon), `test2`/`test`, `test.sigkey` ile imzalı | bu sürüm |
 | `msg.v5.kpq` | `seal` v5 etiketsiz, üç aile (X25519 + ML-KEM-1024 + HQC-256), `test4.v3.pub`'ye, `test.sigkey` ile imzalı | bu sürüm |
 | `msg.v5j.kpq` | `msg.v5.kpq` ile aynı, ama HQC `u` vektörü çevrilmiş (parite(`u`) ≠ parite(`s`); yeni dosyaların yarısı böyledir) | bu sürüm |
+| `msg.stego-v2.bmp` | `stego-embed` eski bayt biçimi (v2): `msg.bin`, 120×100 BMP'nin bütün baytlarına gömülü (resim bozuk) | önceki sürüm |
+| `msg.stego.png` | `stego-embed` resim biçimi (v3): `msg.bin`, 112×100 RGB PNG'nin piksellerinde (resim açılır) | bu sürüm |
 | `msg.chff2` | `chaff-pack` CHFF2 (yük düz metin, eski; yeni sürüm CHFF3 yazar), 8 sahte paket | önceki sürüm |
 | `msg.v6.kpq` | `seal` v6 bağlı (v4 + dosya anahtarı özeti): `test.pub` (v1 kart) ve `test5.pub` (v4 kart), `test.sigkey` ile imzalı | bu sürüm |
 | `msg.v7.kpq` | `seal` v7 bağlı, üç aile: `test5.pub` ve `test4.v3.pub`, `test.sigkey` ile imzalı | bu sürüm |

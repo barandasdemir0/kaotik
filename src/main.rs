@@ -46,6 +46,7 @@ macro_rules! print {
 }
 
 mod cli_ext;
+mod stego_image;
 mod ktpm;
 
 const PASSWORD_ENV: &str = "KAOTIK_PASSWORD";
@@ -488,12 +489,17 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Veriyi taşıyıcı dosyanın bitlerine gömer. Yük şifrelenmez: önce `encrypt` ile şifreleyin.
+    /// Veriyi bir resmin piksellerine (ya da taşıyıcı dosyanın bitlerine) gizler.
+    ///
+    /// PNG, BMP ve PPM/PGM resimlerde yük yalnızca renk değerlerinin en düşük bitlerine yazılır:
+    /// çıktı yine aynı resimdir, her değer en çok ±1 değişir. Yük ve uzunluğu paroladan türetilen
+    /// anahtarla şifrelenir ve doğrulanır. JPEG, GIF ve WebP reddedilir. Resim olmayan dosyalarda
+    /// eski bayt biçimi kullanılır (yük şifrelenmez: önce `encrypt` ile şifreleyin).
     StegoEmbed {
-        /// Taşıyıcı dosya (yük bunun en düşük anlamlı bitlerine gömülür).
+        /// Taşıyıcı: PNG (8/16 bit gri, RGB, RGBA), BMP (24/32 bit), PPM/PGM ya da herhangi bir dosya.
         #[arg(long)]
         carrier: String,
-        /// Gömülecek veri (önce `encrypt` ile şifreleyin).
+        /// Gizlenecek dosya (yazı, başka bir resim, herhangi bir şey).
         #[arg(short, long)]
         input: String,
         /// Çıktı dosyası.
@@ -503,7 +509,7 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Taşıyıcı dosyadan gömülü veriyi çıkarır.
+    /// Resimden (ya da taşıyıcı dosyadan) gizlenmiş veriyi çıkarır.
     StegoExtract {
         /// Girdi dosyası.
         #[arg(short, long)]
