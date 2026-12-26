@@ -60,6 +60,20 @@ run "$b/release.sigkey" "$t/wrong" && fail "yanlış parola kabul edildi"
 git checkout -q -- keys
 run "$b/release.sigkey" "$b/release.password" && fail "eşleşmeyen anahtar yüklendi"
 [ "$(secrets)" = 0 ] || fail "başarısız denemede sır yazıldı"
-PATH=/usr/bin:/bin run --new && fail "gh olmadan çalıştı"
+# gh yok: sistem araçları, gh dışında (CI makinelerinde /usr/bin/gh kurulu gelir).
+mkdir "$t/nogh"
+for d in /usr/bin /bin; do
+    for f in "$d"/*; do
+        n=${f##*/}
+        [ "$n" = gh ] || [ -e "$t/nogh/$n" ] || ln -s "$f" "$t/nogh/$n"
+    done
+done
+PATH="$t/nogh" run --new && fail "gh olmadan çalıştı"
 grep -q "gh (GitHub CLI)" "$t/out" || fail "gh hatası yok"
+# gh var ama oturum yok.
+mkdir "$t/noauth"
+printf '#!/bin/sh\nexit 1\n' > "$t/noauth/gh"
+chmod +x "$t/noauth/gh"
+PATH="$t/noauth:$PATH" run --new && fail "gh oturumu olmadan çalıştı"
+grep -q "gh oturumu yok" "$t/out" || fail "oturum hatası yok"
 echo "setup_release_test OK"
