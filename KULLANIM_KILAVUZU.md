@@ -372,14 +372,23 @@ kaotik verify-sig -i program.zip --pub yayin.sigpub
 
 ### GitHub sürümleri (otomatik, imzalı, tekrarlanabilir)
 
-1. Kendi bilgisayarınızda: `kaotik sign-keygen -o release --protect`
-2. `release.sigpub` dosyasını depoda `keys/release.sigpub` olarak commit'leyin.
-3. GitHub → Settings → Secrets and variables → Actions:
-   - `KAOTIK_RELEASE_SIGNING_KEY` = `base64 -w0 release.sigkey` çıktısı
-   - `KAOTIK_RELEASE_KEY_PASSWORD` = `--protect` parolası
-4. `git tag v1.0.0 && git push origin v1.0.0` → iş akışı iki ayrı dizinde derleyip ikililerin
-   bayt bayt aynı olduğunu doğrular, `SHA256SUMS`'u imzalar, imzayı depodaki açık anahtarla doğrular
-   ve sürümü yayımlar. İmza anahtarı yoksa yayımlamaz.
+Bir kez, kendi bilgisayarınızda deponun kökünde (`gh auth login` yapılmış, depoda yönetici):
+
+```bash
+scripts/setup_release.sh release.sigkey parola.txt   # keys/release.sigpub'ın gizli anahtarı sizdeyse
+scripts/setup_release.sh --new                       # değilse: yeni anahtar ve rastgele parola
+```
+
+Betik anahtarı önce `keys/release.sigpub` ile dener (eşleşmeyen anahtar yüklenmez), sonra
+`KAOTIK_RELEASE_SIGNING_KEY` (base64 gizli anahtar) ve `KAOTIK_RELEASE_KEY_PASSWORD` sırlarını yazar.
+`--new` anahtarı ve parolayı `~/.kaotik-release` dizinine (yalnızca sahibi okur) yedekler, GitHub
+sırları geri okunamaz; `keys/release.sigpub`'ı ve belgelerdeki parmak izini de değiştirir: bunları
+commit'leyip itin. Elle yapmak isterseniz: `kaotik sign-keygen -o release --protect`, `release.sigpub`'ı
+`keys/` altına commit'leyin, Settings → Secrets and variables → Actions'a iki sırrı ekleyin.
+
+Sonra her sürüm için `git tag v1.0.0 && git push origin v1.0.0`: iş akışı iki ayrı dizinde derleyip
+ikililerin bayt bayt aynı olduğunu doğrular, `SHA256SUMS`'u imzalar, imzayı depodaki açık anahtarla
+doğrular ve sürümü yayımlar. İmza anahtarı yoksa yayımlamaz.
 
 Kullanıcı tarafında: `sha256sum -c --ignore-missing SHA256SUMS` ve
 `kaotik verify-sig -i SHA256SUMS --sig SHA256SUMS.sig --pub release.sigpub`. Resmî sürüm anahtarının
@@ -393,6 +402,7 @@ parmak izi `C239-EE61-E3F4-5585-05EE-7EE4-158A-F927`'dir (`kaotik fingerprint ke
 |---|---|
 | Birim + entegrasyon testleri | `cargo test --release` |
 | Eski/yeni biçim uyumluluğu (sabit dosyalar) | `scripts/compat_check.sh target/release/kaotik` |
+| Sürüm sırrı kurulum betiği (sahte `gh` ile) | `scripts/setup_release_test.sh target/release/kaotik` |
 | Mutasyon testi (bozuk dosya asla farklı içerikle açılmaz) | `KAOTIK_MUTATIONS=1000 cargo test --release --test mutation` |
 | Fuzzing (libFuzzer) | `cd fuzz && cargo +nightly fuzz run keyfiles` (hedefler: `cargo fuzz list`) |
 | Kaotik üreteç istatistiği | `cargo test --release chaotic::tests::stat`, `cargo run --release --example chaos_stream \| dieharder -a -g 200` |

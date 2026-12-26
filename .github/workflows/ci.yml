@@ -45,6 +45,7 @@ jobs:
           cargo build --release --offline --bin kaotik
           target/release/kaotik selftest
           scripts/compat_check.sh target/release/kaotik
+          scripts/setup_release_test.sh target/release/kaotik
       - name: libcrux portable path (CPUs without AVX2) against official vectors
         if: runner.os == 'Linux'
         run: cargo test --release --offline --test kat
