@@ -65,7 +65,7 @@ mkdir "$t/nogh"
 for d in /usr/bin /bin; do
     for f in "$d"/*; do
         n=${f##*/}
-        [ "$n" = gh ] || [ -e "$t/nogh/$n" ] || ln -s "$f" "$t/nogh/$n"
+        [ "$n" = gh ] || [ -e "$t/nogh/$n" ] || [ -L "$t/nogh/$n" ] || ln -s "$f" "$t/nogh/$n"
     done
 done
 PATH="$t/nogh" run --new && fail "gh olmadan çalıştı"
